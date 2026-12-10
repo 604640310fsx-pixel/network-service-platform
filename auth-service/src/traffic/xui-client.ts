@@ -453,6 +453,23 @@ function nonNegativeSafeInt(value: unknown): number {
   return Number.isSafeInteger(floored) ? floored : 0;
 }
 
+function parseJsonObjectOrRecord(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return null;
@@ -503,83 +520,66 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
 
   const clients: XuiRemoteClient[] = [];
   let detectedClientFlow: string | null = null;
-  if (typeof inbound.settings === "string" && inbound.settings.trim().length > 0) {
-    let settingsObj: unknown = null;
-    try {
-      settingsObj = JSON.parse(inbound.settings);
-    } catch {
-      settingsObj = null;
-    }
-    if (
-      typeof settingsObj === "object" &&
-      settingsObj !== null &&
-      !Array.isArray(settingsObj) &&
-      Array.isArray((settingsObj as Record<string, unknown>).clients)
-    ) {
-      for (const clientEntry of (settingsObj as Record<string, unknown>).clients as unknown[]) {
-        if (typeof clientEntry !== "object" || clientEntry === null) continue;
-        const c = clientEntry as Record<string, unknown>;
-        const email = typeof c.email === "string" ? c.email.trim() : "";
-        if (email.length === 0) continue;
-        if (detectedClientFlow === null && typeof c.flow === "string" && c.flow.trim().length > 0) {
-          detectedClientFlow = c.flow.trim();
-        }
-        const rawUuid =
-          typeof c.id === "string" && c.id.trim().length > 0
-            ? c.id.trim()
-            : typeof c.password === "string" && c.password.trim().length > 0
-              ? c.password.trim()
-              : email;
-        const stat = statsByEmail.get(email);
-        const settingsTotal = nonNegativeSafeInt(c.totalGB);
-        const settingsExpiry =
-          typeof c.expiryTime === "number" && Number.isFinite(c.expiryTime)
-            ? Math.trunc(c.expiryTime)
-            : 0;
-        const clientEnabled =
-          c.enable !== false && (stat === undefined || stat.enable !== false);
-        clients.push({
-          inboundId: id,
-          inboundPort: port,
-          inboundProtocol: protocol,
-          inboundRemark: remark,
-          inboundEnabled: enabled,
-          clientUuid: rawUuid,
-          clientEmail: email,
-          subId: typeof c.subId === "string" ? c.subId.trim() : "",
-          flow: typeof c.flow === "string" ? c.flow.trim() : "",
-          comment: typeof c.comment === "string" ? c.comment.trim() : "",
-          enabled: clientEnabled,
-          rawUp: stat?.up ?? 0,
-          rawDown: stat?.down ?? 0,
-          totalBytes:
-            typeof c.totalGB === "number" ? settingsTotal : (stat?.total ?? 0),
-          expiryTimeMs:
-            typeof c.expiryTime === "number"
-              ? settingsExpiry
-              : (stat?.expiryTime ?? 0),
-          resetDays: nonNegativeSafeInt(c.reset) || (stat?.reset ?? 0),
-        });
+  const settingsObj = parseJsonObjectOrRecord(inbound.settings);
+  if (settingsObj !== null && Array.isArray(settingsObj.clients)) {
+    for (const clientEntry of settingsObj.clients as unknown[]) {
+      if (typeof clientEntry !== "object" || clientEntry === null) continue;
+      const c = clientEntry as Record<string, unknown>;
+      const email = typeof c.email === "string" ? c.email.trim() : "";
+      if (email.length === 0) continue;
+      if (detectedClientFlow === null && typeof c.flow === "string" && c.flow.trim().length > 0) {
+        detectedClientFlow = c.flow.trim();
       }
+      const rawUuid =
+        typeof c.id === "string" && c.id.trim().length > 0
+          ? c.id.trim()
+          : typeof c.password === "string" && c.password.trim().length > 0
+            ? c.password.trim()
+            : email;
+      const stat = statsByEmail.get(email);
+      const settingsTotal = nonNegativeSafeInt(c.totalGB);
+      const settingsExpiry =
+        typeof c.expiryTime === "number" && Number.isFinite(c.expiryTime)
+          ? Math.trunc(c.expiryTime)
+          : 0;
+      const clientEnabled =
+        c.enable !== false && (stat === undefined || stat.enable !== false);
+      clients.push({
+        inboundId: id,
+        inboundPort: port,
+        inboundProtocol: protocol,
+        inboundRemark: remark,
+        inboundEnabled: enabled,
+        clientUuid: rawUuid,
+        clientEmail: email,
+        subId: typeof c.subId === "string" ? c.subId.trim() : "",
+        flow: typeof c.flow === "string" ? c.flow.trim() : "",
+        comment: typeof c.comment === "string" ? c.comment.trim() : "",
+        enabled: clientEnabled,
+        rawUp: stat?.up ?? 0,
+        rawDown: stat?.down ?? 0,
+        totalBytes:
+          typeof c.totalGB === "number" && settingsTotal > 0
+            ? settingsTotal
+            : (stat?.total ?? settingsTotal),
+        expiryTimeMs:
+          typeof c.expiryTime === "number" && settingsExpiry > 0
+            ? settingsExpiry
+            : (stat?.expiryTime ?? settingsExpiry),
+        resetDays: nonNegativeSafeInt(c.reset) || (stat?.reset ?? 0),
+      });
     }
   }
 
   let defaultFlow = detectedClientFlow ?? "";
-  if (
-    defaultFlow === "" &&
-    protocol.toLowerCase() === "vless" &&
-    typeof inbound.streamSettings === "string" &&
-    inbound.streamSettings.trim().length > 0
-  ) {
-    try {
-      const ss = JSON.parse(inbound.streamSettings) as Record<string, unknown>;
+  if (defaultFlow === "" && protocol.toLowerCase() === "vless") {
+    const ss = parseJsonObjectOrRecord(inbound.streamSettings);
+    if (ss !== null) {
       const net = typeof ss.network === "string" ? ss.network.toLowerCase() : "";
       const sec = typeof ss.security === "string" ? ss.security.toLowerCase() : "";
       if ((net === "tcp" || net === "raw") && (sec === "reality" || sec === "tls")) {
         defaultFlow = "xtls-rprx-vision";
       }
-    } catch {
-      // keep defaultFlow ""
     }
   }
 
@@ -1455,22 +1455,13 @@ function synthesizeClientShareLinksFromRawInbounds(
       continue;
     }
     const remark = typeof inb.remark === "string" ? inb.remark.trim() : "";
-    let settingsObj: Record<string, unknown> = {};
-    let streamObj: Record<string, unknown> = {};
-    try {
-      if (typeof inb.settings === "string" && inb.settings.trim().length > 0) {
-        settingsObj = JSON.parse(inb.settings) as Record<string, unknown>;
-      }
-    } catch {
+    const parsedInbSettings = parseJsonObjectOrRecord(inb.settings);
+    if (parsedInbSettings === null) {
       continue;
     }
-    try {
-      if (typeof inb.streamSettings === "string" && inb.streamSettings.trim().length > 0) {
-        streamObj = JSON.parse(inb.streamSettings) as Record<string, unknown>;
-      }
-    } catch {
-      streamObj = {};
-    }
+    const settingsObj: Record<string, unknown> = parsedInbSettings;
+    const streamObj: Record<string, unknown> =
+      parseJsonObjectOrRecord(inb.streamSettings) ?? {};
 
     const rawClients = Array.isArray(settingsObj.clients)
       ? (settingsObj.clients as Array<Record<string, unknown>>)
@@ -2079,13 +2070,11 @@ export class HttpXuiClient implements XuiClient {
     const rawInbound = (listRes.json.obj as Array<Record<string, unknown>>).find(
       (inb) => inb.id === input.inboundId,
     );
-    if (rawInbound === undefined || typeof rawInbound.settings !== "string") {
+    if (rawInbound === undefined) {
       throw new XuiClientError("upstream_error", "Target inbound not found on 3x-ui");
     }
-    let parsedSettings: Record<string, unknown>;
-    try {
-      parsedSettings = JSON.parse(rawInbound.settings) as Record<string, unknown>;
-    } catch {
+    const parsedSettings = parseJsonObjectOrRecord(rawInbound.settings);
+    if (parsedSettings === null) {
       throw new XuiClientError("upstream_error", "3x-ui inbound settings JSON is invalid");
     }
     const rawClients = Array.isArray(parsedSettings.clients)

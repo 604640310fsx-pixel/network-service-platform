@@ -3774,3 +3774,96 @@ test("subscription hardening: read-only GET, 30s TTL + Last-Known-Good outage sh
     await new Promise<void>((resolve) => panelServer.close(() => resolve()));
   }
 });
+
+test("3x-ui v3.4.1 json.RawMessage native object settings & streamSettings parse cleanly in listInbounds and offline share-link synthesis", async () => {
+  const rawPanel = createServer((req, res) => {
+    const u = req.url ?? "";
+    if (u.endsWith("/panel/api/inbounds/list")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          success: true,
+          obj: [
+            {
+              id: 11,
+              port: 443,
+              protocol: "vless",
+              remark: "美国直播专网-演示数据-非报价",
+              enable: true,
+              // Native JSON objects (not JSON-encoded strings!) as emitted by 3x-ui v3.4.1 json.RawMessage
+              settings: {
+                clients: [
+                  {
+                    id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                    email: "live-rawmsg-01",
+                    flow: "xtls-rprx-vision",
+                    subId: "subrawmsg01",
+                    enable: true,
+                    totalGB: 0,
+                    expiryTime: 0,
+                    comment: "演示数据 · 非报价",
+                  },
+                ],
+                decryption: "none",
+              },
+              streamSettings: {
+                network: "tcp",
+                security: "reality",
+                realitySettings: {
+                  serverNames: ["www.example.com"],
+                  shortIds: ["1a2b3c4d"],
+                  settings: {
+                    publicKey: "DemoPubKeyRawMsg_1234567890",
+                    fingerprint: "chrome",
+                  },
+                },
+              },
+              clientStats: [
+                {
+                  id: 1,
+                  inboundId: 11,
+                  enable: true,
+                  email: "live-rawmsg-01",
+                  up: 10 * GiB,
+                  down: 5 * GiB,
+                  total: 1000 * GiB,
+                  expiryTime: 1800000000000,
+                  reset: 0,
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ success: false }));
+  });
+  await new Promise<void>((resolve) => rawPanel.listen(0, "127.0.0.1", () => resolve()));
+  const port = (rawPanel.address() as AddressInfo).port;
+  try {
+    const client = new HttpXuiClient({ allowLocalLoopback: true });
+    const auth = { baseUrl: `http://127.0.0.1:${port}`, apiToken: "demo-tok" };
+    const inbounds = await client.listInbounds(auth);
+    assert.equal(inbounds.length, 1);
+    assert.equal(inbounds[0]!.defaultFlow, "xtls-rprx-vision");
+    assert.equal(inbounds[0]!.clients.length, 1);
+    assert.equal(inbounds[0]!.clients[0]!.clientEmail, "live-rawmsg-01");
+    assert.equal(inbounds[0]!.clients[0]!.totalBytes, 1000 * GiB);
+    assert.equal(inbounds[0]!.clients[0]!.expiryTimeMs, 1800000000000);
+
+    const links = await client.fetchClientSubLinks(auth, {
+      clientEmail: "live-rawmsg-01",
+      subId: "subrawmsg01",
+      fallbackHost: "relay-rawmsg.demo.invalid",
+    });
+    assert.equal(links.length, 1);
+    assert.match(
+      links[0]!,
+      /^vless:\/\/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee@relay-rawmsg\.demo\.invalid:443\?/,
+    );
+  } finally {
+    await new Promise<void>((resolve) => rawPanel.close(() => resolve()));
+  }
+});
