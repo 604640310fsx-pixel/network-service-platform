@@ -22,6 +22,8 @@ import {
   type CandidateDraftEdit,
 } from "../app/lib/admin-traffic-api.ts";
 import { createTsxLoader } from "./support/tsxModules.ts";
+import { en } from "../app/i18n/en.ts";
+import { zh } from "../app/i18n/zh.ts";
 
 const CJK = /[㐀-鿿！-｠]/;
 
@@ -331,7 +333,7 @@ test("multi-residential-exit topology, cross-node client search, pending route a
     await applyAdminNodePendingRoutesNow("csrf-2", 3, false);
     await rollbackAdminNodeRoutingSnapshot("csrf-2", 3, false);
 
-    assert.deepEqual(requests, [
+      assert.deepEqual(requests, [
       {
         url: "/api/admin/traffic/clients/search?q=alpha",
         method: "GET",
@@ -364,4 +366,36 @@ test("multi-residential-exit topology, cross-node client search, pending route a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("progressive-disclosure layout defaults to collapsed exit overview and account rows, and en.adminTraffic has zero CJK leaks", () => {
+  const panelSource = readFileSync(
+    new URL("../app/components/dashboard/AdminTrafficPanel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(panelSource, /useState\(true\);\s*\n\s*const \[topoRelayTab/);
+  assert.match(panelSource, /expandedAcctIds,\s*setExpandedAcctIds\]\s*=\s*useState<Record<number,\s*boolean>>\(\{\}\)/);
+
+  function assertNoCjkInTree(enNode: unknown, zhNode: unknown, path: string): void {
+    assert.equal(typeof enNode, typeof zhNode, `type mismatch at ${path}`);
+    if (typeof enNode === "string") {
+      assert.doesNotMatch(enNode, CJK, `CJK leak at ${path}: ${enNode}`);
+      return;
+    }
+    if (typeof enNode === "function") {
+      const sample = (enNode as (...args: unknown[]) => string)(1, 2, "Demo", 4);
+      assert.doesNotMatch(String(sample), CJK, `CJK leak in fn ${path}: ${sample}`);
+      return;
+    }
+    if (enNode !== null && typeof enNode === "object") {
+      const enObj = enNode as Record<string, unknown>;
+      const zhObj = zhNode as Record<string, unknown>;
+      assert.deepEqual(Object.keys(enObj).sort(), Object.keys(zhObj).sort(), `key mismatch at ${path}`);
+      for (const k of Object.keys(enObj)) {
+        assertNoCjkInTree(enObj[k], zhObj[k], `${path}.${k}`);
+      }
+    }
+  }
+
+  assertNoCjkInTree(en.adminTraffic, zh.adminTraffic, "adminTraffic");
 });

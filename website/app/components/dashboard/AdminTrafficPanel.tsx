@@ -103,6 +103,17 @@ function formatDateTime(value: string | null, locale: string): string {
   }).format(date);
 }
 
+function formatShortDate(value: string | null, locale: string): string {
+  if (value === null) return "—";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return value;
+  return new Intl.DateTimeFormat(locale, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
 function toDatetimeLocalInput(iso: string | null): string {
   if (iso === null) return "";
   const d = new Date(iso);
@@ -485,6 +496,7 @@ export function AdminTrafficPanel({
   const catalogText = useCatalogText();
   const copy = t.adminTraffic;
   const dateLocale = lang === "zh" ? "zh-CN" : "en-US";
+  const listSep = lang === "zh" ? "、" : ", ";
 
   const [subview, setSubview] = useState<TrafficSubview>("accounts");
   const [overview, setOverview] = useState<AdminTrafficOverview | null>(null);
@@ -539,7 +551,13 @@ export function AdminTrafficPanel({
   const [exitRegionDraft, setExitRegionDraft] = useState("");
   const [exitDomainDraft, setExitDomainDraft] = useState("");
   const [exitIpDraft, setExitIpDraft] = useState("");
-  const [collapseExitOverview, setCollapseExitOverview] = useState(false);
+  const [collapseExitOverview, setCollapseExitOverview] = useState(true);
+  const [topoRelayTab, setTopoRelayTab] = useState<string>("");
+  const [expandedAcctIds, setExpandedAcctIds] = useState<Record<number, boolean>>({});
+  const [moreAcctActionsIds, setMoreAcctActionsIds] = useState<Record<number, boolean>>({});
+  const [expandedLegOptsIds, setExpandedLegOptsIds] = useState<Record<number, boolean>>({});
+  const [showCreateNodeForm, setShowCreateNodeForm] = useState(false);
+  const [expandedNodeExitIds, setExpandedNodeExitIds] = useState<Record<number, boolean>>({});
   const [newLegTargetExitKey, setNewLegTargetExitKey] = useState<string>("");
   const [addLegTargetExitKey, setAddLegTargetExitKey] = useState<string>("");
   const [switchingExitBindingId, setSwitchingExitBindingId] = useState<number | null>(null);
@@ -1064,6 +1082,73 @@ export function AdminTrafficPanel({
       hasDirectLeak,
       hasRouteIssue: hasBlackhole || hasDirectLeak || pendingExitSet.size > 0,
     };
+  }
+
+  function summarizeCompactRouteLine(acct: AdminTrafficAccount): {
+    readonly relayText: string;
+    readonly exitText: string | null;
+    readonly fullTitle: string;
+  } {
+    if (acct.bindings.length === 0) {
+      return {
+        relayText: copy.accountCard.compactNoLegs,
+        exitText: null,
+        fullTitle: copy.accountCard.compactNoLegs,
+      };
+    }
+
+    const relayCodes = Array.from(new Set(acct.bindings.map((b) => b.nodeCode)));
+    const relayText =
+      acct.bindings.length === 1
+        ? `${acct.bindings[0]!.nodeCode}:${acct.bindings[0]!.inboundPort}`
+        : relayCodes.length <= 3
+          ? relayCodes.join(" / ")
+          : `${relayCodes.slice(0, 3).join(" / ")} +${relayCodes.length - 3}`;
+
+    const exitLabels: string[] = [];
+    const seenExitKeys = new Set<string>();
+    for (const b of acct.bindings) {
+      const ek = b.exitGroupKey ?? b.desiredExitGroupKey ?? null;
+      if (ek === null) continue;
+      const norm = ek.toLowerCase();
+      if (seenExitKeys.has(norm)) continue;
+      seenExitKeys.add(norm);
+      const matched = residentialExits.find(
+        (ex) => ex.exitKey.toLowerCase() === norm,
+      );
+      const rawName = (
+        b.exitNote ??
+        matched?.note ??
+        b.exitLabel ??
+        b.desiredExitLabel ??
+        ek
+      )
+        .replace(/\s*·\s*(?:演示数据\s*·\s*)?非报价/g, "")
+        .trim();
+      const ip = (b.exitIp ?? matched?.exitIp ?? ek).trim();
+      const shortExit =
+        ip !== "" && !rawName.includes(ip) ? `${rawName} (${ip})` : rawName;
+      exitLabels.push(shortExit);
+    }
+
+    let exitText: string | null = null;
+    if (exitLabels.length === 1) {
+      exitText = exitLabels[0]!;
+    } else if (exitLabels.length > 1) {
+      exitText = copy.accountCard.compactExtraExits(
+        exitLabels[0]!,
+        exitLabels.length - 1,
+      );
+    } else if (acct.bindings[0]!.inboundPort !== 443) {
+      exitText = copy.accountCard.legDirectNon443Tag(acct.bindings[0]!.inboundPort);
+    }
+
+    const fullTitle =
+      exitLabels.length > 0
+        ? `${relayCodes.join(" / ")} ➔ ${exitLabels.join(listSep)}`
+        : relayText;
+
+    return { relayText, exitText, fullTitle };
   }
 
   async function ensureNodeProvisioningOptions(
@@ -2119,6 +2204,7 @@ export function AdminTrafficPanel({
       setNodePublicHost("");
       setNodeBaseUrl("");
       setNodeApiToken("");
+      setShowCreateNodeForm(false);
     } catch (err) {
       setError(translateError(err));
     } finally {
@@ -2701,6 +2787,36 @@ export function AdminTrafficPanel({
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
                   <div className="dash-traffic-toolbar-btns">
+                    {filteredAccounts.length > 0 && (() => {
+                      const allExpanded = filteredAccounts.every((a) =>
+                        Boolean(expandedAcctIds[a.id]),
+                      );
+                      return (
+                        <button
+                          type="button"
+                          className="dash-traffic-btn-secondary"
+                          onClick={() => {
+                            if (allExpanded) {
+                              setExpandedAcctIds({});
+                              setActiveActionByAcct({});
+                              setEditingAccountId(null);
+                              setAddingLegAcctId(null);
+                              setConfirmDeleteAcctId(null);
+                            } else {
+                              setExpandedAcctIds(
+                                Object.fromEntries(
+                                  filteredAccounts.map((a) => [a.id, true]),
+                                ),
+                              );
+                            }
+                          }}
+                        >
+                          {allExpanded
+                            ? copy.filters.collapseAllAccountsBtn
+                            : copy.filters.expandAllAccountsBtn}
+                        </button>
+                      );
+                    })()}
                     <button
                       type="button"
                       className="dash-traffic-btn-secondary"
@@ -2868,6 +2984,12 @@ export function AdminTrafficPanel({
                                           setSearchQuery(
                                             item.boundAccountKey ?? item.clientEmail,
                                           );
+                                          if (item.boundAccountId !== null) {
+                                            setExpandedAcctIds((prev) => ({
+                                              ...prev,
+                                              [item.boundAccountId!]: true,
+                                            }));
+                                          }
                                           setShowCrossLocator(false);
                                         }}
                                       >
@@ -3104,12 +3226,70 @@ export function AdminTrafficPanel({
                       </div>
                     </div>
 
-                    {!collapseExitOverview && (
-                      <div className="dash-traffic-relay-groups">
-                        {relayGroups.map((grp) => {
-                          const isRelayFiltered =
-                            grp.nodeId > 0 && nodeFilter === String(grp.nodeId);
-                          return (
+                    {!collapseExitOverview && (() => {
+                      const matchedFilteredRelay =
+                        nodeFilter !== "all"
+                          ? relayGroups.find((g) => String(g.nodeId) === nodeFilter)
+                          : undefined;
+                      const effectiveTab =
+                        matchedFilteredRelay?.groupKey ??
+                        (topoRelayTab === "__all__" ||
+                        relayGroups.some((g) => g.groupKey === topoRelayTab)
+                          ? topoRelayTab
+                          : (relayGroups[0]?.groupKey ?? "__all__"));
+                      const visibleRelayGroups =
+                        effectiveTab === "__all__"
+                          ? relayGroups
+                          : relayGroups.filter((g) => g.groupKey === effectiveTab);
+
+                      return (
+                        <>
+                          {relayGroups.length > 1 && (
+                            <div className="dash-traffic-topo-tabs" role="tablist">
+                              {relayGroups.map((grp) => {
+                                const isTabActive = effectiveTab === grp.groupKey;
+                                return (
+                                  <button
+                                    key={grp.groupKey}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={isTabActive}
+                                    className={`dash-traffic-topo-tab${isTabActive ? " is-active" : ""}`}
+                                    onClick={() => {
+                                      setTopoRelayTab(grp.groupKey);
+                                      if (
+                                        nodeFilter !== "all" &&
+                                        String(grp.nodeId) !== nodeFilter
+                                      ) {
+                                        setNodeFilter("all");
+                                      }
+                                    }}
+                                  >
+                                    {copy.accountCard.exitTopoRelayTabCount(
+                                      grp.nodeCode,
+                                      grp.exits.length,
+                                    )}
+                                  </button>
+                                );
+                              })}
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={effectiveTab === "__all__"}
+                                className={`dash-traffic-topo-tab${effectiveTab === "__all__" ? " is-active" : ""}`}
+                                onClick={() => setTopoRelayTab("__all__")}
+                              >
+                                {copy.accountCard.exitTopoAllRelaysTab(
+                                  relayGroups.length,
+                                )}
+                              </button>
+                            </div>
+                          )}
+                          <div className="dash-traffic-relay-groups">
+                            {visibleRelayGroups.map((grp) => {
+                              const isRelayFiltered =
+                                grp.nodeId > 0 && nodeFilter === String(grp.nodeId);
+                              return (
                             <div
                               key={grp.groupKey}
                               className="dash-traffic-relay-group"
@@ -3284,15 +3464,14 @@ export function AdminTrafficPanel({
                                                 className="dash-traffic-exit-mount-line"
                                                 title={ex.primaryAccounts
                                                   .map((m) => m.displayName)
-                                                  .join("、")}
+                                                  .join(listSep)}
                                               >
                                                 <strong>
-                                                  {copy.accountCard.exitPrimaryShort}
-                                                  ：
+                                                  {`${copy.accountCard.exitPrimaryShort}: `}
                                                 </strong>
                                                 {ex.primaryAccounts
                                                   .map((m) => m.displayName)
-                                                  .join("、")}
+                                                  .join(listSep)}
                                               </div>
                                             )}
                                             {ex.backupAccounts.length > 0 && (
@@ -3300,15 +3479,14 @@ export function AdminTrafficPanel({
                                                 className="dash-traffic-exit-mount-line"
                                                 title={ex.backupAccounts
                                                   .map((m) => m.displayName)
-                                                  .join("、")}
+                                                  .join(listSep)}
                                               >
                                                 <strong>
-                                                  {copy.accountCard.exitBackupShort}
-                                                  ：
+                                                  {`${copy.accountCard.exitBackupShort}: `}
                                                 </strong>
                                                 {ex.backupAccounts
                                                   .map((m) => m.displayName)
-                                                  .join("、")}
+                                                  .join(listSep)}
                                               </div>
                                             )}
                                           </>
@@ -3436,8 +3614,10 @@ export function AdminTrafficPanel({
                             </div>
                           );
                         })}
-                      </div>
-                    )}
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 );
               })()}
@@ -3910,7 +4090,7 @@ export function AdminTrafficPanel({
                                             : copy.provision.targetExitUsedOption(
                                                 formatExitPickerLabel(ex),
                                                 ex.primaryAccountCount,
-                                                ex.primaryAccountNames.join("、"),
+                                                ex.primaryAccountNames.join(listSep),
                                                 ex.backupAccountCount,
                                               )}
                                         </option>
@@ -4213,605 +4393,924 @@ export function AdminTrafficPanel({
                       acct.status === "disabled_manual";
                     const createdSubUrl = generatedSubByAcct[acct.id];
                     const acctTopo = summarizeAccountTopology(acct);
+                    const compactRoute = summarizeCompactRouteLine(acct);
+                    const hasOpenAcctPanel =
+                      isEditing ||
+                      isAddingLeg ||
+                      isConfirmingAcctDelete ||
+                      activeDrawer !== null;
+                    const isAcctExpanded =
+                      Boolean(expandedAcctIds[acct.id]) || hasOpenAcctPanel;
+                    const showMoreAcctActions = Boolean(moreAcctActionsIds[acct.id]);
+                    const toggleAcctExpand = () => {
+                      if (isAcctExpanded && hasOpenAcctPanel) {
+                        setEditingAccountId(null);
+                        setAddingLegAcctId(null);
+                        setConfirmDeleteAcctId(null);
+                        setActiveActionByAcct((prev) => ({
+                          ...prev,
+                          [acct.id]: null,
+                        }));
+                        setExpandedAcctIds((prev) => ({
+                          ...prev,
+                          [acct.id]: false,
+                        }));
+                      } else {
+                        setExpandedAcctIds((prev) => ({
+                          ...prev,
+                          [acct.id]: !isAcctExpanded,
+                        }));
+                      }
+                    };
+                    const sublineParts = [
+                      acct.linkedOwnerEmail,
+                      acct.linkedReferenceLabel,
+                      acct.note !== null && acct.note.trim() !== ""
+                        ? acct.note.trim()
+                        : null,
+                    ].filter((x): x is string => Boolean(x));
 
                     return (
-                      <article key={acct.id} className="dash-service dash-traffic-card">
-                        <div className="dash-service-head">
-                          <div>
-                            <strong>{acct.displayName}</strong>
-                            <small>
-                              <code>{acct.accountKey}</code>
-                              {acct.linkedReferenceLabel !== null &&
-                                ` · ${acct.linkedReferenceLabel}`}
-                              {acct.linkedOwnerEmail !== null &&
-                                ` (${acct.linkedOwnerEmail})`}
-                            </small>
-                          </div>
-                          <div className="dash-traffic-card-badges">
-                            {acct.isCurrentlyStreaming && (
-                              <span className="dash-tag is-live-pulse">
-                                {copy.accountCard.liveStreamingBadge}
+                      <article
+                        key={acct.id}
+                        className={`dash-service dash-traffic-card ${
+                          isAcctExpanded ? "is-expanded" : "is-collapsed"
+                        }`}
+                      >
+                        <div
+                          className="dash-traffic-acct-summary"
+                          onClick={toggleAcctExpand}
+                        >
+                          <div className="dash-traffic-col-ident">
+                            <div className="dash-traffic-ident-main">
+                              <span
+                                className="dash-traffic-chevron"
+                                aria-hidden="true"
+                              >
+                                {isAcctExpanded ? "▾" : "▸"}
                               </span>
-                            )}
-                            {acct.linkedDeliveryStatus === "pending_open" && (
-                              <span className="dash-tag is-warn">
-                                {copy.accountCard.deliveryPendingBadge}
-                              </span>
-                            )}
-                            {acct.linkedDeliveryStatus === "open" && (
-                              <span className="dash-tag is-handled">
-                                {copy.accountCard.deliveryOpenBadge}
-                              </span>
-                            )}
-                            {acct.pendingRemoteQuotaSync && (
-                              <span className="dash-tag is-warn">
-                                {copy.accountCard.pendingSyncBadge}
-                              </span>
-                            )}
-                            {acct.isLiveProtected && (
-                              <span className="dash-tag is-accent">
-                                {copy.accountCard.liveProtectedBadge}
-                              </span>
-                            )}
-                            <span
-                              className={`dash-tag ${acct.autoEnforce ? "is-accent" : ""}`}
-                            >
-                              {acct.autoEnforce
-                                ? copy.accountCard.autoEnforceOnBadge
-                                : copy.accountCard.autoEnforceOffBadge}
-                            </span>
-                            <span
-                              className={`dash-tag ${
-                                acct.status === "active"
-                                  ? "is-handled"
-                                  : acct.status === "pending_offair_disable"
-                                    ? "is-warn"
-                                    : ""
-                              }`}
-                            >
-                              {copy.statuses[acct.status] ?? acct.status}
-                            </span>
-                          </div>
-                        </div>
-
-                        {(acctTopo.hasBlackhole ||
-                          acctTopo.hasDirectLeak ||
-                          acctTopo.pendingExits.length > 0) && (
-                          <div className="dash-traffic-topo-alerts">
-                            {acctTopo.hasBlackhole && (
-                              <span className="dash-traffic-topo-pill is-danger">
-                                {copy.accountCard.routeBlackholeBadge}
-                              </span>
-                            )}
-                            {acctTopo.hasDirectLeak && (
-                              <span className="dash-traffic-topo-pill is-danger">
-                                {copy.accountCard.routeDirectLeakBadge}
-                              </span>
-                            )}
-                            {acctTopo.pendingExits.length > 0 && (
-                              <span className="dash-traffic-topo-pill is-warn">
-                                {copy.accountCard.routePendingIdleBadge(
-                                  acctTopo.pendingExits.join("、"),
-                                )}
-                              </span>
+                              <strong title={acct.displayName}>
+                                {acct.displayName}
+                              </strong>
+                              {acct.accountKey.toLowerCase() !==
+                                acct.displayName.trim().toLowerCase() && (
+                                <code className="dash-traffic-key-code">
+                                  {acct.accountKey}
+                                </code>
+                              )}
+                            </div>
+                            {sublineParts.length > 0 && (
+                              <small title={sublineParts.join(" · ")}>
+                                {sublineParts.join(" · ")}
+                              </small>
                             )}
                           </div>
-                        )}
 
-                        {acct.note !== null && acct.note.trim() !== "" && (
-                          <p className="dash-traffic-card-note">
-                            <strong>{copy.accountCard.notePrefix}</strong>
-                            {acct.note}
-                          </p>
-                        )}
-
-                        {acct.status === "pending_offair_disable" && (
-                          <p className="dash-traffic-offair-note" role="status">
-                            {acct.pendingDisableReason === "expired"
-                              ? copy.accountCard.pendingReasonExpired
-                              : copy.accountCard.pendingReasonQuota}
-                          </p>
-                        )}
-
-                        <div className="dash-traffic-meter">
-                          <div className="dash-traffic-meter-head">
-                            <strong>
-                              {acct.totalQuotaBytes > 0
-                                ? copy.accountCard.usedSummary(
-                                    formatBytesGiB(acct.cycleUsed2xBytes),
-                                    formatBytesGiB(acct.totalQuotaBytes),
-                                    `${pctNumber}%`,
-                                  )
-                                : copy.accountCard.usedUnlimited(
-                                    formatBytesGiB(acct.cycleUsed2xBytes),
+                          <div
+                            className="dash-traffic-col-route"
+                            title={compactRoute.fullTitle}
+                          >
+                            <div className="dash-traffic-route-line">
+                              <span className="dash-traffic-route-relay">
+                                {compactRoute.relayText}
+                              </span>
+                              {acct.bindings.length > 1 && (
+                                <span className="dash-traffic-route-count">
+                                  {copy.accountCard.compactLegsBadge(
+                                    acct.bindings.length,
                                   )}
-                            </strong>
-                            <span>
-                              {acct.extraQuotaBytes > 0 &&
-                                `${copy.accountCard.extraIncluded(formatBytesGiB(acct.extraQuotaBytes))} · `}
-                              {acct.cycleResetAt !== null && acct.cycleDays > 0
-                                ? copy.accountCard.cycleReset(
-                                    formatDateTime(acct.cycleResetAt, dateLocale),
-                                    acct.cycleDays,
-                                  )
-                                : copy.accountCard.noCycleReset}
-                              {" · "}
-                              {acct.effectiveEndsAt !== null
-                                ? `${copy.accountCard.effectiveExpiry(formatDateTime(acct.effectiveEndsAt, dateLocale))} (${copy.expirySources[acct.expirySource] ?? acct.expirySource})`
-                                : copy.accountCard.noExpiry}
-                            </span>
+                                </span>
+                              )}
+                              {compactRoute.exitText !== null && (
+                                <>
+                                  <span
+                                    className="dash-traffic-route-arrow"
+                                    aria-hidden="true"
+                                  >
+                                    ➔
+                                  </span>
+                                  <span className="dash-traffic-route-exit">
+                                    {compactRoute.exitText}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            {(acctTopo.hasBlackhole ||
+                              acctTopo.hasDirectLeak ||
+                              acctTopo.pendingExits.length > 0) && (
+                              <div className="dash-traffic-topo-alerts is-compact">
+                                {acctTopo.hasBlackhole && (
+                                  <span className="dash-traffic-topo-pill is-danger">
+                                    {copy.accountCard.routeBlackholeBadge}
+                                  </span>
+                                )}
+                                {acctTopo.hasDirectLeak && (
+                                  <span className="dash-traffic-topo-pill is-danger">
+                                    {copy.accountCard.routeDirectLeakBadge}
+                                  </span>
+                                )}
+                                {acctTopo.pendingExits.length > 0 && (
+                                  <span className="dash-traffic-topo-pill is-warn">
+                                    {copy.accountCard.routePendingIdleBadge(
+                                      acctTopo.pendingExits.join(listSep),
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
-                          {acct.totalQuotaBytes > 0 && (
+
+                          <div className="dash-traffic-col-quota">
+                            <div className="dash-traffic-col-quota-top">
+                              <strong>
+                                {acct.totalQuotaBytes > 0
+                                  ? `${formatBytesGiB(acct.cycleUsed2xBytes)} / ${formatBytesGiB(acct.totalQuotaBytes)}`
+                                  : copy.accountCard.compactUnlimitedShort(
+                                      formatBytesGiB(acct.cycleUsed2xBytes),
+                                    )}
+                              </strong>
+                              {acct.totalQuotaBytes > 0 && (
+                                <span className={`dash-traffic-pct ${barTone}`}>
+                                  {`${pctNumber}%`}
+                                </span>
+                              )}
+                            </div>
                             <div
-                              className="dash-traffic-progress"
+                              className="dash-traffic-mini-bar"
                               role="progressbar"
                               aria-valuemin={0}
                               aria-valuemax={100}
-                              aria-valuenow={Math.min(100, pctNumber)}
-                            >
-                              <div
-                                className={`dash-traffic-progress-fill ${barTone}`}
-                                style={{ width: `${barWidth}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="dash-traffic-legs">
-                          <div className="dash-traffic-legs-head">
-                            <small>{copy.accountCard.legsHeading(acct.bindings.length)}</small>
-                            <button
-                              type="button"
-                              className="dash-traffic-mini-btn"
-                              disabled={isBusy}
-                              onClick={() =>
-                                isAddingLeg
-                                  ? setAddingLegAcctId(null)
-                                  : openAddLegDrawer(acct)
+                              aria-valuenow={
+                                acct.totalQuotaBytes > 0
+                                  ? Math.min(100, pctNumber)
+                                  : 0
                               }
                             >
-                              {isAddingLeg
-                                ? copy.accountCard.closeAddLeg
-                                : copy.accountCard.addLegToggle}
-                            </button>
+                              {acct.totalQuotaBytes > 0 && (
+                                <div
+                                  className={`dash-traffic-progress-fill ${barTone}`}
+                                  style={{ width: `${barWidth}%` }}
+                                />
+                              )}
+                            </div>
+                            <small className="dash-traffic-col-expiry">
+                              {acct.effectiveEndsAt !== null
+                                ? copy.accountCard.compactExpiryShort(
+                                    formatShortDate(
+                                      acct.effectiveEndsAt,
+                                      dateLocale,
+                                    ),
+                                  )
+                                : copy.accountCard.compactNoExpiryShort}
+                              {acct.extraQuotaBytes > 0
+                                ? ` · +${formatBytesGiB(acct.extraQuotaBytes)}`
+                                : ""}
+                            </small>
                           </div>
 
-                          {acct.bindings.length === 0 ? (
-                            <p className="dash-usvc-meta">{copy.accountCard.noLegsYet}</p>
-                          ) : (
-                            <ul>
-                              {acct.bindings.map((leg) => {
-                                const fetchedLinks = legLinksByBinding[leg.id];
-                                const isEditingLegComment =
-                                  editingCommentBindingId === leg.id;
-                                const isConfirmingLegRemove =
-                                  confirmRemoveBindingId === leg.id;
-                                const isSwitchingExit =
-                                  switchingExitBindingId === leg.id;
-                                const legNodeExits =
-                                  (overview?.nodes ?? []).find(
-                                    (n) => n.id === leg.nodeId,
-                                  )?.exitGroups ??
-                                  nodeOptionsCache[leg.nodeId]?.exitGroups ??
-                                  [];
+                          <div
+                            className="dash-traffic-col-actions"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {acct.isCurrentlyStreaming ? (
+                              <span className="dash-tag is-live-pulse">
+                                {copy.accountCard.liveStreamingBadge}
+                              </span>
+                            ) : acct.status !== "active" ? (
+                              <span
+                                className={`dash-tag ${
+                                  acct.status === "pending_offair_disable"
+                                    ? "is-warn"
+                                    : ""
+                                }`}
+                              >
+                                {copy.statuses[acct.status] ?? acct.status}
+                              </span>
+                            ) : acct.linkedDeliveryStatus === "pending_open" ? (
+                              <span className="dash-tag is-warn">
+                                {copy.accountCard.deliveryPendingBadge}
+                              </span>
+                            ) : (
+                              <span className="dash-tag is-handled">
+                                {copy.statuses.active}
+                              </span>
+                            )}
+                            {acct.autoEnforce && (
+                              <span className="dash-tag is-accent">
+                                {copy.accountCard.autoEnforceOnBadge}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="dash-traffic-row-btn"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleCopyOrRotateSubToken(acct.id, false)
+                              }
+                            >
+                              {copiedAcctId === acct.id
+                                ? copy.accountCard.copied
+                                : copy.accountCard.copySubShortBtn}
+                            </button>
+                            <button
+                              type="button"
+                              className={`dash-traffic-row-btn ${
+                                isAcctExpanded ? "is-active" : ""
+                              }`}
+                              onClick={toggleAcctExpand}
+                            >
+                              {isAcctExpanded
+                                ? copy.accountCard.collapseManageBtn
+                                : copy.accountCard.expandManageBtn}
+                            </button>
+                          </div>
+                        </div>
 
-                                const legNodeMeta = resolveNodeIdentityById(
-                                  leg.nodeId,
-                                  {
-                                    region: leg.nodeRegion,
-                                    domain: leg.nodeDomain,
-                                    ip: leg.nodeIp,
-                                    relayHost: leg.nodeRelayHost,
-                                  },
-                                );
-                                const legIpWithPort = legNodeMeta.ip
-                                  ? `${legNodeMeta.ip}:${leg.inboundPort}`
-                                  : legNodeMeta.relayHost
-                                    ? `${legNodeMeta.relayHost}:${leg.inboundPort}`
-                                    : `:${leg.inboundPort}`;
-                                const matchedExitObj = leg.exitGroupKey
-                                  ? residentialExits.find(
-                                      (ex) =>
-                                        ex.exitKey.toLowerCase() ===
-                                        leg.exitGroupKey!.toLowerCase(),
-                                    )
-                                  : undefined;
-                                const legExitRegion =
-                                  leg.exitRegion ?? matchedExitObj?.region ?? null;
-                                const legExitDomain =
-                                  leg.exitDomain ??
-                                  matchedExitObj?.exitDomain ??
-                                  null;
-                                const legExitIp =
-                                  leg.exitIp ??
-                                  matchedExitObj?.exitIp ??
-                                  leg.exitGroupKey ??
-                                  null;
-                                const hasExitHopBadge =
-                                  (leg.routeStatus === "routed" &&
-                                    Boolean(leg.exitLabel ?? leg.exitGroupKey)) ||
-                                  leg.routeStatus === "pending_idle_apply" ||
-                                  leg.routeStatus === "blackhole_blocked" ||
-                                  leg.routeStatus === "direct_datacenter_leak" ||
-                                  leg.inboundPort !== 443;
+                        {createdSubUrl !== undefined && (
+                          <div className="dash-invite-created" role="status">
+                            <strong>{copy.accountCard.subUrlCreated}</strong>
+                            <code>{createdSubUrl}</code>
+                            <small
+                              style={{
+                                display: "block",
+                                margin: "4px 0 8px",
+                                color: "var(--cc-text-3)",
+                                fontSize: 12,
+                                lineHeight: 1.5,
+                              }}
+                            >
+                              {copy.accountCard.subUrlClientHint}
+                            </small>
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCopiedClashAcctId(null);
+                                  void navigator.clipboard
+                                    ?.writeText(createdSubUrl)
+                                    .then(() => setCopiedAcctId(acct.id));
+                                }}
+                              >
+                                {copiedAcctId === acct.id
+                                  ? copy.accountCard.copied
+                                  : copy.accountCard.copy}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const clashUrl = `${createdSubUrl}${createdSubUrl.includes("?") ? "&" : "?"}format=clash`;
+                                  setCopiedAcctId(null);
+                                  void navigator.clipboard
+                                    ?.writeText(clashUrl)
+                                    .then(() => setCopiedClashAcctId(acct.id));
+                                }}
+                              >
+                                {copiedClashAcctId === acct.id
+                                  ? copy.accountCard.copiedClashSubBtn
+                                  : copy.accountCard.copyClashSubBtn}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setQrView({
+                                    title: copy.accountCard.qrModalTitleSub,
+                                    label: `${acct.displayName} (${acct.accountKey})`,
+                                    value: createdSubUrl,
+                                  })
+                                }
+                              >
+                                {copy.accountCard.qrCodeBtn}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGeneratedSubByAcct((prev) => {
+                                    const next = { ...prev };
+                                    delete next[acct.id];
+                                    return next;
+                                  })
+                                }
+                              >
+                                {copy.accountCard.collapseDrawerBtn}
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
-                                return (
-                                  <li key={leg.id}>
-                                    <div className="dash-traffic-leg-topbar">
-                                      <div className="dash-traffic-leg-ident">
-                                        <span
-                                          className={`dash-tag ${leg.remoteEnabled ? "is-handled" : "is-warn"}`}
-                                        >
-                                          {leg.remoteEnabled
-                                            ? copy.accountCard.remoteOn
-                                            : copy.accountCard.remoteOff}
-                                        </span>
-                                        <code className="dash-traffic-leg-email">
-                                          {leg.clientEmail}
-                                        </code>
-                                        {leg.clientComment !== "" ? (
-                                          <span
-                                            className="dash-traffic-leg-remark"
-                                            title={copy.accountCard.clientCommentTag(
-                                              leg.clientComment,
-                                            )}
-                                          >
-                                            ·{" "}
-                                            {copy.accountCard.clientCommentTag(
-                                              leg.clientComment,
-                                            )}
-                                          </span>
-                                        ) : (
-                                          leg.inboundRemark !== "" && (
+                        {isAcctExpanded && (
+                          <div className="dash-traffic-acct-body">
+                            <div className="dash-traffic-expanded-meta">
+                              <div className="dash-traffic-expanded-meta-text">
+                                <span>
+                                  {acct.cycleResetAt !== null && acct.cycleDays > 0
+                                    ? copy.accountCard.cycleReset(
+                                        formatDateTime(
+                                          acct.cycleResetAt,
+                                          dateLocale,
+                                        ),
+                                        acct.cycleDays,
+                                      )
+                                    : copy.accountCard.noCycleReset}
+                                </span>
+                                <span>
+                                  {acct.effectiveEndsAt !== null
+                                    ? `${copy.accountCard.effectiveExpiry(formatDateTime(acct.effectiveEndsAt, dateLocale))} (${copy.expirySources[acct.expirySource] ?? acct.expirySource})`
+                                    : copy.accountCard.noExpiry}
+                                </span>
+                              </div>
+                              <div className="dash-traffic-card-badges">
+                                {acct.linkedDeliveryStatus === "open" && (
+                                  <span className="dash-tag is-handled">
+                                    {copy.accountCard.deliveryOpenBadge}
+                                  </span>
+                                )}
+                                {acct.pendingRemoteQuotaSync && (
+                                  <span className="dash-tag is-warn">
+                                    {copy.accountCard.pendingSyncBadge}
+                                  </span>
+                                )}
+                                {acct.isLiveProtected && (
+                                  <span className="dash-tag">
+                                    {copy.accountCard.liveProtectedBadge}
+                                  </span>
+                                )}
+                                <span
+                                  className={`dash-tag ${
+                                    acct.autoEnforce ? "is-accent" : ""
+                                  }`}
+                                >
+                                  {acct.autoEnforce
+                                    ? copy.accountCard.autoEnforceOnBadge
+                                    : copy.accountCard.autoEnforceOffBadge}
+                                </span>
+                              </div>
+                            </div>
+
+                            {acct.note !== null && acct.note.trim() !== "" && (
+                              <p className="dash-traffic-card-note">
+                                <strong>{copy.accountCard.notePrefix}</strong>
+                                {acct.note}
+                              </p>
+                            )}
+
+                            {acct.status === "pending_offair_disable" && (
+                              <p className="dash-traffic-offair-note" role="status">
+                                {acct.pendingDisableReason === "expired"
+                                  ? copy.accountCard.pendingReasonExpired
+                                  : copy.accountCard.pendingReasonQuota}
+                              </p>
+                            )}
+
+                            <div className="dash-traffic-legs is-compact">
+                              <div className="dash-traffic-legs-head">
+                                <small>
+                                  {copy.accountCard.legsHeading(
+                                    acct.bindings.length,
+                                  )}
+                                </small>
+                                <button
+                                  type="button"
+                                  className="dash-traffic-mini-btn"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    isAddingLeg
+                                      ? setAddingLegAcctId(null)
+                                      : openAddLegDrawer(acct)
+                                  }
+                                >
+                                  {isAddingLeg
+                                    ? copy.accountCard.closeAddLeg
+                                    : copy.accountCard.addLegToggle}
+                                </button>
+                              </div>
+
+                              {acct.bindings.length === 0 ? (
+                                <p className="dash-usvc-meta">
+                                  {copy.accountCard.noLegsYet}
+                                </p>
+                              ) : (
+                                <ul>
+                                  {acct.bindings.map((leg) => {
+                                    const fetchedLinks = legLinksByBinding[leg.id];
+                                    const isEditingLegComment =
+                                      editingCommentBindingId === leg.id;
+                                    const isConfirmingLegRemove =
+                                      confirmRemoveBindingId === leg.id;
+                                    const isSwitchingExit =
+                                      switchingExitBindingId === leg.id;
+                                    const isLegOptsOpen = Boolean(
+                                      expandedLegOptsIds[leg.id],
+                                    );
+                                    const legNodeExits =
+                                      (overview?.nodes ?? []).find(
+                                        (n) => n.id === leg.nodeId,
+                                      )?.exitGroups ??
+                                      nodeOptionsCache[leg.nodeId]?.exitGroups ??
+                                      [];
+
+                                    const legNodeMeta = resolveNodeIdentityById(
+                                      leg.nodeId,
+                                      {
+                                        region: leg.nodeRegion,
+                                        domain: leg.nodeDomain,
+                                        ip: leg.nodeIp,
+                                        relayHost: leg.nodeRelayHost,
+                                      },
+                                    );
+                                    const legIpWithPort = legNodeMeta.ip
+                                      ? `${legNodeMeta.ip}:${leg.inboundPort}`
+                                      : legNodeMeta.relayHost
+                                        ? `${legNodeMeta.relayHost}:${leg.inboundPort}`
+                                        : `:${leg.inboundPort}`;
+                                    const matchedExitObj = leg.exitGroupKey
+                                      ? residentialExits.find(
+                                          (ex) =>
+                                            ex.exitKey.toLowerCase() ===
+                                            leg.exitGroupKey!.toLowerCase(),
+                                        )
+                                      : undefined;
+                                    const legExitRegion =
+                                      leg.exitRegion ??
+                                      matchedExitObj?.region ??
+                                      null;
+                                    const legExitDomain =
+                                      leg.exitDomain ??
+                                      matchedExitObj?.exitDomain ??
+                                      null;
+                                    const legExitIp =
+                                      leg.exitIp ??
+                                      matchedExitObj?.exitIp ??
+                                      leg.exitGroupKey ??
+                                      null;
+                                    const hasExitHopBadge =
+                                      (leg.routeStatus === "routed" &&
+                                        Boolean(
+                                          leg.exitLabel ?? leg.exitGroupKey,
+                                        )) ||
+                                      leg.routeStatus === "pending_idle_apply" ||
+                                      leg.routeStatus === "blackhole_blocked" ||
+                                      leg.routeStatus ===
+                                        "direct_datacenter_leak" ||
+                                      leg.inboundPort !== 443;
+                                    const hasActiveSpeed =
+                                      leg.currentUpKbps > 0 ||
+                                      leg.currentDownKbps > 0;
+
+                                    return (
+                                      <li
+                                        key={leg.id}
+                                        className={
+                                          leg.remoteEnabled
+                                            ? "is-leg-on"
+                                            : "is-leg-off"
+                                        }
+                                      >
+                                        <div className="dash-traffic-leg-row1">
+                                          <div className="dash-traffic-leg-ident">
                                             <span
-                                              className="dash-traffic-leg-remark"
-                                              title={copy.accountCard.inboundRemarkTag(
-                                                leg.inboundRemark,
-                                              )}
+                                              className={`dash-traffic-dot ${
+                                                leg.remoteEnabled
+                                                  ? "is-on"
+                                                  : "is-off"
+                                              }`}
+                                              title={
+                                                leg.remoteEnabled
+                                                  ? copy.accountCard.remoteOn
+                                                  : copy.accountCard.remoteOff
+                                              }
+                                            />
+                                            <strong
+                                              className="dash-traffic-leg-node"
+                                              title={
+                                                leg.inboundRemark
+                                                  ? `${leg.nodeLabel} · ${copy.accountCard.inboundRemarkTag(leg.inboundRemark)}`
+                                                  : leg.nodeLabel
+                                              }
                                             >
-                                              ·{" "}
-                                              {copy.accountCard.inboundRemarkTag(
-                                                leg.inboundRemark,
-                                              )}
+                                              {`${leg.nodeCode}:${leg.inboundPort}`}
+                                            </strong>
+                                            <code className="dash-traffic-leg-email">
+                                              {leg.clientEmail}
+                                            </code>
+                                            <span className="dash-traffic-leg-chip">
+                                              {copy.roles[leg.role] ?? leg.role}
                                             </span>
-                                          )
-                                        )}
-                                      </div>
-                                      <div className="dash-traffic-leg-controls">
-                                        <button
-                                          type="button"
-                                          className={`dash-traffic-sub-toggle ${leg.excludeFromSub ? "is-excluded" : "is-included"}`}
-                                          disabled={isBusy}
-                                          onClick={() =>
-                                            void handlePatchLeg(acct.id, leg.id, {
-                                              excludeFromSub: !leg.excludeFromSub,
-                                            })
-                                          }
-                                        >
-                                          {leg.excludeFromSub
-                                            ? copy.accountCard.subExcludedWgTag
-                                            : copy.accountCard.subIncludedTag}
-                                        </button>
-                                        <select
-                                          className="dash-traffic-role-select"
-                                          value={leg.role}
-                                          disabled={isBusy}
-                                          aria-label={copy.provision.roleLabel}
-                                          onChange={(e) =>
-                                            void handlePatchLeg(acct.id, leg.id, {
-                                              role: e.target
-                                                .value as TrafficBindingRole,
-                                            })
-                                          }
-                                        >
-                                          {Object.entries(copy.roles).map(
-                                            ([rCode, rLabel]) => (
-                                              <option key={rCode} value={rCode}>
-                                                {rLabel}
-                                              </option>
-                                            ),
-                                          )}
-                                        </select>
-                                      </div>
-                                    </div>
+                                            <span
+                                              className={`dash-traffic-leg-chip ${
+                                                leg.excludeFromSub
+                                                  ? "is-muted"
+                                                  : "is-sub"
+                                              }`}
+                                            >
+                                              {leg.excludeFromSub
+                                                ? copy.accountCard
+                                                    .subExcludedWgTag
+                                                : copy.accountCard.subIncludedTag}
+                                            </span>
+                                            {leg.clientComment !== "" &&
+                                              leg.clientComment.trim() !==
+                                                acct.displayName.trim() && (
+                                                <span
+                                                  className="dash-traffic-leg-remark"
+                                                  title={copy.accountCard.clientCommentTag(
+                                                    leg.clientComment,
+                                                  )}
+                                                >
+                                                  {copy.accountCard.clientCommentTag(
+                                                    leg.clientComment,
+                                                  )}
+                                                </span>
+                                              )}
+                                          </div>
 
-                                    <div
-                                      className={`dash-traffic-hop-grid${hasExitHopBadge ? "" : " is-single"}`}
-                                    >
-                                      <div className="dash-traffic-hop-box is-relay">
-                                        <div className="dash-traffic-hop-head">
-                                          <div className="dash-traffic-hop-title">
+                                          <div className="dash-traffic-leg-right">
+                                            <span
+                                              className={`dash-traffic-speed ${
+                                                hasActiveSpeed ? "is-live" : ""
+                                              }`}
+                                              title={`${copy.accountCard.legUsageSummary(
+                                                formatBytesGiB(
+                                                  leg.legUsed2xBytes,
+                                                ),
+                                                formatBytesGiB(leg.lastRawUp),
+                                                formatBytesGiB(leg.lastRawDown),
+                                              )} · ↑ ${leg.currentUpKbps} / ↓ ${leg.currentDownKbps} kbps`}
+                                            >
+                                              {`2X ${formatBytesGiB(leg.legUsed2xBytes)}`}
+                                              {hasActiveSpeed
+                                                ? ` · ↑${leg.currentUpKbps} / ↓${leg.currentDownKbps} kbps`
+                                                : ""}
+                                            </span>
+                                            <span className="dash-traffic-leg-actions">
+                                              {leg.inboundPort === 443 &&
+                                                legNodeExits.length > 0 && (
+                                                  <button
+                                                    type="button"
+                                                    className="dash-traffic-mini-btn"
+                                                    disabled={isBusy}
+                                                    onClick={() => {
+                                                      if (isSwitchingExit) {
+                                                        setSwitchingExitBindingId(
+                                                          null,
+                                                        );
+                                                      } else {
+                                                        setSwitchingExitBindingId(
+                                                          leg.id,
+                                                        );
+                                                        setSwitchExitTargetKey(
+                                                          leg.exitGroupKey ??
+                                                            leg.desiredExitGroupKey ??
+                                                            legNodeExits[0]!
+                                                              .exitKey,
+                                                        );
+                                                      }
+                                                    }}
+                                                  >
+                                                    {copy.accountCard.switchExitBtn}
+                                                  </button>
+                                                )}
+                                              <button
+                                                type="button"
+                                                className="dash-traffic-mini-btn"
+                                                disabled={isBusy}
+                                                onClick={() =>
+                                                  void handleFetchLegLinks(
+                                                    acct.id,
+                                                    leg.id,
+                                                  )
+                                                }
+                                              >
+                                                {copiedBindingId === leg.id
+                                                  ? copy.accountCard.copied
+                                                  : copy.accountCard.copyLegLink}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className={`dash-traffic-mini-btn ${
+                                                  isLegOptsOpen ? "is-active" : ""
+                                                }`}
+                                                onClick={() =>
+                                                  setExpandedLegOptsIds((prev) => ({
+                                                    ...prev,
+                                                    [leg.id]: !isLegOptsOpen,
+                                                  }))
+                                                }
+                                              >
+                                                {isLegOptsOpen
+                                                  ? copy.accountCard.legHideMoreBtn
+                                                  : copy.accountCard.legMoreBtn}
+                                              </button>
+                                            </span>
+                                          </div>
+                                        </div>
+
+                                        <div
+                                          className={`dash-traffic-leg-topo ${
+                                            hasExitHopBadge ? "" : "is-single"
+                                          }`}
+                                        >
+                                          <div className="dash-traffic-hop-inline is-relay">
                                             <span className="dash-traffic-hop-eyebrow is-relay">
                                               {copy.accountCard.hopRelayEyebrow}
                                             </span>
-                                            <strong
-                                              title={`${leg.nodeLabel} (${leg.nodeCode})`}
-                                            >
-                                              {`${leg.nodeLabel} (${leg.nodeCode})`}
-                                            </strong>
+                                            <span>
+                                              <b>
+                                                {`${copy.accountCard.kvRegionLabel}:`}
+                                              </b>{" "}
+                                              {legNodeMeta.region ??
+                                                copy.accountCard.kvRegionUnset}
+                                            </span>
+                                            <span>
+                                              <b>
+                                                {`${copy.accountCard.kvDomainLabel}:`}
+                                              </b>{" "}
+                                              <code>
+                                                {legNodeMeta.domain ??
+                                                  copy.accountCard
+                                                    .kvDomainDirectIp}
+                                              </code>
+                                            </span>
+                                            <span>
+                                              <b>
+                                                {`${copy.accountCard.kvIpLabel}:`}
+                                              </b>{" "}
+                                              <code>{legIpWithPort}</code>
+                                            </span>
                                           </div>
-                                          <button
-                                            type="button"
-                                            className="dash-traffic-hop-link"
-                                            onClick={() =>
-                                              void handleOpenNodePanel(leg.nodeId)
-                                            }
-                                          >
-                                            {copy.accountCard.open3xuiShortBtn}
-                                          </button>
-                                        </div>
-                                        <dl className="dash-traffic-kv-rows">
-                                          <dt>{copy.accountCard.kvRegionLabel}</dt>
-                                          <dd
-                                            title={
-                                              legNodeMeta.region ??
-                                              copy.accountCard.kvRegionUnset
-                                            }
-                                          >
-                                            {legNodeMeta.region ??
-                                              copy.accountCard.kvRegionUnset}
-                                          </dd>
-                                          <dt>{copy.accountCard.kvDomainLabel}</dt>
-                                          <dd
-                                            title={
-                                              legNodeMeta.domain ??
-                                              copy.accountCard.kvDomainDirectIp
-                                            }
-                                          >
-                                            <code>
-                                              {legNodeMeta.domain ??
-                                                copy.accountCard.kvDomainDirectIp}
-                                            </code>
-                                          </dd>
-                                          <dt>{copy.accountCard.kvIpLabel}</dt>
-                                          <dd
-                                            title={
-                                              leg.inboundRemark
-                                                ? `${legIpWithPort} · ${leg.inboundRemark}`
-                                                : legIpWithPort
-                                            }
-                                          >
-                                            <code>{legIpWithPort}</code>
-                                          </dd>
-                                        </dl>
-                                      </div>
-                                      {hasExitHopBadge && (
-                                        <span
-                                          className="dash-traffic-hop-arrow"
-                                          aria-hidden="true"
-                                        >
-                                          ➔
-                                        </span>
-                                      )}
-                                      {(leg.routeStatus === "routed" ||
-                                        leg.routeStatus === "pending_idle_apply") &&
-                                        (leg.exitLabel ?? leg.exitGroupKey) && (
-                                          <div className="dash-traffic-hop-box is-exit">
-                                            <div className="dash-traffic-hop-head">
-                                              <div className="dash-traffic-hop-title">
+
+                                          {hasExitHopBadge && (
+                                            <span
+                                              className="dash-traffic-hop-arrow-inline"
+                                              aria-hidden="true"
+                                            >
+                                              ➔
+                                            </span>
+                                          )}
+
+                                          {(leg.routeStatus === "routed" ||
+                                            leg.routeStatus ===
+                                              "pending_idle_apply") &&
+                                            (leg.exitLabel ??
+                                              leg.exitGroupKey) && (
+                                              <div className="dash-traffic-hop-inline is-exit">
                                                 <span className="dash-traffic-hop-eyebrow is-exit">
-                                                  {copy.accountCard.hopExitEyebrow}
-                                                </span>
-                                                <strong
-                                                  title={
-                                                    leg.exitNote ??
-                                                    leg.exitLabel ??
-                                                    leg.exitGroupKey ??
-                                                    ""
+                                                  {
+                                                    copy.accountCard
+                                                      .hopExitEyebrow
                                                   }
-                                                >
+                                                </span>
+                                                <strong>
                                                   {leg.exitNote ??
                                                     leg.exitLabel ??
                                                     leg.exitGroupKey ??
                                                     ""}
                                                 </strong>
-                                              </div>
-                                              {leg.outboundTag !== null &&
-                                                leg.outboundTag !== undefined && (
-                                                  <code className="dash-traffic-out-tag">
-                                                    {leg.outboundTag}
-                                                  </code>
-                                                )}
-                                            </div>
-                                            <dl className="dash-traffic-kv-rows">
-                                              <dt>{copy.accountCard.kvRegionLabel}</dt>
-                                              <dd
-                                                title={
-                                                  legExitRegion ??
-                                                  copy.accountCard.kvRegionUnset
-                                                }
-                                              >
-                                                {legExitRegion ??
-                                                  copy.accountCard.kvRegionUnset}
-                                              </dd>
-                                              <dt>{copy.accountCard.kvDomainLabel}</dt>
-                                              <dd
-                                                title={
-                                                  legExitDomain ??
-                                                  copy.accountCard.kvDomainDirectIp
-                                                }
-                                              >
-                                                <code>
-                                                  {legExitDomain ??
+                                                <span>
+                                                  <b>
+                                                    {`${copy.accountCard.kvRegionLabel}:`}
+                                                  </b>{" "}
+                                                  {legExitRegion ??
                                                     copy.accountCard
-                                                      .kvDomainDirectIp}
-                                                </code>
-                                              </dd>
-                                              <dt>{copy.accountCard.kvIpLabel}</dt>
-                                              <dd title={legExitIp ?? "—"}>
-                                                <code>{legExitIp ?? "—"}</code>
-                                              </dd>
-                                            </dl>
-                                            {leg.routeStatus ===
-                                              "pending_idle_apply" && (
-                                              <div className="dash-traffic-pending-target">
-                                                {copy.accountCard.routePendingSwitchBanner(
-                                                  [
-                                                    leg.desiredExitRegion,
-                                                    leg.desiredExitLabel ??
-                                                      leg.desiredExitGroupKey,
-                                                    leg.desiredExitDomain,
-                                                  ]
-                                                    .filter(
-                                                      (x): x is string =>
-                                                        Boolean(x && x.trim() !== ""),
-                                                    )
-                                                    .join(" · ") || "—",
+                                                      .kvRegionUnset}
+                                                </span>
+                                                <span>
+                                                  <b>
+                                                    {`${copy.accountCard.kvDomainLabel}:`}
+                                                  </b>{" "}
+                                                  <code>
+                                                    {legExitDomain ??
+                                                      copy.accountCard
+                                                        .kvDomainDirectIp}
+                                                  </code>
+                                                </span>
+                                                <span>
+                                                  <b>
+                                                    {`${copy.accountCard.kvIpLabel}:`}
+                                                  </b>{" "}
+                                                  <code>{legExitIp ?? "—"}</code>
+                                                </span>
+                                                {leg.routeStatus ===
+                                                  "pending_idle_apply" && (
+                                                  <span className="dash-traffic-pending-inline">
+                                                    {copy.accountCard.routePendingSwitchBanner(
+                                                      [
+                                                        leg.desiredExitRegion,
+                                                        leg.desiredExitLabel ??
+                                                          leg.desiredExitGroupKey,
+                                                        leg.desiredExitDomain,
+                                                      ]
+                                                        .filter(
+                                                          (
+                                                            x,
+                                                          ): x is string =>
+                                                            Boolean(
+                                                              x &&
+                                                                x.trim() !== "",
+                                                            ),
+                                                        )
+                                                        .join(" · ") || "—",
+                                                    )}
+                                                  </span>
                                                 )}
                                               </div>
                                             )}
-                                          </div>
-                                        )}
-                                      {leg.routeStatus === "pending_idle_apply" &&
-                                        !(leg.exitLabel ?? leg.exitGroupKey) && (
-                                          <div className="dash-traffic-hop-box is-pending">
-                                            <div className="dash-traffic-hop-head">
-                                              <strong>
-                                                {copy.accountCard.routePendingIdleBadge(
-                                                  [
-                                                    leg.desiredExitRegion,
-                                                    leg.desiredExitLabel ??
-                                                      leg.desiredExitGroupKey,
-                                                    leg.desiredExitDomain,
-                                                  ]
-                                                    .filter(
-                                                      (x): x is string =>
-                                                        Boolean(x && x.trim() !== ""),
-                                                    )
-                                                    .join(" · ") || "—",
-                                                )}
-                                              </strong>
-                                            </div>
-                                          </div>
-                                        )}
-                                      {leg.routeStatus === "blackhole_blocked" && (
-                                        <div className="dash-traffic-hop-box is-danger">
-                                          <div className="dash-traffic-hop-head">
-                                            <strong>
-                                              {copy.accountCard.routeBlackholeBadge}
-                                            </strong>
-                                          </div>
-                                        </div>
-                                      )}
-                                      {leg.routeStatus ===
-                                        "direct_datacenter_leak" && (
-                                        <div className="dash-traffic-hop-box is-danger">
-                                          <div className="dash-traffic-hop-head">
-                                            <strong>
-                                              {copy.accountCard.routeDirectLeakBadge}
-                                            </strong>
-                                          </div>
-                                        </div>
-                                      )}
-                                      {leg.inboundPort !== 443 &&
-                                        leg.routeStatus !== "routed" &&
-                                        leg.routeStatus !== "pending_idle_apply" &&
-                                        leg.routeStatus !== "blackhole_blocked" &&
-                                        leg.routeStatus !==
-                                          "direct_datacenter_leak" && (
-                                          <div className="dash-traffic-hop-box is-neutral">
-                                            <div className="dash-traffic-hop-head">
-                                              <strong>
-                                                {copy.accountCard.legDirectNon443Tag(
-                                                  leg.inboundPort,
-                                                )}
-                                              </strong>
-                                            </div>
-                                          </div>
-                                        )}
-                                    </div>
 
-                                    <div className="dash-traffic-leg-footbar">
-                                      <span className="dash-traffic-speed">
-                                        {copy.accountCard.legUsageSummary(
-                                          formatBytesGiB(leg.legUsed2xBytes),
-                                          formatBytesGiB(leg.lastRawUp),
-                                          formatBytesGiB(leg.lastRawDown),
-                                        )}{" "}
-                                        · ↑ {leg.currentUpKbps} / ↓{" "}
-                                        {leg.currentDownKbps} kbps
-                                      </span>
-                                      <span className="dash-traffic-leg-actions">
-                                        {leg.inboundPort === 443 &&
-                                          legNodeExits.length > 0 && (
+                                          {leg.routeStatus ===
+                                            "pending_idle_apply" &&
+                                            !(
+                                              leg.exitLabel ?? leg.exitGroupKey
+                                            ) && (
+                                              <div className="dash-traffic-hop-inline is-pending">
+                                                <strong>
+                                                  {copy.accountCard.routePendingIdleBadge(
+                                                    [
+                                                      leg.desiredExitRegion,
+                                                      leg.desiredExitLabel ??
+                                                        leg.desiredExitGroupKey,
+                                                      leg.desiredExitDomain,
+                                                    ]
+                                                      .filter(
+                                                        (x): x is string =>
+                                                          Boolean(
+                                                            x &&
+                                                              x.trim() !== "",
+                                                          ),
+                                                      )
+                                                      .join(" · ") || "—",
+                                                  )}
+                                                </strong>
+                                              </div>
+                                            )}
+
+                                          {leg.routeStatus ===
+                                            "blackhole_blocked" && (
+                                            <div className="dash-traffic-hop-inline is-danger">
+                                              <strong>
+                                                {
+                                                  copy.accountCard
+                                                    .routeBlackholeBadge
+                                                }
+                                              </strong>
+                                            </div>
+                                          )}
+
+                                          {leg.routeStatus ===
+                                            "direct_datacenter_leak" && (
+                                            <div className="dash-traffic-hop-inline is-danger">
+                                              <strong>
+                                                {
+                                                  copy.accountCard
+                                                    .routeDirectLeakBadge
+                                                }
+                                              </strong>
+                                            </div>
+                                          )}
+
+                                          {leg.inboundPort !== 443 &&
+                                            leg.routeStatus !== "routed" &&
+                                            leg.routeStatus !==
+                                              "pending_idle_apply" &&
+                                            leg.routeStatus !==
+                                              "blackhole_blocked" &&
+                                            leg.routeStatus !==
+                                              "direct_datacenter_leak" && (
+                                              <div className="dash-traffic-hop-inline is-neutral">
+                                                <span>
+                                                  {copy.accountCard.legDirectNon443Tag(
+                                                    leg.inboundPort,
+                                                  )}
+                                                </span>
+                                              </div>
+                                            )}
+                                        </div>
+
+                                        {isLegOptsOpen && (
+                                          <div className="dash-traffic-leg-optbar">
+                                            <select
+                                              className="dash-traffic-role-select"
+                                              value={leg.role}
+                                              disabled={isBusy}
+                                              aria-label={
+                                                copy.provision.roleLabel
+                                              }
+                                              onChange={(e) =>
+                                                void handlePatchLeg(
+                                                  acct.id,
+                                                  leg.id,
+                                                  {
+                                                    role: e.target
+                                                      .value as TrafficBindingRole,
+                                                  },
+                                                )
+                                              }
+                                            >
+                                              {Object.entries(copy.roles).map(
+                                                ([rCode, rLabel]) => (
+                                                  <option
+                                                    key={rCode}
+                                                    value={rCode}
+                                                  >
+                                                    {rLabel}
+                                                  </option>
+                                                ),
+                                              )}
+                                            </select>
+                                            <button
+                                              type="button"
+                                              className={`dash-traffic-sub-toggle ${
+                                                leg.excludeFromSub
+                                                  ? "is-excluded"
+                                                  : "is-included"
+                                              }`}
+                                              disabled={isBusy}
+                                              onClick={() =>
+                                                void handlePatchLeg(
+                                                  acct.id,
+                                                  leg.id,
+                                                  {
+                                                    excludeFromSub:
+                                                      !leg.excludeFromSub,
+                                                  },
+                                                )
+                                              }
+                                            >
+                                              {leg.excludeFromSub
+                                                ? copy.accountCard
+                                                    .subExcludedWgTag
+                                                : copy.accountCard
+                                                    .subIncludedTag}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="dash-traffic-mini-btn"
+                                              onClick={() =>
+                                                void handleOpenNodePanel(
+                                                  leg.nodeId,
+                                                )
+                                              }
+                                            >
+                                              {copy.accountCard.open3xuiShortBtn}
+                                            </button>
                                             <button
                                               type="button"
                                               className="dash-traffic-mini-btn"
                                               disabled={isBusy}
                                               onClick={() => {
-                                                if (isSwitchingExit) {
-                                                  setSwitchingExitBindingId(null);
+                                                if (isEditingLegComment) {
+                                                  setEditingCommentBindingId(
+                                                    null,
+                                                  );
                                                 } else {
-                                                  setSwitchingExitBindingId(leg.id);
-                                                  setSwitchExitTargetKey(
-                                                    leg.exitGroupKey ??
-                                                      leg.desiredExitGroupKey ??
-                                                      legNodeExits[0]!.exitKey,
+                                                  setEditingCommentBindingId(
+                                                    leg.id,
+                                                  );
+                                                  setLegCommentDraft(
+                                                    leg.clientComment,
                                                   );
                                                 }
                                               }}
                                             >
-                                              {copy.accountCard.switchExitBtn}
+                                              {copy.accountCard.editLegComment}
                                             </button>
-                                          )}
-                                        <button
-                                          type="button"
-                                          className="dash-traffic-mini-btn"
-                                          disabled={isBusy}
-                                          onClick={() =>
-                                            void handleFetchLegLinks(acct.id, leg.id)
-                                          }
-                                        >
-                                          {copiedBindingId === leg.id
-                                            ? copy.accountCard.copied
-                                            : copy.accountCard.copyLegLink}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="dash-traffic-mini-btn"
-                                          disabled={isBusy}
-                                          onClick={() => {
-                                            if (isEditingLegComment) {
-                                              setEditingCommentBindingId(null);
-                                            } else {
-                                              setEditingCommentBindingId(leg.id);
-                                              setLegCommentDraft(leg.clientComment);
-                                            }
-                                          }}
-                                        >
-                                          {copy.accountCard.editLegComment}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="dash-traffic-mini-btn"
-                                          disabled={isBusy}
-                                          onClick={() =>
-                                            void handlePatchLeg(acct.id, leg.id, {
-                                              enabled: !leg.remoteEnabled,
-                                            })
-                                          }
-                                        >
-                                          {leg.remoteEnabled
-                                            ? copy.accountCard.disableLegBtn
-                                            : copy.accountCard.enableLegBtn}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="dash-traffic-mini-btn is-danger"
-                                          disabled={isBusy}
-                                          onClick={() => {
-                                            if (isConfirmingLegRemove) {
-                                              setConfirmRemoveBindingId(null);
-                                            } else {
-                                              setConfirmRemoveBindingId(leg.id);
-                                              setRemoveLegAlsoRemote(false);
-                                            }
-                                          }}
-                                        >
-                                          {copy.accountCard.removeLegBtn}
-                                        </button>
-                                      </span>
-                                    </div>
+                                            <button
+                                              type="button"
+                                              className="dash-traffic-mini-btn"
+                                              disabled={isBusy}
+                                              onClick={() =>
+                                                void handlePatchLeg(
+                                                  acct.id,
+                                                  leg.id,
+                                                  {
+                                                    enabled: !leg.remoteEnabled,
+                                                  },
+                                                )
+                                              }
+                                            >
+                                              {leg.remoteEnabled
+                                                ? copy.accountCard.disableLegBtn
+                                                : copy.accountCard.enableLegBtn}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="dash-traffic-mini-btn is-danger"
+                                              disabled={isBusy}
+                                              onClick={() => {
+                                                if (isConfirmingLegRemove) {
+                                                  setConfirmRemoveBindingId(
+                                                    null,
+                                                  );
+                                                } else {
+                                                  setConfirmRemoveBindingId(
+                                                    leg.id,
+                                                  );
+                                                  setRemoveLegAlsoRemote(false);
+                                                }
+                                              }}
+                                            >
+                                              {copy.accountCard.removeLegBtn}
+                                            </button>
+                                          </div>
+                                        )}
 
                                     {leg.emailMismatchAlert !== null && (
                                       <div
@@ -4907,7 +5406,7 @@ export function AdminTrafficPanel({
                                                       formatExitPickerLabel(ex),
                                                       ex.primaryAccountCount,
                                                       ex.primaryAccountNames.join(
-                                                        "、",
+                                                        listSep,
                                                       ),
                                                       ex.backupAccountCount,
                                                     )}
@@ -5276,7 +5775,7 @@ export function AdminTrafficPanel({
                                                     formatExitPickerLabel(ex),
                                                     ex.primaryAccountCount,
                                                     ex.primaryAccountNames.join(
-                                                      "、",
+                                                      listSep,
                                                     ),
                                                     ex.backupAccountCount,
                                                   )}
@@ -5455,225 +5954,166 @@ export function AdminTrafficPanel({
                                 </button>
                               </div>
                             </form>
-                          )}
-                        </div>
+                            )}
+                          </div>
 
-                        {createdSubUrl !== undefined && (
-                          <div className="dash-invite-created" role="status">
-                            <strong>{copy.accountCard.subUrlCreated}</strong>
-                            <code>{createdSubUrl}</code>
-                            <small
-                              style={{
-                                display: "block",
-                                margin: "4px 0 8px",
-                                color: "var(--cc-text-3)",
-                                fontSize: 12,
-                                lineHeight: 1.5,
-                              }}
-                            >
-                              {copy.accountCard.subUrlClientHint}
-                            </small>
-                            <div>
+                          <div className="dash-traffic-actions-bar is-clean">
+                            <div className="dash-traffic-actions-group">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setCopiedClashAcctId(null);
-                                  void navigator.clipboard
-                                    ?.writeText(createdSubUrl)
-                                    .then(() => setCopiedAcctId(acct.id));
-                                }}
+                                disabled={isBusy}
+                                onClick={() =>
+                                  setAccountActionDrawer(acct.id, "topup")
+                                }
                               >
-                                {copiedAcctId === acct.id
-                                  ? copy.accountCard.copied
-                                  : copy.accountCard.copy}
+                                {copy.accountCard.topupToggleBtn}
                               </button>
                               <button
                                 type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  setAccountActionDrawer(acct.id, "extend")
+                                }
+                              >
+                                {copy.accountCard.extendToggleBtn}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
                                 onClick={() => {
-                                  const clashUrl = `${createdSubUrl}${createdSubUrl.includes("?") ? "&" : "?"}format=clash`;
-                                  setCopiedAcctId(null);
-                                  void navigator.clipboard
-                                    ?.writeText(clashUrl)
-                                    .then(() => setCopiedClashAcctId(acct.id));
+                                  setCardDeliverLineLabel(acct.displayName);
+                                  setCardDeliverTargetKey(
+                                    acct.serviceId !== null
+                                      ? `service:${acct.serviceId}`
+                                      : acct.grantId !== null
+                                        ? `grant:${acct.grantId}`
+                                        : "none",
+                                  );
+                                  const matchedMon = activeMonitorTargets.find((t) =>
+                                    acctTopo.relayCodes.some(
+                                      (rc) =>
+                                        t.key.toLowerCase().includes(rc.toLowerCase()) ||
+                                        t.label.toLowerCase().includes(rc.toLowerCase()),
+                                    ),
+                                  );
+                                  if (matchedMon !== undefined) {
+                                    setCardDeliverMonitorKey(matchedMon.key);
+                                  }
+                                  void ensureBuyerDirectoryLoaded(buyerSearchText);
+                                  void ensureMonitorTargetsLoaded();
+                                  setAccountActionDrawer(acct.id, "deliver");
                                 }}
                               >
-                                {copiedClashAcctId === acct.id
-                                  ? copy.accountCard.copiedClashSubBtn
-                                  : copy.accountCard.copyClashSubBtn}
+                                {copy.accountCard.deliverToBuyerBtn}
                               </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  isEditing
+                                    ? setEditingAccountId(null)
+                                    : openAccountEditor(acct)
+                                }
+                              >
+                                {isEditing
+                                  ? copy.accountCard.closeEdit
+                                  : copy.accountCard.editToggle}
+                              </button>
+                              {isDisabledStatus && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void handleAccountQuickAction(acct.id, () =>
+                                      setAdminTrafficAccountEnable(
+                                        csrfToken!,
+                                        acct.id,
+                                        true,
+                                      ),
+                                    )
+                                  }
+                                >
+                                  {copy.accountCard.hotEnable}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="dash-traffic-actions-group">
+                              {showMoreAcctActions && (
+                                <>
+                                  {acct.hasAggregatedSubToken && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        setAccountActionDrawer(
+                                          acct.id,
+                                          "confirm_rotate_sub",
+                                        )
+                                      }
+                                    >
+                                      {copy.accountCard.rotateSubUrlBtn}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      setAccountActionDrawer(
+                                        acct.id,
+                                        "confirm_reset",
+                                      )
+                                    }
+                                  >
+                                    {copy.accountCard.resetCycle}
+                                  </button>
+                                  {!isDisabledStatus && (
+                                    <button
+                                      type="button"
+                                      className="is-danger-outline"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        setAccountActionDrawer(
+                                          acct.id,
+                                          "confirm_disable",
+                                        )
+                                      }
+                                    >
+                                      {copy.accountCard.hotDisable}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="is-danger-outline"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      if (isConfirmingAcctDelete) {
+                                        setConfirmDeleteAcctId(null);
+                                      } else {
+                                        setConfirmDeleteAcctId(acct.id);
+                                        setDeleteAcctAlsoRemote(false);
+                                      }
+                                    }}
+                                  >
+                                    {copy.accountCard.deleteAccountBtn}
+                                  </button>
+                                </>
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setQrView({
-                                    title: copy.accountCard.qrModalTitleSub,
-                                    label: `${acct.displayName} (${acct.accountKey})`,
-                                    value: createdSubUrl,
-                                  })
+                                  setMoreAcctActionsIds((prev) => ({
+                                    ...prev,
+                                    [acct.id]: !showMoreAcctActions,
+                                  }))
                                 }
                               >
-                                {copy.accountCard.qrCodeBtn}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setGeneratedSubByAcct((prev) => {
-                                    const next = { ...prev };
-                                    delete next[acct.id];
-                                    return next;
-                                  })
-                                }
-                              >
-                                {copy.accountCard.collapseDrawerBtn}
+                                {showMoreAcctActions
+                                  ? copy.accountCard.hideMoreActionsBtn
+                                  : copy.accountCard.moreActionsBtn}
                               </button>
                             </div>
                           </div>
-                        )}
-
-                        <div className="dash-traffic-actions-bar">
-                          <div className="dash-traffic-actions-group">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                setAccountActionDrawer(acct.id, "topup")
-                              }
-                            >
-                              {copy.accountCard.topupToggleBtn}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                setAccountActionDrawer(acct.id, "extend")
-                              }
-                            >
-                              {copy.accountCard.extendToggleBtn}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                void handleCopyOrRotateSubToken(acct.id, false)
-                              }
-                            >
-                              {copy.accountCard.genSubToken}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => {
-                                setCardDeliverLineLabel(acct.displayName);
-                                setCardDeliverTargetKey(
-                                  acct.serviceId !== null
-                                    ? `service:${acct.serviceId}`
-                                    : acct.grantId !== null
-                                      ? `grant:${acct.grantId}`
-                                      : "none",
-                                );
-                                const matchedMon = activeMonitorTargets.find((t) =>
-                                  acctTopo.relayCodes.some(
-                                    (rc) =>
-                                      t.key.toLowerCase().includes(rc.toLowerCase()) ||
-                                      t.label.toLowerCase().includes(rc.toLowerCase()),
-                                  ),
-                                );
-                                if (matchedMon !== undefined) {
-                                  setCardDeliverMonitorKey(matchedMon.key);
-                                }
-                                void ensureBuyerDirectoryLoaded(buyerSearchText);
-                                void ensureMonitorTargetsLoaded();
-                                setAccountActionDrawer(acct.id, "deliver");
-                              }}
-                            >
-                              {copy.accountCard.deliverToBuyerBtn}
-                            </button>
-                          </div>
-
-                          <div className="dash-traffic-actions-group">
-                            {acct.hasAggregatedSubToken && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  setAccountActionDrawer(
-                                    acct.id,
-                                    "confirm_rotate_sub",
-                                  )
-                                }
-                              >
-                                {copy.accountCard.rotateSubUrlBtn}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                setAccountActionDrawer(acct.id, "confirm_reset")
-                              }
-                            >
-                              {copy.accountCard.resetCycle}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                isEditing
-                                  ? setEditingAccountId(null)
-                                  : openAccountEditor(acct)
-                              }
-                            >
-                              {isEditing
-                                ? copy.accountCard.closeEdit
-                                : copy.accountCard.editToggle}
-                            </button>
-                            {isDisabledStatus ? (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  void handleAccountQuickAction(acct.id, () =>
-                                    setAdminTrafficAccountEnable(
-                                      csrfToken!,
-                                      acct.id,
-                                      true,
-                                    ),
-                                  )
-                                }
-                              >
-                                {copy.accountCard.hotEnable}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="is-danger-outline"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  setAccountActionDrawer(
-                                    acct.id,
-                                    "confirm_disable",
-                                  )
-                                }
-                              >
-                                {copy.accountCard.hotDisable}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="is-danger-outline"
-                              disabled={isBusy}
-                              onClick={() => {
-                                if (isConfirmingAcctDelete) {
-                                  setConfirmDeleteAcctId(null);
-                                } else {
-                                  setConfirmDeleteAcctId(acct.id);
-                                  setDeleteAcctAlsoRemote(false);
-                                }
-                              }}
-                            >
-                              {copy.accountCard.deleteAccountBtn}
-                            </button>
-                          </div>
-                        </div>
 
                         {activeDrawer === "topup" && (
                           <div className="dash-traffic-leg-drawer">
@@ -6419,6 +6859,8 @@ export function AdminTrafficPanel({
                             </div>
                           </form>
                         )}
+                          </div>
+                        )}
                       </article>
                     );
                   })}
@@ -6429,11 +6871,29 @@ export function AdminTrafficPanel({
 
           {subview === "nodes" && (
             <div>
-              <p className="dash-usvc-lead">{copy.nodes.lead}</p>
-              <form
-                className="dash-traffic-form-card"
-                onSubmit={(e) => void handleCreateNode(e)}
-              >
+              <div className="dash-traffic-nodes-topbar">
+                <p className="dash-usvc-lead">{copy.nodes.lead}</p>
+                {(overview?.nodes ?? []).length > 0 && (
+                  <button
+                    type="button"
+                    className={
+                      showCreateNodeForm
+                        ? "dash-traffic-btn-secondary"
+                        : "dash-primary-link"
+                    }
+                    onClick={() => setShowCreateNodeForm((v) => !v)}
+                  >
+                    {showCreateNodeForm
+                      ? copy.nodes.hideAddNodeBtn
+                      : copy.nodes.showAddNodeBtn}
+                  </button>
+                )}
+              </div>
+              {(showCreateNodeForm || (overview?.nodes ?? []).length === 0) && (
+                <form
+                  className="dash-traffic-form-card"
+                  onSubmit={(e) => void handleCreateNode(e)}
+                >
                 <div className="dash-traffic-grid-12">
                   <label className="dash-traffic-field dash-traffic-span-4">
                     <span className="dash-traffic-field-label">
@@ -6549,8 +7009,18 @@ export function AdminTrafficPanel({
                   >
                     {creatingNode ? copy.nodes.adding : copy.nodes.addNode}
                   </button>
+                  {(overview?.nodes ?? []).length > 0 && (
+                    <button
+                      type="button"
+                      className="dash-usvc-ghost"
+                      onClick={() => setShowCreateNodeForm(false)}
+                    >
+                      {copy.accountCard.cancelAction}
+                    </button>
+                  )}
                 </div>
               </form>
+              )}
 
               {(overview?.nodes ?? []).length === 0 ? (
                 <p className="dash-plan-empty">{copy.nodes.empty}</p>
@@ -6645,71 +7115,96 @@ export function AdminTrafficPanel({
                         )}
 
                         <div className="dash-traffic-node-exits">
-                          <strong>
-                            {copy.nodes.nodeExitsHeading(nodeExits.length)}
-                          </strong>
+                          <div className="dash-traffic-legs-head">
+                            <strong>
+                              {copy.nodes.nodeExitsHeading(nodeExits.length)}
+                            </strong>
+                            {nodeExits.length > 3 && (
+                              <button
+                                type="button"
+                                className="dash-traffic-mini-btn"
+                                onClick={() =>
+                                  setExpandedNodeExitIds((prev) => ({
+                                    ...prev,
+                                    [node.id]: !prev[node.id],
+                                  }))
+                                }
+                              >
+                                {expandedNodeExitIds[node.id]
+                                  ? copy.nodes.collapseNodeExitsBtn
+                                  : copy.nodes.showAllNodeExitsBtn(
+                                      nodeExits.length,
+                                    )}
+                              </button>
+                            )}
+                          </div>
                           {nodeExits.length === 0 ? (
                             <p className="dash-usvc-meta">
                               {copy.nodes.nodeExitsEmpty}
                             </p>
                           ) : (
                             <ul>
-                              {nodeExits.map((ex) => (
-                                <li key={ex.exitKey}>
-                                  <span>
-                                    <strong>{ex.displayLabel}</strong>
-                                    {ex.liveTag !== null && (
-                                      <span className="dash-traffic-meta-chip">
-                                        {ex.liveTag}
-                                      </span>
-                                    )}
-                                    {ex.appTag !== null && (
-                                      <span className="dash-traffic-meta-chip">
-                                        {ex.appTag}
-                                      </span>
-                                    )}
-                                    {ex.wgTag !== null && (
-                                      <span className="dash-traffic-meta-chip">
-                                        {ex.wgTag}
-                                      </span>
-                                    )}
-                                  </span>
-                                  <span>
-                                    {ex.primaryAccountCount === 0 ? (
-                                      <span className="dash-tag is-handled">
-                                        {copy.accountCard.exitIdleBadge}
-                                      </span>
-                                    ) : (
-                                      <span
-                                        className={`dash-tag ${
-                                          ex.primaryAccountCount >= 2
-                                            ? "is-warn"
-                                            : "is-accent"
-                                        }`}
-                                        title={`${copy.accountCard.exitPrimarySummary(ex.primaryAccountCount)}${
-                                          ex.primaryAccountNames.length > 0
-                                            ? `: ${ex.primaryAccountNames.join("、")}`
-                                            : ""
-                                        }`}
-                                      >
-                                        {`${copy.accountCard.exitPrimarySummary(ex.primaryAccountCount)}${
-                                          ex.primaryAccountNames.length > 0
-                                            ? `: ${ex.primaryAccountNames.join("、")}`
-                                            : ""
-                                        }`}
-                                      </span>
-                                    )}{" "}
-                                    {ex.backupAccountCount > 0 && (
-                                      <span
-                                        className="dash-tag"
-                                        title={`${copy.accountCard.exitBackupSummary(ex.backupAccountCount)}: ${ex.backupAccountNames.join("、")}`}
-                                      >
-                                        {`${copy.accountCard.exitBackupSummary(ex.backupAccountCount)}: ${ex.backupAccountNames.join("、")}`}
-                                      </span>
-                                    )}
-                                  </span>
-                                </li>
-                              ))}
+                              {(expandedNodeExitIds[node.id]
+                                ? nodeExits
+                                : nodeExits.slice(0, 3)
+                              ).map((ex) => {
+                                const rawTags = [
+                                  ex.liveTag,
+                                  ex.appTag,
+                                  ex.wgTag,
+                                ].filter((x): x is string => Boolean(x));
+                                return (
+                                  <li key={ex.exitKey} className="is-compact-row">
+                                    <span>
+                                      <strong>{ex.displayLabel}</strong>
+                                      {rawTags.length > 0 && (
+                                        <span
+                                          className="dash-traffic-meta-chip"
+                                          title={rawTags.join(" · ")}
+                                        >
+                                          {copy.nodes.exitChannelsBadge(
+                                            rawTags.length,
+                                          )}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span>
+                                      {ex.primaryAccountCount === 0 ? (
+                                        <span className="dash-tag is-handled">
+                                          {copy.accountCard.exitIdleBadge}
+                                        </span>
+                                      ) : (
+                                        <span
+                                          className={`dash-tag ${
+                                            ex.primaryAccountCount >= 2
+                                              ? "is-warn"
+                                              : "is-accent"
+                                          }`}
+                                          title={`${copy.accountCard.exitPrimarySummary(ex.primaryAccountCount)}${
+                                            ex.primaryAccountNames.length > 0
+                                              ? `: ${ex.primaryAccountNames.join(listSep)}`
+                                              : ""
+                                          }`}
+                                        >
+                                          {`${copy.accountCard.exitPrimarySummary(ex.primaryAccountCount)}${
+                                            ex.primaryAccountNames.length > 0
+                                              ? `: ${ex.primaryAccountNames.join(listSep)}`
+                                              : ""
+                                          }`}
+                                        </span>
+                                      )}{" "}
+                                      {ex.backupAccountCount > 0 && (
+                                        <span
+                                          className="dash-tag"
+                                          title={`${copy.accountCard.exitBackupSummary(ex.backupAccountCount)}: ${ex.backupAccountNames.join(listSep)}`}
+                                        >
+                                          {`${copy.accountCard.exitBackupSummary(ex.backupAccountCount)}: ${ex.backupAccountNames.join(listSep)}`}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </li>
+                                );
+                              })}
                             </ul>
                           )}
                         </div>
@@ -6810,9 +7305,7 @@ export function AdminTrafficPanel({
                         <small className="dash-traffic-node-foot-note">
                           {node.bindingCount > 0
                             ? copy.nodes.deleteNodeBlockedHint(node.bindingCount)
-                            : lang === "zh"
-                              ? "当前无绑定客户线路，可随时修改或移除该节点。"
-                              : "No client legs bound to this relay node."}
+                            : copy.nodes.noBindingsSafeEditHint}
                         </small>
 
                         {isConfirmingRollback &&
