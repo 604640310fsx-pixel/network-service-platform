@@ -368,13 +368,16 @@ test("multi-residential-exit topology, cross-node client search, pending route a
   }
 });
 
-test("progressive-disclosure layout defaults to collapsed exit overview and account rows, and en.adminTraffic has zero CJK leaks", () => {
+test("progressive-disclosure layout defaults to collapsed exit overview and account rows, guards non-443 direct ports, and en.adminTraffic has zero CJK leaks", () => {
   const panelSource = readFileSync(
     new URL("../app/components/dashboard/AdminTrafficPanel.tsx", import.meta.url),
     "utf8",
   );
   assert.match(panelSource, /useState\(true\);\s*\n\s*const \[topoRelayTab/);
   assert.match(panelSource, /expandedAcctIds,\s*setExpandedAcctIds\]\s*=\s*useState<Record<number,\s*boolean>>\(\{\}\)/);
+  assert.match(panelSource, /function isUnexpectedDirectLeak\(/);
+  assert.match(panelSource, /dash-traffic-kpi-btn/);
+  assert.match(panelSource, /dash-traffic-quick-rename/);
 
   function assertNoCjkInTree(enNode: unknown, zhNode: unknown, path: string): void {
     assert.equal(typeof enNode, typeof zhNode, `type mismatch at ${path}`);
@@ -383,7 +386,7 @@ test("progressive-disclosure layout defaults to collapsed exit overview and acco
       return;
     }
     if (typeof enNode === "function") {
-      const sample = (enNode as (...args: unknown[]) => string)(1, 2, "Demo", 4);
+      const sample = (enNode as (...args: unknown[]) => string)(2, "2026/12/13", "Demo", 4);
       assert.doesNotMatch(String(sample), CJK, `CJK leak in fn ${path}: ${sample}`);
       return;
     }

@@ -364,6 +364,9 @@ button.dash-action strong { color: var(--cc-text-3); font-weight: 500; }
 
 .dash-traffic-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
 .dash-traffic-kpis .dash-stat { padding: 12px 15px; }
+.dash-traffic-kpis .dash-traffic-kpi-btn { width: 100%; text-align: left; font: inherit; cursor: pointer; transition: border-color 0.16s ease, background 0.16s ease; }
+.dash-traffic-kpis .dash-traffic-kpi-btn:hover { border-color: var(--cc-accent-line); }
+.dash-traffic-kpis .dash-traffic-kpi-btn.is-active { border-color: var(--cc-accent); background: var(--cc-accent-tint); }
 .dash-traffic-kpis .dash-stat > strong { margin: 4px 0 3px; font-size: 22px; }
 .dash-traffic-kpis .dash-stat > small { align-items: flex-start; line-height: 1.4; font-size: 11px; }
 .dash-traffic-kpis .dash-stat > small i { margin-top: 4px; }
@@ -538,8 +541,18 @@ label.dash-traffic-check-row span { flex: 1 1 auto; min-width: 0; color: var(--c
 .dash-traffic-ident-main { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .dash-traffic-chevron { flex: 0 0 11px; width: 11px; color: var(--cc-text-4); font-size: 12px; line-height: 1; user-select: none; }
 .dash-traffic-ident-main > strong { min-width: 0; color: var(--cc-text); font-size: 14px; font-weight: 600; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dash-traffic-rename-trigger { flex: 0 0 auto; height: 21px; padding: 0 7px; border: 1px solid var(--cc-hairline); border-radius: 5px; background: var(--cc-inset); color: var(--cc-text-3); font: inherit; font-size: 11px; cursor: pointer; opacity: 0.72; transition: opacity 0.15s ease, border-color 0.15s ease, color 0.15s ease; }
+.dash-traffic-acct-summary:hover .dash-traffic-rename-trigger,
+.dash-traffic-rename-trigger:hover,
+.dash-traffic-rename-trigger.is-active { opacity: 1; border-color: var(--cc-accent-line); color: var(--cc-text); background: var(--cc-accent-tint); }
 .dash-traffic-key-code { flex: 0 0 auto; padding: 1px 6px; border: 1px solid var(--cc-hairline); border-radius: 5px; background: var(--cc-inset); color: var(--cc-text-3); font-size: 11px; }
 .dash-traffic-col-ident > small { padding-left: 18px; color: var(--cc-text-3); font-size: 11.5px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.dash-traffic-quick-rename { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--cc-accent-line); border-radius: 9px; background: var(--cc-inset); }
+.dash-traffic-quick-rename input[type="text"] { flex: 1 1 200px; min-width: 0; height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--cc-line); border-radius: 7px; background: var(--cc-card); color: var(--cc-text); font: inherit; font-size: 12.5px; }
+.dash-traffic-quick-rename input[type="text"]:focus { border-color: var(--cc-accent-line); outline: none; }
+.dash-traffic-quick-rename .dash-primary-link { height: 34px; padding: 0 13px; border-radius: 7px; font-size: 12.5px; }
+.dash-traffic-quick-rename .dash-traffic-mini-btn { height: 34px; padding: 0 11px; border-radius: 7px; font-size: 12px; }
 
 .dash-traffic-col-route { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .dash-traffic-route-line { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; }
@@ -556,6 +569,8 @@ label.dash-traffic-check-row span { flex: 1 1 auto; min-width: 0; color: var(--c
 .dash-traffic-pct.is-danger { color: #e0575b; }
 .dash-traffic-mini-bar { height: 5px; border-radius: 999px; background: var(--cc-line); overflow: hidden; }
 .dash-traffic-col-expiry { font-size: 11px; color: var(--cc-text-4); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dash-traffic-col-expiry.is-warn { color: #f59e0b; font-weight: 600; }
+.dash-traffic-col-expiry.is-danger { color: #e0575b; font-weight: 600; }
 
 .dash-traffic-col-actions { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 7px; }
 .dash-traffic-col-actions .dash-tag { margin-left: 0; }

@@ -114,6 +114,20 @@ function formatShortDate(value: string | null, locale: string): string {
   }).format(date);
 }
 
+function isUnexpectedDirectLeak(leg: {
+  readonly inboundPort: number;
+  readonly routeStatus?: string | undefined;
+  readonly desiredExitGroupKey?: string | null | undefined;
+}): boolean {
+  return (
+    leg.routeStatus === "direct_datacenter_leak" &&
+    (leg.inboundPort === 443 ||
+      (leg.desiredExitGroupKey !== undefined &&
+        leg.desiredExitGroupKey !== null &&
+        leg.desiredExitGroupKey.trim() !== ""))
+  );
+}
+
 function toDatetimeLocalInput(iso: string | null): string {
   if (iso === null) return "";
   const d = new Date(iso);
@@ -627,6 +641,9 @@ export function AdminTrafficPanel({
   const [generatedSubByAcct, setGeneratedSubByAcct] = useState<Record<number, string>>({});
   const [copiedAcctId, setCopiedAcctId] = useState<number | null>(null);
   const [copiedClashAcctId, setCopiedClashAcctId] = useState<number | null>(null);
+  const [quickRenameAcctId, setQuickRenameAcctId] = useState<number | null>(null);
+  const [quickRenameDraft, setQuickRenameDraft] = useState("");
+  const [quickNoteDraft, setQuickNoteDraft] = useState("");
 
   // Account deletion confirmation state
   const [confirmDeleteAcctId, setConfirmDeleteAcctId] = useState<number | null>(null);
@@ -757,8 +774,11 @@ export function AdminTrafficPanel({
         case "invalid_node_code":
         case "invalid_api_token":
         case "invalid_account_key":
+        case "invalid_display_name":
         case "invalid_client_email":
         case "invalid_monthly_quota":
+        case "invalid_cycle_days":
+        case "invalid_ends_at":
         case "invalid_poll_interval":
           return copy.errors.invalidInput;
         default:
@@ -1037,7 +1057,7 @@ export function AdminTrafficPanel({
         includedSubCount += 1;
       }
       if (b.routeStatus === "blackhole_blocked") hasBlackhole = true;
-      if (b.routeStatus === "direct_datacenter_leak") hasDirectLeak = true;
+      if (isUnexpectedDirectLeak(b)) hasDirectLeak = true;
       if (b.routeStatus === "pending_idle_apply") {
         pendingExitSet.add(b.desiredExitLabel ?? b.desiredExitGroupKey ?? "—");
       }
@@ -2059,6 +2079,36 @@ export function AdminTrafficPanel({
     void ensureBuyerDirectoryLoaded(buyerSearchText);
   }
 
+  async function handleSaveQuickRename(
+    event: FormEvent<HTMLFormElement>,
+    accountId: number,
+  ) {
+    event.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    const trimmedName = quickRenameDraft.trim();
+    if (trimmedName === "") {
+      setError(copy.errors.invalidInput);
+      return;
+    }
+    setBusyAccountId(accountId);
+    setError(null);
+    try {
+      const res = await patchAdminTrafficAccount(csrfToken, accountId, {
+        displayName: trimmedName,
+        note: quickNoteDraft.trim() || null,
+      });
+      updateSingleAccountInState(res.account);
+      setQuickRenameAcctId(null);
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setBusyAccountId(null);
+    }
+  }
+
   async function handleSaveAccountEdit(event: FormEvent<HTMLFormElement>, accountId: number) {
     event.preventDefault();
     if (csrfToken === null) {
@@ -2472,6 +2522,14 @@ export function AdminTrafficPanel({
         if (!highQuota && !nearExpiry && a.status !== "pending_offair_disable") {
           return false;
         }
+      } else if (statusFilter === "disabled_all") {
+        if (
+          a.status !== "disabled_quota" &&
+          a.status !== "disabled_expired" &&
+          a.status !== "disabled_manual"
+        ) {
+          return false;
+        }
       } else if (statusFilter !== "all" && a.status !== statusFilter) {
         return false;
       }
@@ -2483,7 +2541,7 @@ export function AdminTrafficPanel({
         const hasIssue = a.bindings.some(
           (b) =>
             b.routeStatus === "blackhole_blocked" ||
-            b.routeStatus === "direct_datacenter_leak" ||
+            isUnexpectedDirectLeak(b) ||
             b.routeStatus === "pending_idle_apply",
         );
         if (!hasIssue) return false;
@@ -2527,18 +2585,35 @@ export function AdminTrafficPanel({
       }
       // Risk & High Usage First
       const riskScore = (a: AdminTrafficAccount): number => {
-        let s = 0;
+        const isDisabled =
+          a.status === "disabled_quota" ||
+          a.status === "disabled_expired" ||
+          a.status === "disabled_manual";
+        let s = isDisabled ? -1000 : 0;
         if (
           a.bindings.some(
             (b) =>
               b.routeStatus === "blackhole_blocked" ||
-              b.routeStatus === "direct_datacenter_leak",
+              isUnexpectedDirectLeak(b),
           )
         ) {
           s += 6000;
         }
         if (a.bindings.some((b) => b.emailMismatchAlert !== null)) s += 5000;
-        if (a.status === "pending_offair_disable") s += 3000;
+        if (a.status === "pending_offair_disable") s += 3500;
+        if (!isDisabled && a.effectiveEndsAt !== null) {
+          const endsDiff = Date.parse(a.effectiveEndsAt) - nowMs;
+          if (Number.isFinite(endsDiff)) {
+            if (endsDiff <= 0) {
+              s += 2800;
+            } else if (endsDiff <= THREE_DAYS_MS) {
+              s += 2400;
+            }
+          }
+        }
+        if (!isDisabled && a.usageRatio !== null && a.usageRatio >= 0.85) {
+          s += 2000;
+        }
         if (a.bindings.some((b) => b.routeStatus === "pending_idle_apply")) s += 1800;
         if (a.linkedDeliveryStatus === "pending_open") s += 1500;
         if (a.usageRatio !== null) s += Math.min(1000, Math.round(a.usageRatio * 500));
@@ -2743,38 +2818,95 @@ export function AdminTrafficPanel({
               )}
 
               <div className="dash-stat-grid dash-traffic-kpis">
-                <div className="dash-stat">
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    statusFilter === "all" ? "is-active" : ""
+                  }`}
+                  aria-pressed={statusFilter === "all"}
+                  onClick={() => {
+                    setStatusFilter("all");
+                    if (statusFilter === "all") {
+                      setNodeFilter("all");
+                      setExitFilter("all");
+                      setSearchQuery("");
+                    }
+                  }}
+                >
                   <span>{copy.stats.accounts}</span>
                   <strong>{accounts.length}</strong>
                   <small>
                     <i />
                     {copy.stats.accountsHint(stats.autoCount)}
                   </small>
-                </div>
-                <div className="dash-stat">
+                </button>
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    statusFilter === "streaming_now" ? "is-active" : ""
+                  }`}
+                  aria-pressed={statusFilter === "streaming_now"}
+                  onClick={() =>
+                    setStatusFilter((prev) =>
+                      prev === "streaming_now" ? "all" : "streaming_now",
+                    )
+                  }
+                >
                   <span>{copy.stats.streaming}</span>
                   <strong>{stats.streamingCount}</strong>
                   <small>
                     <i />
                     {copy.stats.streamingHint}
                   </small>
-                </div>
-                <div className="dash-stat">
+                </button>
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    statusFilter === "pending_offair_disable" ? "is-active" : ""
+                  }`}
+                  aria-pressed={statusFilter === "pending_offair_disable"}
+                  onClick={() =>
+                    setStatusFilter((prev) =>
+                      prev === "pending_offair_disable"
+                        ? "all"
+                        : "pending_offair_disable",
+                    )
+                  }
+                >
                   <span>{copy.stats.pendingOffair}</span>
                   <strong>{stats.pendingOffairCount}</strong>
                   <small>
                     <i />
                     {copy.stats.pendingOffairHint}
                   </small>
-                </div>
-                <div className="dash-stat">
+                </button>
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    statusFilter === "disabled_all" ||
+                    statusFilter.startsWith("disabled_")
+                      ? "is-active"
+                      : ""
+                  }`}
+                  aria-pressed={
+                    statusFilter === "disabled_all" ||
+                    statusFilter.startsWith("disabled_")
+                  }
+                  onClick={() =>
+                    setStatusFilter((prev) =>
+                      prev === "disabled_all" || prev.startsWith("disabled_")
+                        ? "all"
+                        : "disabled_all",
+                    )
+                  }
+                >
                   <span>{copy.stats.disabled}</span>
                   <strong>{stats.disabledCount}</strong>
                   <small>
                     <i />
                     {copy.stats.disabledHint}
                   </small>
-                </div>
+                </button>
               </div>
 
               <div className="dash-traffic-toolbar">
@@ -2884,6 +3016,7 @@ export function AdminTrafficPanel({
                     <option value="all">{copy.filters.allStatuses}</option>
                     <option value="streaming_now">{copy.filters.quickStreaming}</option>
                     <option value="nearing_limit">{copy.filters.quickNearing}</option>
+                    <option value="disabled_all">{copy.filters.quickDisabled}</option>
                     {Object.entries(copy.statuses).map(([code, label]) => (
                       <option key={code} value={code}>
                         {label}
@@ -4422,13 +4555,88 @@ export function AdminTrafficPanel({
                         }));
                       }
                     };
+                    const legRemarks = Array.from(
+                      new Set(
+                        acct.bindings
+                          .map((b) => b.clientComment.trim())
+                          .filter(
+                            (c) =>
+                              c !== "" &&
+                              c.toLowerCase() !==
+                                acct.displayName.trim().toLowerCase(),
+                          ),
+                      ),
+                    );
+                    const remarkPreview =
+                      acct.note !== null && acct.note.trim() !== ""
+                        ? acct.note.trim()
+                        : legRemarks.length === 1
+                          ? legRemarks[0]!
+                          : legRemarks.length > 1
+                            ? `${legRemarks[0]!} (+${legRemarks.length - 1})`
+                            : null;
                     const sublineParts = [
                       acct.linkedOwnerEmail,
                       acct.linkedReferenceLabel,
-                      acct.note !== null && acct.note.trim() !== ""
-                        ? acct.note.trim()
-                        : null,
+                      remarkPreview,
                     ].filter((x): x is string => Boolean(x));
+
+                    const isQuickRenaming = quickRenameAcctId === acct.id;
+                    const expiryMeta = (() => {
+                      if (acct.effectiveEndsAt === null) {
+                        return {
+                          text: copy.accountCard.compactNoExpiryShort,
+                          tone: "",
+                        };
+                      }
+                      const shortDate = formatShortDate(
+                        acct.effectiveEndsAt,
+                        dateLocale,
+                      );
+                      const diffMs =
+                        Date.parse(acct.effectiveEndsAt) - Date.now();
+                      if (!Number.isFinite(diffMs)) {
+                        return {
+                          text: copy.accountCard.compactExpiryShort(shortDate),
+                          tone: "",
+                        };
+                      }
+                      if (diffMs <= 0) {
+                        return {
+                          text: copy.accountCard.compactExpiredShort(shortDate),
+                          tone: isDisabledStatus ? "" : "is-danger",
+                        };
+                      }
+                      if (diffMs <= THREE_DAYS_MS) {
+                        if (diffMs < 24 * 60 * 60 * 1_000) {
+                          const hours = Math.max(
+                            1,
+                            Math.ceil(diffMs / (60 * 60 * 1_000)),
+                          );
+                          return {
+                            text: copy.accountCard.compactExpiringHours(
+                              hours,
+                              shortDate,
+                            ),
+                            tone: isDisabledStatus ? "" : "is-warn",
+                          };
+                        }
+                        const days = Math.ceil(
+                          diffMs / (24 * 60 * 60 * 1_000),
+                        );
+                        return {
+                          text: copy.accountCard.compactExpiringDays(
+                            days,
+                            shortDate,
+                          ),
+                          tone: isDisabledStatus ? "" : "is-warn",
+                        };
+                      }
+                      return {
+                        text: copy.accountCard.compactExpiryShort(shortDate),
+                        tone: "",
+                      };
+                    })();
 
                     return (
                       <article
@@ -4452,12 +4660,24 @@ export function AdminTrafficPanel({
                               <strong title={acct.displayName}>
                                 {acct.displayName}
                               </strong>
-                              {acct.accountKey.toLowerCase() !==
-                                acct.displayName.trim().toLowerCase() && (
-                                <code className="dash-traffic-key-code">
-                                  {acct.accountKey}
-                                </code>
-                              )}
+                              <button
+                                type="button"
+                                className={`dash-traffic-rename-trigger ${
+                                  isQuickRenaming ? "is-active" : ""
+                                }`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isQuickRenaming) {
+                                    setQuickRenameAcctId(null);
+                                  } else {
+                                    setQuickRenameAcctId(acct.id);
+                                    setQuickRenameDraft(acct.displayName);
+                                    setQuickNoteDraft(acct.note ?? "");
+                                  }
+                                }}
+                              >
+                                {copy.accountCard.quickRenameBtn}
+                              </button>
                             </div>
                             {sublineParts.length > 0 && (
                               <small title={sublineParts.join(" · ")}>
@@ -4553,15 +4773,10 @@ export function AdminTrafficPanel({
                                 />
                               )}
                             </div>
-                            <small className="dash-traffic-col-expiry">
-                              {acct.effectiveEndsAt !== null
-                                ? copy.accountCard.compactExpiryShort(
-                                    formatShortDate(
-                                      acct.effectiveEndsAt,
-                                      dateLocale,
-                                    ),
-                                  )
-                                : copy.accountCard.compactNoExpiryShort}
+                            <small
+                              className={`dash-traffic-col-expiry ${expiryMeta.tone}`}
+                            >
+                              {expiryMeta.text}
                               {acct.extraQuotaBytes > 0
                                 ? ` · +${formatBytesGiB(acct.extraQuotaBytes)}`
                                 : ""}
@@ -4625,6 +4840,67 @@ export function AdminTrafficPanel({
                             </button>
                           </div>
                         </div>
+
+                        {isQuickRenaming && (
+                          <form
+                            className="dash-traffic-quick-rename"
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                e.stopPropagation();
+                                setQuickRenameAcctId(null);
+                              }
+                            }}
+                            onSubmit={(e) =>
+                              void handleSaveQuickRename(e, acct.id)
+                            }
+                          >
+                            <input
+                              type="text"
+                              value={quickRenameDraft}
+                              maxLength={120}
+                              required
+                              autoFocus
+                              placeholder={
+                                copy.accountCard.quickRenameNamePlaceholder
+                              }
+                              aria-label={copy.editForm.displayName}
+                              onChange={(e) =>
+                                setQuickRenameDraft(e.target.value)
+                              }
+                            />
+                            <input
+                              type="text"
+                              value={quickNoteDraft}
+                              maxLength={300}
+                              placeholder={
+                                copy.accountCard.quickRenameNotePlaceholder
+                              }
+                              aria-label={copy.editForm.note}
+                              onChange={(e) =>
+                                setQuickNoteDraft(e.target.value)
+                              }
+                            />
+                            <button
+                              type="submit"
+                              className="dash-primary-link"
+                              disabled={
+                                isBusy || quickRenameDraft.trim() === ""
+                              }
+                            >
+                              {isBusy
+                                ? copy.accountCard.quickRenameSavingBtn
+                                : copy.accountCard.quickRenameSaveBtn}
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-traffic-mini-btn"
+                              onClick={() => setQuickRenameAcctId(null)}
+                            >
+                              {copy.accountCard.cancelAction}
+                            </button>
+                          </form>
+                        )}
 
                         {createdSubUrl !== undefined && (
                           <div className="dash-invite-created" role="status">
@@ -4701,6 +4977,13 @@ export function AdminTrafficPanel({
                           <div className="dash-traffic-acct-body">
                             <div className="dash-traffic-expanded-meta">
                               <div className="dash-traffic-expanded-meta-text">
+                                <span>
+                                  <code className="dash-traffic-key-code">
+                                    {copy.accountCard.accountKeyPrefix(
+                                      acct.accountKey,
+                                    )}
+                                  </code>
+                                </span>
                                 <span>
                                   {acct.cycleResetAt !== null && acct.cycleDays > 0
                                     ? copy.accountCard.cycleReset(
@@ -5154,8 +5437,7 @@ export function AdminTrafficPanel({
                                             </div>
                                           )}
 
-                                          {leg.routeStatus ===
-                                            "direct_datacenter_leak" && (
+                                          {isUnexpectedDirectLeak(leg) && (
                                             <div className="dash-traffic-hop-inline is-danger">
                                               <strong>
                                                 {
@@ -5172,8 +5454,7 @@ export function AdminTrafficPanel({
                                               "pending_idle_apply" &&
                                             leg.routeStatus !==
                                               "blackhole_blocked" &&
-                                            leg.routeStatus !==
-                                              "direct_datacenter_leak" && (
+                                            !isUnexpectedDirectLeak(leg) && (
                                               <div className="dash-traffic-hop-inline is-neutral">
                                                 <span>
                                                   {copy.accountCard.legDirectNon443Tag(
@@ -7632,12 +7913,19 @@ export function AdminTrafficPanel({
                                       {copy.accountCard.routeBlackholeBadge}
                                     </span>
                                   )}
-                                  {cand.routeStatus ===
-                                    "direct_datacenter_leak" && (
+                                  {isUnexpectedDirectLeak(cand) ? (
                                     <span className="dash-tag is-warn">
                                       {copy.accountCard.routeDirectLeakBadge}
                                     </span>
-                                  )}
+                                  ) : cand.inboundPort !== 443 &&
+                                    cand.routeStatus ===
+                                      "direct_datacenter_leak" ? (
+                                    <span className="dash-tag">
+                                      {copy.accountCard.legDirectNon443Tag(
+                                        cand.inboundPort,
+                                      )}
+                                    </span>
+                                  ) : null}
                                   {cand.inboundRemark !== "" && (
                                     <span className="dash-tag">
                                       {copy.accountCard.inboundRemarkTag(
