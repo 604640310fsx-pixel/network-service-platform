@@ -176,7 +176,7 @@ test("032 upgrades populated030 with nullable snapshots, directory states and lo
   db.prepare('UPDATE orders SET residential_options_json=NULL').run();
   const after=db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();runMigrations(db);
   assert.deepEqual(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all(),after);
-  assert.equal(firstNumber(db,'SELECT MAX(version) FROM schema_migrations'),32);
+  assert.equal(firstNumber(db,'SELECT MAX(version) FROM schema_migrations'),33);
   assert.deepEqual(db.pragma('foreign_key_check'),[]);assert.deepEqual(db.pragma('integrity_check'),[{integrity_check:'ok'}]);
  }finally{db.close();await rm(directory,{recursive:true,force:true});}
 });
@@ -185,7 +185,7 @@ test("applies the frozen migration sequence once and preserves SQLite PRAGMAs", 
   await withTemporaryDatabase((database) => {
     assert.equal(
       MIGRATION_FILES.at(-1),
-      "032_catalog_directory_and_last_login.sql",
+      "033_traffic_control.sql",
     );
     const migrationRows = database
       .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version")
@@ -193,7 +193,7 @@ test("applies the frozen migration sequence once and preserves SQLite PRAGMAs", 
 
     assert.deepEqual(
       migrationRows.map((row) => row.version),
-      Array.from({ length: 32 }, (_, index) => index + 1),
+      Array.from({ length: 33 }, (_, index) => index + 1),
     );
     for (const row of migrationRows) {
       assert.match(row.applied_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
@@ -296,6 +296,10 @@ test("creates every frozen table and named index", async () => {
       "ticket_attachments",
       "ticket_messages",
       "tickets",
+      "traffic_account_bindings",
+      "traffic_accounts",
+      "traffic_control_events",
+      "traffic_control_settings",
       "users",
       "wallet_accounts",
       "wallet_consent_history",
@@ -308,6 +312,9 @@ test("creates every frozen table and named index", async () => {
       "wallet_renewal_cycles",
       "wallet_termination_cases",
       "wallet_topups",
+      "xui_exit_notes",
+      "xui_nodes",
+      "xui_routing_snapshots",
     ]);
 
     assert.deepEqual(objectNames(database, "index"), [
@@ -351,7 +358,13 @@ test("creates every frozen table and named index", async () => {
       "idx_tickets_grant",
       "idx_tickets_owner_updated",
       "idx_tickets_status_updated",
+      "idx_traffic_accounts_status",
+      "idx_traffic_bindings_account",
+      "idx_traffic_events_account_created",
+      "idx_traffic_events_created",
       "idx_users_invited_by_user",
+      "idx_xui_nodes_enabled",
+      "idx_xui_routing_snapshots_node",
     ]);
   });
 });
@@ -367,7 +380,7 @@ test("Migration 022 adds nullable service columns and admin_grants on a 021 data
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.deepEqual(columnNames(database, "services"), [...servicesBefore, "ends_at", "plan_override", "admin_note"]);
     // Running to the latest schema also applies 023/024, which append the structured/delivery columns.
     assert.deepEqual(columnNames(database, "admin_grants").slice(0, 10), [
@@ -403,7 +416,7 @@ test("Migration 023 structures admin_grants and adds encrypted grant delivery it
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.deepEqual(columnNames(database, "admin_grants"), [
       "id", "user_id", "granted_by_admin_id", "label", "starts_at", "ends_at",
       "status", "reason", "created_at", "updated_at",
@@ -461,7 +474,7 @@ test("Migration 024 adds a nullable monitor_target to gift delivery lines on a 0
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.equal(columnNames(database, "admin_grant_delivery_items").at(-1), "monitor_target");
     // The 023 line keeps every value and is unbound.
     assert.deepEqual(
@@ -502,7 +515,7 @@ test("Migration 025 adds ticket attachments and the grant link on a 024 database
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.deepEqual(columnNames(database, "ticket_attachments"), [
       "id", "attachment_ref", "message_id", "content_type", "byte_size", "content", "created_at",
     ]);
@@ -572,7 +585,7 @@ test("Migration 026 adds the wallet accounting tables on a 025 database", async 
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.deepEqual(
       objectNames(database, "table").filter((name) => name.startsWith("wallet_")).sort(),
       [
@@ -795,7 +808,7 @@ test("populated synthetic 026 upgrades to 032 preserving relations, admin catalo
     assert.equal(firstNumber(database,'SELECT COUNT(*) FROM orders WHERE residential_options_json IS NOT NULL'),0);
     assert.deepEqual(database.prepare("SELECT * FROM schema_migrations WHERE version<=26 ORDER BY version").all(),oldHistory);
     assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      Array.from({length:32},(_,index)=>({version:index+1})));
+      Array.from({length:33},(_,index)=>({version:index+1})));
     for (const before of oldPlans) {
       const expected = {...before};
       if (!adminIds.has(before.id as number)) {
@@ -820,7 +833,9 @@ test("populated synthetic 026 upgrades to 032 preserving relations, admin catalo
     assert.deepEqual(columnNames(database,'orders').slice(oldOrderColumns.length),['residential_options_json']);
     assert.deepEqual(newSchema.filter(row=>!oldSchema.some(old=>old.name===row.name)).map(row=>row.name).sort(),
       ["service_entitlements","service_change_quotes","service_changes","sellable_regions","sellable_operators","idx_service_entitlements_user",
-        "idx_service_change_quotes_service","idx_service_change_one_active","idx_service_changes_user"].sort());
+        "idx_service_change_quotes_service","idx_service_change_one_active","idx_service_changes_user",
+        "traffic_account_bindings","traffic_accounts","traffic_control_events","traffic_control_settings","xui_exit_notes","xui_nodes","xui_routing_snapshots",
+        "idx_traffic_accounts_status","idx_traffic_bindings_account","idx_traffic_events_account_created","idx_traffic_events_created","idx_xui_nodes_enabled","idx_xui_routing_snapshots_node"].sort());
     for (const table of ["service_entitlements","service_change_quotes","service_changes"])
       assert.equal(firstNumber(database,`SELECT COUNT(*) FROM ${table}`),0);
 
@@ -1045,7 +1060,7 @@ test("Migration 019 upgrades an 018 database with the bounded owner-page query i
     assert.equal(objectNames(database, "index").includes("idx_referral_candidate_owner_page"), false);
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.equal(objectNames(database, "index").filter((name) => name === "idx_referral_candidate_owner_page").length, 1);
     const queryPlan = database.prepare(
       `EXPLAIN QUERY PLAN
@@ -1078,16 +1093,17 @@ test("Migration 020 adds only ticket tables on a 019 database and enforces its c
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
     assert.deepEqual(
       objectNames(database, "table").filter((name) => !tablesBefore.includes(name)),
       // Running to the latest schema also applies 022/023/025, which add admin_grants, its delivery items, ticket attachments, and the wallet tables.
       [
         "admin_grant_delivery_items", "admin_grants", "sellable_operators", "sellable_regions", "service_change_quotes", "service_changes",
         "service_entitlements", "ticket_attachments", "ticket_messages", "tickets",
+        "traffic_account_bindings", "traffic_accounts", "traffic_control_events", "traffic_control_settings",
         "wallet_accounts", "wallet_consent_history", "wallet_consents", "wallet_ledger",
         "wallet_order_closures", "wallet_order_settlements", "wallet_refund_cases",
-        "wallet_refund_reversals", "wallet_renewal_cycles", "wallet_termination_cases", "wallet_topups",
+        "wallet_refund_reversals", "wallet_renewal_cycles", "wallet_termination_cases", "wallet_topups", "xui_exit_notes", "xui_nodes", "xui_routing_snapshots",
       ],
     );
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM users"), usersBefore);
@@ -1246,7 +1262,7 @@ test("continuous Schema 14 upgrades directly through 15-26 with legacy rows", as
     runMigrations(database);
     assert.deepEqual(
       (database.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ readonly version: number }>).map((row) => row.version),
-      Array.from({ length: 32 }, (_, index) => index + 1),
+      Array.from({ length: 33 }, (_, index) => index + 1),
     );
     assert.equal(objectNames(database, "table").includes("diagnosis_request_idempotency"), true);
     assert.equal(objectNames(database, "index").includes("idx_referral_candidate_owner_page"), true);
@@ -1254,7 +1270,7 @@ test("continuous Schema 14 upgrades directly through 15-26 with legacy rows", as
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM mail_outbox"), 0);
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM invite_codes WHERE id = 1 AND revoked_at IS NOT NULL"), 1);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 33);
   } finally {
     database.close();
     await rm(temporaryDirectory, { recursive: true, force: true });
@@ -1373,7 +1389,7 @@ test("Migration 016 revokes legacy codes without guessing email and preserves hi
           .prepare("SELECT version FROM schema_migrations ORDER BY version")
           .all() as Array<{ readonly version: number }>
       ).map((row) => row.version),
-      Array.from({ length: 32 }, (_, index) => index + 1),
+      Array.from({ length: 33 }, (_, index) => index + 1),
     );
     assert.deepEqual(
       database
@@ -1452,7 +1468,7 @@ test("Migration 016 revokes legacy codes without guessing email and preserves hi
     );
 
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 32);
+    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 33);
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM invite_code_redemptions"), 2);
   } finally {
     database.close();
@@ -1874,7 +1890,7 @@ test("missing, extra, and unknown migration registry states fail closed", async 
       }
       if (scenario === "extra") {
         await writeFile(
-          join(migrationsDirectory, "033_unexpected.sql"),
+          join(migrationsDirectory, "034_unexpected.sql"),
           "SELECT 1;",
           "utf8",
         );
@@ -1910,18 +1926,70 @@ test("missing, extra, and unknown migration registry states fail closed", async 
         applied_at TEXT NOT NULL
       );
       INSERT INTO schema_migrations (version, applied_at)
-      VALUES (33, '${NOW}');
+      VALUES (34, '${NOW}');
     `);
     assert.throws(
       () => runMigrations(database),
-      /database contains unknown migration version 33/,
+      /database contains unknown migration version 34/,
     );
     assert.deepEqual(
       database.prepare("SELECT version FROM schema_migrations").all(),
-      [{ version: 33 }],
+      [{ version: 34 }],
     );
   } finally {
     database.close();
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
+});
+
+test("Migration 033 seeds observe_only traffic control settings and enforces port-20001 and encrypted storage boundaries", async () => {
+  await withTemporaryDatabase((database) => {
+    const settings = database
+      .prepare("SELECT id, enforce_mode, poll_interval_sec, circuit_breaker_tripped_at FROM traffic_control_settings")
+      .all();
+    assert.deepEqual(settings, [
+      { id: 1, enforce_mode: "observe_only", poll_interval_sec: 60, circuit_breaker_tripped_at: null },
+    ]);
+
+    const nodeColumns = columnNames(database, "xui_nodes");
+    assert.ok(!nodeColumns.includes("base_url"));
+    assert.ok(!nodeColumns.includes("api_token"));
+    for (const col of ["url_key_version", "url_nonce", "url_ciphertext", "url_tag", "token_key_version", "token_nonce", "token_ciphertext", "token_tag"]) {
+      assert.ok(nodeColumns.includes(col), `missing ${col}`);
+    }
+
+    const nonce12 = Buffer.alloc(12, 1);
+    const tag16 = Buffer.alloc(16, 2);
+    database.prepare(
+      `INSERT INTO xui_nodes (
+         code, label, billing_multiplier, is_enabled,
+         url_key_version, url_nonce, url_ciphertext, url_tag,
+         token_key_version, token_nonce, token_ciphertext, token_tag,
+         created_at, updated_at
+       ) VALUES ('relay-demo-01', '演示节点 01 · 非报价', 2, 1, 1, ?, X'0102', ?, 1, ?, X'0304', ?, ?, ?)`,
+    ).run(nonce12, tag16, nonce12, tag16, NOW, NOW);
+    const nodeId = firstNumber(database, "SELECT id FROM xui_nodes WHERE code = 'relay-demo-01'");
+
+    database.prepare(
+      `INSERT INTO traffic_accounts (
+         account_key, display_name, monthly_quota_bytes, extra_quota_bytes,
+         cycle_used_2x_bytes, cycle_days, cycle_started_at, is_live_protected,
+         auto_enforce, status, created_at, updated_at
+       ) VALUES ('demo-acct-01', '演示账户 01 · 非报价', 1073741824000, 0, 0, 30, ?, 1, 0, 'active', ?, ?)`,
+    ).run(NOW, NOW, NOW);
+    const accountId = firstNumber(database, "SELECT id FROM traffic_accounts WHERE account_key = 'demo-acct-01'");
+
+    const insertBinding = database.prepare(
+      `INSERT INTO traffic_account_bindings (
+         account_id, node_id, inbound_id, inbound_port, inbound_remark,
+         client_uuid, client_email, sub_id, role, created_at, updated_at
+       ) VALUES (?, ?, 1, ?, 'demo-inbound', '00000000-0000-4000-8000-000000000001', 'live-demo01-01', 'demosub01', 'live', ?, ?)`,
+    );
+    assert.throws(
+      () => insertBinding.run(accountId, nodeId, 20001, NOW, NOW),
+      /CHECK constraint failed/,
+    );
+    insertBinding.run(accountId, nodeId, 443, NOW, NOW);
+    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM traffic_account_bindings"), 1);
+  });
 });

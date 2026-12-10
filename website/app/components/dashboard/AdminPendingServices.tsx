@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { PENDING_SERVICE_PREFILL_STORAGE_KEY } from "../../lib/admin-traffic-api";
 import {
   PaymentApiError,
   getAdminMonitorTargets,
@@ -64,6 +66,7 @@ function adminErrorMessage(error: unknown) {
 
 export function AdminPendingServices({ csrfToken }: { csrfToken: string | null }) {
   const copy = useT().adminDelivery;
+  const navigate = useNavigate();
   const [items, setItems] = useState<AdminPendingServiceItem[]>([]);
   // Per-service explicit confirmation to open without a VPS while the VPS list is unavailable.
   const [allowUnbound, setAllowUnbound] = useState<Record<number, boolean>>({});
@@ -245,6 +248,23 @@ export function AdminPendingServices({ csrfToken }: { csrfToken: string | null }
             <article className="dash-service" key={item.serviceId}>
               <div className="dash-service-head">
                 <div><strong>{item.orderRef}</strong><small>{formatDate(item.createdAt)}</small></div>
+                <button
+                  type="button"
+                  className="dash-traffic-mini-btn"
+                  onClick={() => {
+                    try {
+                      window.sessionStorage?.setItem(
+                        PENDING_SERVICE_PREFILL_STORAGE_KEY,
+                        String(item.serviceId),
+                      );
+                    } catch {
+                      // ignore storage error
+                    }
+                    navigate("/admin#traffic");
+                  }}
+                >
+                  前往流量总控一键开号并交付 →
+                </button>
                 <span className="dash-tag">待开通</span>
               </div>
               <dl className="dash-service-facts">

@@ -12,6 +12,7 @@ import {
   loadMonitorCredentialConfig,
   loadMonitorRuntimeConfig,
   loadResendCredentialConfig,
+  tryLoadOptionalDeliveryCredentialConfig,
 } from "./config.js";
 import {
   initializeDatabase,
@@ -22,6 +23,11 @@ import { createMonitorPrivateClient } from "./monitor/private-client.js";
 import { startOrderExpirySweep } from "./payment/order-expiry.js";
 import { startRegistrationMailRuntime } from "./registration/mail-runtime.js";
 import { ResendMailTransport } from "./registration/resend-mail-transport.js";
+import { startTrafficPoller } from "./traffic/traffic-poller.js";
+import {
+  createHttpTrafficWebhookSender,
+  HttpXuiClient,
+} from "./traffic/xui-client.js";
 
 interface RuntimeLifecycleApp {
   addHook(name: "onClose", hook: () => Promise<void>): unknown;
@@ -51,6 +57,9 @@ interface RuntimeLifecycleOptions {
       | null;
     readonly startMailDispatcher: () =>
       | ReturnType<typeof startRegistrationMailRuntime>
+      | null;
+    readonly startTrafficPoller?: () =>
+      | ReturnType<typeof startTrafficPoller>
       | null;
   };
   readonly listen: { readonly host: string; readonly port: number };
@@ -88,6 +97,7 @@ async function runRuntimeLifecycle(
   let expirySweep: ReturnType<typeof startOrderExpirySweep> | null = null;
   let mailDispatcher: ReturnType<typeof startRegistrationMailRuntime> | null =
     null;
+  let trafficPoller: ReturnType<typeof startTrafficPoller> | null = null;
   let databaseProbe: DatabaseReadinessProbe | null = null;
   let phase: "non_serving" | "serving" = "non_serving";
   let expiryHandleReady = false;
@@ -127,6 +137,11 @@ async function runRuntimeLifecycle(
         }
         try {
           await mailDispatcher?.stop();
+        } catch (error) {
+          appendFailure(failures, error);
+        }
+        try {
+          await trafficPoller?.stop();
         } catch (error) {
           appendFailure(failures, error);
         }
@@ -187,6 +202,7 @@ async function runRuntimeLifecycle(
     expiryHandleReady = expirySweep !== null;
     mailDispatcher = runtime.startMailDispatcher();
     mailHandleReady = mailDispatcher !== null;
+    trafficPoller = runtime.startTrafficPoller?.() ?? null;
     if (options.signalTarget === undefined) {
       process.on("SIGTERM", requestSignalShutdown);
       process.on("SIGINT", requestSignalShutdown);
@@ -232,7 +248,7 @@ async function start(): Promise<void> {
   const alipay = config.paymentEnabled ? loadAlipayConfig() : null;
   const delivery = config.paymentEnabled
     ? loadDeliveryCredentialConfig()
-    : null;
+    : tryLoadOptionalDeliveryCredentialConfig();
   const monitor = loadMonitorRuntimeConfig();
   const monitorCredentials = monitor.enabled
     ? loadMonitorCredentialConfig()
@@ -273,6 +289,23 @@ async function start(): Promise<void> {
               returnUrl: alipay.returnUrl,
               sdk: alipaySdk,
             } as const);
+      const trafficEncKeyring = credentials.mailPayloadEncKeyring;
+      const buyerDeliveryEncKeyring = delivery?.deliveryEncKeyring ?? null;
+      const allowLocalLoopback =
+        config.nodeEnv !== "production" &&
+        process.env.TRAFFIC_ALLOW_LOCAL_MOCK === "true";
+      const safeUrlOrigin = (raw?: string): string | undefined => {
+        if (raw === undefined || raw.trim() === "") return undefined;
+        try {
+          return new URL(raw).origin;
+        } catch {
+          return undefined;
+        }
+      };
+      const trafficXuiClient = new HttpXuiClient({ allowLocalLoopback });
+      const trafficWebhookSender = createHttpTrafficWebhookSender({
+        allowLocalLoopback,
+      });
       const app = buildApp({
         auth: {
           database,
@@ -364,8 +397,34 @@ async function start(): Promise<void> {
                 deliveryEncKeyring: delivery.deliveryEncKeyring,
               },
         payment,
+        trafficAdmin: {
+          database,
+          tokenHmacKeyring: credentials.tokenHmacKeyring,
+          encKeyring: trafficEncKeyring,
+          deliveryEncKeyring: buyerDeliveryEncKeyring,
+          csrfSigningKey: credentials.csrfSigningKey,
+          xuiClient: trafficXuiClient,
+          webhookSender: trafficWebhookSender,
+          monitorTargetCatalog: monitorPrivateClient,
+          publicWebOrigin:
+            process.env.PUBLIC_WEB_ORIGIN ??
+            safeUrlOrigin(alipay?.returnUrl) ??
+            process.env.REFERRAL_PUBLIC_ORIGIN,
+          allowLocalLoopback,
+        },
         readiness,
       });
+      const isProductionQuiescent =
+        config.nodeEnv === "production" &&
+        !payment.enabled &&
+        !mailConfig.enabled &&
+        !config.registrationEnabled;
+      const trafficPollerEnabled =
+        process.env.TRAFFIC_POLLER_ENABLED === "true"
+          ? true
+          : process.env.TRAFFIC_POLLER_ENABLED === "false"
+            ? false
+            : !isProductionQuiescent;
       return {
         app,
         startExpirySweep: () =>
@@ -380,6 +439,17 @@ async function start(): Promise<void> {
                 },
                 mailConfig.dispatcher,
               )
+            : null,
+        startTrafficPoller: () =>
+          trafficPollerEnabled
+            ? startTrafficPoller({
+                database,
+                encKeyring: trafficEncKeyring,
+                deliveryEncKeyring: buyerDeliveryEncKeyring,
+                xuiClient: trafficXuiClient,
+                webhookSender: trafficWebhookSender,
+                allowLocalLoopback,
+              })
             : null,
       };
     },

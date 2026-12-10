@@ -54,6 +54,10 @@ import {
   registerWalletHttpRoutes,
   type WalletHttpDependencies,
 } from "./http/wallet-routes.js";
+import {
+  registerTrafficAdminHttpRoutes,
+  type TrafficAdminHttpDependencies,
+} from "./http/traffic-admin-routes.js";
 
 interface HealthResponse {
   readonly status: "ok";
@@ -108,6 +112,7 @@ export interface BuildAppOptions {
   readonly subscriptionInfo?: SubscriptionInfoHttpDependencies;
   readonly referral?: ReferralHttpDependencies;
   readonly wallet?: WalletHttpDependencies;
+  readonly trafficAdmin?: TrafficAdminHttpDependencies;
   readonly readiness?: ReadinessDependencies;
 }
 
@@ -189,6 +194,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerAdminServiceHttpRoutes(app, payment);
   if (options.wallet !== undefined) {
     registerWalletHttpRoutes(app, options.wallet);
+  }
+  if (options.trafficAdmin !== undefined) {
+    registerTrafficAdminHttpRoutes(app, options.trafficAdmin);
   }
 
   return app;

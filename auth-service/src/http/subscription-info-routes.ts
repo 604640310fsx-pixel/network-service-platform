@@ -13,6 +13,7 @@ import {
   SubscriptionInfoCache,
   type SubscriptionHeaderFetcher,
 } from "../subscription/userinfo.js";
+import { resolveTrafficSubscriptionUsageFromDb } from "../traffic/traffic-service.js";
 import { consumeSubscriptionInfoRateLimit, RateLimitExceededError, type RateLimitKeyring } from "./rate-limit.js";
 
 export interface SubscriptionInfoHttpDependencies {
@@ -88,6 +89,28 @@ export function registerSubscriptionInfoHttpRoutes(
       return reply.code(503).send(errorResponse("subscription_info_unavailable"));
     }
     if (url === null) return reply.code(404).send(errorResponse("line_not_found"));
+
+    // Fast in-process bridge for unified traffic subscriptions (/api/sub/traffic/:token):
+    // reads authoritative 2X pooled usage & expiry directly from SQLite without hairpin HTTP / loopback SSRF rejection.
+    try {
+      const parsedOwnUrl = new URL(url);
+      const trafficMatch = /^\/api\/sub\/traffic\/([A-Za-z0-9_-]{24,64})$/.exec(
+        parsedOwnUrl.pathname,
+      );
+      if (trafficMatch !== null) {
+        const directUsage = resolveTrafficSubscriptionUsageFromDb(
+          dependencies.database,
+          trafficMatch[1]!,
+        );
+        if (directUsage !== null) {
+          const directResult = { info: directUsage } as const;
+          cache.set(cacheKey, directResult, now);
+          return reply.code(200).send(directResult);
+        }
+      }
+    } catch {
+      // Fall back to standard external subscription header reader
+    }
 
     const result = await readSubscriptionInfo(url, fetcher);
     cache.set(cacheKey, result, now);

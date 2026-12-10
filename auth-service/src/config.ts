@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { canonicalizeEmail } from "./auth/email.js";
@@ -442,6 +442,20 @@ export function loadDeliveryCredentialConfig(
   } catch {
     throw new Error("Delivery credential configuration is invalid");
   }
+}
+
+export function tryLoadOptionalDeliveryCredentialConfig(
+  environment: NodeJS.ProcessEnv = process.env,
+): DeliveryCredentialConfig | null {
+  const directory = environment.CREDENTIALS_DIRECTORY?.trim();
+  if (!directory) {
+    return null;
+  }
+  const credentialPath = resolve(directory, "delivery_payload_enc_keyring");
+  if (!existsSync(credentialPath)) {
+    return null;
+  }
+  return loadDeliveryCredentialConfig(environment);
 }
 
 export function loadMonitorRuntimeConfig(

@@ -10,16 +10,18 @@ import { AdminPendingServices } from "./AdminPendingServices";
 import { AdminServiceChangePanel } from "./AdminServiceChangePanel";
 import { AdminPlansPanel } from "./AdminPlansPanel";
 import { AdminTicketsPanel } from "./AdminTicketsPanel";
+import { AdminTrafficPanel } from "./AdminTrafficPanel";
 import { AdminUserServicesPanel } from "./AdminUserServicesPanel";
 import "./dashboard.css";
 
-type AdminTab = "plans" | "users" | "orders" | "services" | "support" | "marketing";
+type AdminTab = "plans" | "users" | "orders" | "services" | "traffic" | "support" | "marketing";
 
 const tabs: ReadonlyArray<{ id: AdminTab; label: string; description: string }> = [
   { id: "plans", label: "套餐与目录", description: "分开管理目录开关和套餐价格、库存、逐项停售" },
   { id: "users", label: "用户", description: "浏览用户列表，按邮箱筛选并查看已有服务" },
   { id: "orders", label: "订单", description: "按订单号或用户 ID 筛选并查看已有订单" },
   { id: "services", label: "服务", description: "待开通服务与已有服务变更" },
+  { id: "traffic", label: "流量总控", description: "中转节点双倍池化流量计费、30 天滚动清零、直播下播保护与防误停熔断" },
   { id: "support", label: "支持", description: "工单和诊断请求" },
   { id: "marketing", label: "邀请与优惠", description: "邀请码和优惠券" },
 ];
@@ -72,6 +74,7 @@ export function AdminManagementPage() {
             <AdminServiceChangePanel csrfToken={csrfToken} />
             <AdminPendingServices csrfToken={csrfToken} />
           </>}
+          {activeTab === "traffic" && <AdminTrafficPanel csrfToken={csrfToken} />}
           {activeTab === "support" && <>
             <AdminTicketsPanel csrfToken={csrfToken} />
             <AdminDiagnosisPanel csrfToken={csrfToken} />

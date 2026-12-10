@@ -66,7 +66,7 @@ test("forward 032-aware Auth reopens a changed synthetic DB without losing right
     assert.equal((before.changes[0] as {status:string}).status,"scheduled");
     database.close();
     database=initializeDatabase(path); // Same post-migration DB; no snapshot replacement.
-    assert.equal((database.prepare("SELECT MAX(version) AS version FROM schema_migrations").all()[0] as {version:number}).version,32);
+    assert.equal((database.prepare("SELECT MAX(version) AS version FROM schema_migrations").all()[0] as {version:number}).version,33);
     assert.deepEqual(database.prepare("SELECT id,email,last_successful_web_login_at FROM users ORDER BY id").all(),before.users);
     assert.deepEqual(database.prepare("SELECT order_ref,status,amount_fen FROM orders ORDER BY id").all(),before.orders);
     assert.deepEqual(database.prepare("SELECT service_id,status,target_plan_id FROM service_changes ORDER BY id").all(),before.changes);
