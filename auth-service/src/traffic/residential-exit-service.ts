@@ -3683,7 +3683,7 @@ export async function inspectResidentialExitsIpIntel(
             port: ex.connect_port,
             username: creds?.username,
             password: creds?.password,
-            timeoutMs: 5_000,
+            timeoutMs: 8_000,
           });
           let detectedIp = "";
           for (const line of traceText.split(/\r?\n/)) {
@@ -4023,7 +4023,7 @@ function queryCloudflareTraceViaSocks5(params: {
 
         tlsSock = tlsConnect({
           socket,
-          servername: "1.1.1.1",
+          servername: "one.one.one.one",
         });
         tlsSock.once("error", (err) => {
           clearTimeout(timer);

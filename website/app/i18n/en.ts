@@ -2089,6 +2089,7 @@ export const en: Messages = {
       kvRegionLabel: "Region",
       kvDomainLabel: "Domain",
       kvIpLabel: "IP",
+      kvAsnLabel: "ASN",
       kvRegionUnset: "Unlabeled",
       kvDomainDirectIp: "Direct IP",
       kvIpUnset: "Pending",
@@ -2524,6 +2525,10 @@ export const en: Messages = {
       usageHostingDc: "Hosting / Datacenter",
       usageUnknown: "Unclassified IP",
       proxyFlaggedBadge: "Public Proxy Flag",
+      sameEgressPortsBadge: (ports: number, users: number): string =>
+        users > 0
+          ? `${ports} ports share IP · ${users} user(s) on IP`
+          : `${ports} ports share IP`,
       inspectOneBtn: "ASN/Geo",
       mountedRelaysLabel: "Mounted Relays",
       noMountedRelays: "Not mounted yet (1-click push on demand)",

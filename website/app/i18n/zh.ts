@@ -2089,6 +2089,7 @@ export const zh = {
       kvRegionLabel: "地区",
       kvDomainLabel: "域名",
       kvIpLabel: "IP",
+      kvAsnLabel: "ASN",
       kvRegionUnset: "未标注地区",
       kvDomainDirectIp: "纯 IP 直连",
       kvIpUnset: "待解析",
@@ -2523,6 +2524,10 @@ export const zh = {
       usageHostingDc: "机房 / Hosting",
       usageUnknown: "属性待识别",
       proxyFlaggedBadge: "公开代理库标记",
+      sameEgressPortsBadge: (ports: number, users: number): string =>
+        users > 0
+          ? `同出口IP ${ports}端口共用 · 同IP已挂 ${users}户`
+          : `同出口IP ${ports}端口共用`,
       inspectOneBtn: "查 ASN",
       mountedRelaysLabel: "已挂载中转",
       noMountedRelays: "尚未下发到中转（按需一键预置）",

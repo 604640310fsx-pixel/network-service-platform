@@ -994,6 +994,107 @@ export function AdminTrafficPanel({
     [catalogPlans.length, pickDefaultCatalogPlanId],
   );
 
+  const poolExitIndex = useMemo(() => {
+    const byKey = new Map<string, AdminResidentialPoolExit>();
+    const byMount = new Map<string, AdminResidentialPoolExit>();
+    const byIp = new Map<string, AdminResidentialPoolExit>();
+    const egressStats = new Map<
+      string,
+      { portCount: number; primaryAccountIds: Set<number> }
+    >();
+
+    for (const ex of overview?.residentialPool?.exits ?? []) {
+      byKey.set(ex.exitKey.toLowerCase(), ex);
+      for (const m of ex.nodeMounts) {
+        byMount.set(`${m.nodeId}:${m.outboundTag.toLowerCase()}`, ex);
+      }
+      const ipKey = (ex.egressIp ?? ex.connectHost).trim().toLowerCase();
+      if (ipKey && !byIp.has(ipKey)) {
+        byIp.set(ipKey, ex);
+      }
+      if (ex.exitClass === "proxy" && ipKey) {
+        let st = egressStats.get(ipKey);
+        if (!st) {
+          st = { portCount: 0, primaryAccountIds: new Set<number>() };
+          egressStats.set(ipKey, st);
+        }
+        st.portCount += 1;
+        for (const a of ex.activePrimaryAccounts) {
+          st.primaryAccountIds.add(a.accountId);
+        }
+      }
+    }
+
+    const resolveExit = (query: {
+      readonly nodeId?: number;
+      readonly outboundTag?: string | null;
+      readonly exitKey?: string | null;
+      readonly ip?: string | null;
+    }): AdminResidentialPoolExit | undefined => {
+      if (query.nodeId && query.outboundTag && query.outboundTag.trim()) {
+        const tagLower = query.outboundTag.trim().toLowerCase();
+        const exactMount = byMount.get(`${query.nodeId}:${tagLower}`);
+        if (exactMount) return exactMount;
+        const strippedTag = tagLower.replace(/-(live|app|wg)$/, "");
+        const strippedMount = byMount.get(`${query.nodeId}:${strippedTag}`);
+        if (strippedMount) return strippedMount;
+      }
+      if (query.exitKey && query.exitKey.trim()) {
+        const k = query.exitKey.trim().toLowerCase();
+        const foundKey = byKey.get(k);
+        if (foundKey) return foundKey;
+      }
+      if (query.ip && query.ip.trim()) {
+        const ipLower = query.ip.trim().toLowerCase();
+        const foundIp = byIp.get(ipLower);
+        if (foundIp) return foundIp;
+      }
+      return undefined;
+    };
+
+    const formatGeo = (ex: AdminResidentialPoolExit | undefined): string | null => {
+      if (!ex) return null;
+      const parts: string[] = [];
+      for (const raw of [ex.geoCountry, ex.geoRegion, ex.geoCity]) {
+        const g = (raw ?? "").trim();
+        if (g && !parts.some((p) => p.toLowerCase() === g.toLowerCase())) {
+          parts.push(g);
+        }
+      }
+      return parts.length > 0 ? parts.join(" · ") : ex.region ?? null;
+    };
+
+    const formatUsageBadge = (
+      ex: AdminResidentialPoolExit | undefined,
+    ): { readonly label: string; readonly tone: string } | null => {
+      if (!ex || !ex.ipUsageType || ex.ipUsageType === "unknown") return null;
+      if (ex.ipUsageType === "residential_isp") {
+        return {
+          label: copy.residentialPool.usageResidentialIsp,
+          tone: "is-ok",
+        };
+      }
+      if (ex.ipUsageType === "mobile_isp") {
+        return {
+          label: copy.residentialPool.usageMobileIsp,
+          tone: "is-ok",
+        };
+      }
+      if (ex.ipUsageType === "business_isp") {
+        return {
+          label: copy.residentialPool.usageBusinessIsp,
+          tone: "is-blue",
+        };
+      }
+      return {
+        label: copy.residentialPool.usageHostingDc,
+        tone: "is-danger",
+      };
+    };
+
+    return { egressStats, resolveExit, formatGeo, formatUsageBadge };
+  }, [overview?.residentialPool?.exits, copy.residentialPool]);
+
   function syncSettingsDraft(data: AdminTrafficOverview) {
     setSettingsMode(data.settings.enforceMode);
     setSettingsInterval(String(data.settings.pollIntervalSec));
@@ -1076,14 +1177,24 @@ export function AdminTrafficPanel({
     const matched = residentialExits.find(
       (item) => item.exitKey.toLowerCase() === ex.exitKey.toLowerCase(),
     );
-    const reg = ex.region ?? matched?.region ?? null;
-    const dom = ex.exitDomain ?? matched?.exitDomain ?? null;
     const ip =
       ex.exitIp ?? matched?.exitIp ?? ex.targetHost ?? ex.exitKey;
+    const poolEx = poolExitIndex.resolveExit({
+      exitKey: ex.exitKey,
+      ip,
+    });
+    const reg =
+      poolExitIndex.formatGeo(poolEx) ?? ex.region ?? matched?.region ?? null;
+    const dom = ex.exitDomain ?? matched?.exitDomain ?? null;
     const title = ex.note ?? matched?.note ?? ex.displayLabel;
     const prefix = reg ? `[${reg}] ` : "";
+    const usageBadge = poolExitIndex.formatUsageBadge(poolEx);
     const addrParts = [
       ip ? `IP: ${ip}` : "",
+      poolEx?.asnNumber
+        ? `${poolEx.asnNumber}${poolEx.asnOrg ?? poolEx.isp ? ` ${poolEx.asnOrg ?? poolEx.isp}` : ""}`
+        : "",
+      usageBadge ? usageBadge.label : "",
       dom && dom !== ip ? `${copy.accountCard.kvDomainLabel}: ${dom}` : "",
     ].filter(Boolean);
     return `${prefix}${title}${addrParts.length > 0 ? ` · ${addrParts.join(" · ")}` : ""}`;
@@ -1101,15 +1212,18 @@ export function AdminTrafficPanel({
 
   function formatCompactExitFilterLabel(ex: AdminResidentialExitTopology): string {
     const ip = ex.exitIp ?? ex.targetHost ?? ex.exitKey;
+    const poolEx = poolExitIndex.resolveExit({ exitKey: ex.exitKey, ip });
     const rawTitle = (ex.note ?? ex.displayLabel).replace(
       /\s*·\s*(?:演示数据\s*·\s*)?非报价/g,
       "",
     ).trim();
     const shortTitle =
       rawTitle !== "" && rawTitle !== ip ? rawTitle : ip;
-    const prefix = ex.region ? `${ex.region} · ` : "";
+    const geo = poolExitIndex.formatGeo(poolEx) ?? ex.region;
+    const prefix = geo ? `${geo} · ` : "";
     const ipSuffix = ip && shortTitle !== ip ? ` (${ip})` : "";
-    return `${prefix}${shortTitle}${ipSuffix} · ${copy.accountCard.exitPrimarySummary(ex.primaryAccounts.length)}`;
+    const asnSuffix = poolEx?.asnNumber ? ` · ${poolEx.asnNumber}` : "";
+    return `${prefix}${shortTitle}${ipSuffix}${asnSuffix} · ${copy.accountCard.exitPrimarySummary(ex.primaryAccounts.length)}`;
   }
 
   function formatStructuredRelaySummary(input: {
@@ -2693,10 +2807,18 @@ export function AdminTrafficPanel({
         a.note ?? "",
         a.linkedOwnerEmail ?? "",
         a.linkedReferenceLabel ?? "",
-        ...a.bindings.map(
-          (b) =>
-            `${b.nodeCode} ${b.nodeLabel} ${b.nodeRegion ?? ""} ${b.nodeDomain ?? ""} ${b.nodeIp ?? ""} ${b.clientEmail} ${b.subId} ${b.clientUuid} ${b.inboundRemark} ${b.clientComment} ${b.exitGroupKey ?? ""} ${b.exitLabel ?? ""} ${b.exitRegion ?? ""} ${b.exitDomain ?? ""} ${b.exitIp ?? ""} ${b.outboundTag ?? ""}`,
-        ),
+        ...a.bindings.map((b) => {
+          const pEx = poolExitIndex.resolveExit({
+            nodeId: b.nodeId,
+            outboundTag: b.outboundTag,
+            exitKey: b.exitGroupKey,
+            ip: b.exitIp,
+          });
+          const intelHay = pEx
+            ? `${pEx.asnNumber ?? ""} ${pEx.asnName ?? ""} ${pEx.asnOrg ?? ""} ${pEx.isp ?? ""} ${pEx.geoCountryCode ?? ""} ${pEx.geoCountry ?? ""} ${pEx.geoRegion ?? ""} ${pEx.geoCity ?? ""} ${pEx.ipUsageType ?? ""}`
+            : "";
+          return `${b.nodeCode} ${b.nodeLabel} ${b.nodeRegion ?? ""} ${b.nodeDomain ?? ""} ${b.nodeIp ?? ""} ${b.clientEmail} ${b.subId} ${b.clientUuid} ${b.inboundRemark} ${b.clientComment} ${b.exitGroupKey ?? ""} ${b.exitLabel ?? ""} ${b.exitRegion ?? ""} ${b.exitDomain ?? ""} ${b.exitIp ?? ""} ${b.outboundTag ?? ""} ${intelHay}`;
+        }),
       ]
         .join(" ")
         .toLowerCase();
@@ -6140,69 +6262,120 @@ export function AdminTrafficPanel({
                                             leg.routeStatus ===
                                               "pending_idle_apply") &&
                                             (leg.exitLabel ??
-                                              leg.exitGroupKey) && (
-                                              <div className="dash-traffic-hop-inline is-exit">
-                                                <span className="dash-traffic-hop-eyebrow is-exit">
-                                                  {
-                                                    copy.accountCard
-                                                      .hopExitEyebrow
-                                                  }
-                                                </span>
-                                                <strong>
-                                                  {leg.exitNote ??
-                                                    leg.exitLabel ??
-                                                    leg.exitGroupKey ??
-                                                    ""}
-                                                </strong>
-                                                <span>
-                                                  <b>
-                                                    {`${copy.accountCard.kvRegionLabel}:`}
-                                                  </b>{" "}
-                                                  {legExitRegion ??
-                                                    copy.accountCard
-                                                      .kvRegionUnset}
-                                                </span>
-                                                <span>
-                                                  <b>
-                                                    {`${copy.accountCard.kvDomainLabel}:`}
-                                                  </b>{" "}
-                                                  <code>
-                                                    {legExitDomain ??
+                                              leg.exitGroupKey) && (() => {
+                                              const legPoolEx =
+                                                poolExitIndex.resolveExit({
+                                                  nodeId: leg.nodeId,
+                                                  outboundTag: leg.outboundTag,
+                                                  exitKey: leg.exitGroupKey,
+                                                  ip: legExitIp,
+                                                });
+                                              const legUsageBadge =
+                                                poolExitIndex.formatUsageBadge(
+                                                  legPoolEx,
+                                                );
+                                              const legRichRegion =
+                                                poolExitIndex.formatGeo(
+                                                  legPoolEx,
+                                                ) ?? legExitRegion;
+                                              const legAsnCarrier =
+                                                legPoolEx?.asnOrg ??
+                                                legPoolEx?.isp ??
+                                                null;
+                                              return (
+                                                <div className="dash-traffic-hop-inline is-exit">
+                                                  <span className="dash-traffic-hop-eyebrow is-exit">
+                                                    {
                                                       copy.accountCard
-                                                        .kvDomainDirectIp}
-                                                  </code>
-                                                </span>
-                                                <span>
-                                                  <b>
-                                                    {`${copy.accountCard.kvIpLabel}:`}
-                                                  </b>{" "}
-                                                  <code>{legExitIp ?? "—"}</code>
-                                                </span>
-                                                {leg.routeStatus ===
-                                                  "pending_idle_apply" && (
-                                                  <span className="dash-traffic-pending-inline">
-                                                    {copy.accountCard.routePendingSwitchBanner(
-                                                      [
-                                                        leg.desiredExitRegion,
-                                                        leg.desiredExitLabel ??
-                                                          leg.desiredExitGroupKey,
-                                                        leg.desiredExitDomain,
-                                                      ]
-                                                        .filter(
-                                                          (
-                                                            x,
-                                                          ): x is string =>
-                                                            Boolean(
-                                                              x &&
-                                                                x.trim() !== "",
-                                                            ),
-                                                        )
-                                                        .join(" · ") || "—",
-                                                    )}
+                                                        .hopExitEyebrow
+                                                    }
                                                   </span>
-                                                )}
-                                              </div>
-                                            )}
+                                                  {legUsageBadge && (
+                                                    <span
+                                                      className={`dash-respool-pill ${legUsageBadge.tone}`}
+                                                    >
+                                                      {legUsageBadge.label}
+                                                    </span>
+                                                  )}
+                                                  <strong>
+                                                    {leg.exitNote ??
+                                                      leg.exitLabel ??
+                                                      leg.exitGroupKey ??
+                                                      ""}
+                                                  </strong>
+                                                  <span>
+                                                    <b>
+                                                      {`${copy.accountCard.kvRegionLabel}:`}
+                                                    </b>{" "}
+                                                    {legRichRegion ??
+                                                      copy.accountCard
+                                                        .kvRegionUnset}
+                                                  </span>
+                                                  <span>
+                                                    <b>
+                                                      {`${copy.accountCard.kvDomainLabel}:`}
+                                                    </b>{" "}
+                                                    <code>
+                                                      {legExitDomain ??
+                                                        copy.accountCard
+                                                          .kvDomainDirectIp}
+                                                    </code>
+                                                  </span>
+                                                  <span>
+                                                    <b>
+                                                      {`${copy.accountCard.kvIpLabel}:`}
+                                                    </b>{" "}
+                                                    <code>
+                                                      {legPoolEx?.egressIp ??
+                                                        legExitIp ??
+                                                        "—"}
+                                                    </code>
+                                                  </span>
+                                                  {(legPoolEx?.asnNumber ||
+                                                    legAsnCarrier) && (
+                                                    <span>
+                                                      <b>
+                                                        {`${copy.accountCard.kvAsnLabel}:`}
+                                                      </b>{" "}
+                                                      {legPoolEx?.asnNumber && (
+                                                        <code
+                                                          style={{
+                                                            marginRight: 4,
+                                                          }}
+                                                        >
+                                                          {legPoolEx.asnNumber}
+                                                        </code>
+                                                      )}
+                                                      {legAsnCarrier ?? ""}
+                                                    </span>
+                                                  )}
+                                                  {leg.routeStatus ===
+                                                    "pending_idle_apply" && (
+                                                    <span className="dash-traffic-pending-inline">
+                                                      {copy.accountCard.routePendingSwitchBanner(
+                                                        [
+                                                          leg.desiredExitRegion,
+                                                          leg.desiredExitLabel ??
+                                                            leg.desiredExitGroupKey,
+                                                          leg.desiredExitDomain,
+                                                        ]
+                                                          .filter(
+                                                            (
+                                                              x,
+                                                            ): x is string =>
+                                                              Boolean(
+                                                                x &&
+                                                                  x.trim() !==
+                                                                    "",
+                                                              ),
+                                                          )
+                                                          .join(" · ") || "—",
+                                                      )}
+                                                    </span>
+                                                  )}
+                                                </div>
+                                              );
+                                            })()}
 
                                           {leg.routeStatus ===
                                             "pending_idle_apply" &&
@@ -8969,6 +9142,36 @@ export function AdminTrafficPanel({
                                                 }
                                               </span>
                                             )}
+                                            {(() => {
+                                              const ipKey = (
+                                                ex.egressIp ?? ex.connectHost
+                                              )
+                                                .trim()
+                                                .toLowerCase();
+                                              const share =
+                                                ex.exitClass === "proxy" && ipKey
+                                                  ? poolExitIndex.egressStats.get(
+                                                      ipKey,
+                                                    )
+                                                  : undefined;
+                                              if (!share || share.portCount <= 1) {
+                                                return null;
+                                              }
+                                              const totalOnIp =
+                                                share.primaryAccountIds.size;
+                                              return (
+                                                <span
+                                                  className={`dash-respool-pill ${
+                                                    totalOnIp > 0 ? "is-warn" : ""
+                                                  }`}
+                                                >
+                                                  {copy.residentialPool.sameEgressPortsBadge(
+                                                    share.portCount,
+                                                    totalOnIp,
+                                                  )}
+                                                </span>
+                                              );
+                                            })()}
                                             <span className="dash-respool-pill is-blue">
                                               {protoLabel}
                                             </span>
@@ -9976,10 +10179,38 @@ export function AdminTrafficPanel({
                                   ex.appTag,
                                   ex.wgTag,
                                 ].filter((x): x is string => Boolean(x));
+                                const nodePoolEx = poolExitIndex.resolveExit({
+                                  nodeId: node.id,
+                                  outboundTag: rawTags[0] ?? null,
+                                  exitKey: ex.exitKey,
+                                  ip: ex.exitIp ?? ex.targetHost,
+                                });
+                                const nodeUsageBadge =
+                                  poolExitIndex.formatUsageBadge(nodePoolEx);
+                                const nodeGeo =
+                                  poolExitIndex.formatGeo(nodePoolEx);
                                 return (
                                   <li key={ex.exitKey} className="is-compact-row">
                                     <span>
                                       <strong>{ex.displayLabel}</strong>
+                                      {nodeUsageBadge && (
+                                        <span
+                                          className={`dash-respool-pill ${nodeUsageBadge.tone}`}
+                                          style={{ marginLeft: 6 }}
+                                        >
+                                          {nodeUsageBadge.label}
+                                        </span>
+                                      )}
+                                      {(nodePoolEx?.asnNumber || nodeGeo) && (
+                                        <span
+                                          className="dash-traffic-meta-chip"
+                                          style={{ marginLeft: 6 }}
+                                        >
+                                          {[nodePoolEx?.asnNumber, nodeGeo]
+                                            .filter(Boolean)
+                                            .join(" · ")}
+                                        </span>
+                                      )}
                                       {rawTags.length > 0 && (
                                         <span
                                           className="dash-traffic-meta-chip"
