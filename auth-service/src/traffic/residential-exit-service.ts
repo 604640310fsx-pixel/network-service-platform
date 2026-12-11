@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { connect as netConnect, type Socket } from "node:net";
+import { connect as tlsConnect } from "node:tls";
 
 import type { DatabaseConnection } from "../db.js";
 import type { TokenHmacKeyring } from "../session/session-token.js";
@@ -46,6 +47,30 @@ export type ResidentialMountSyncStatus =
   | "pending_idle_sync"
   | "drift_detected"
   | "error";
+export type ResidentialIpUsageType =
+  | "unknown"
+  | "residential_isp"
+  | "mobile_isp"
+  | "business_isp"
+  | "hosting_dc";
+
+export interface IpIntelRecord {
+  readonly ip: string;
+  readonly asnNumber: string | null;
+  readonly asnName: string | null;
+  readonly asnOrg: string | null;
+  readonly isp: string | null;
+  readonly countryCode: string | null;
+  readonly country: string | null;
+  readonly region: string | null;
+  readonly city: string | null;
+  readonly ipUsageType: ResidentialIpUsageType;
+  readonly isProxyFlagged: boolean;
+}
+
+export type IpIntelBatchLookup = (
+  ips: readonly string[],
+) => Promise<ReadonlyMap<string, IpIntelRecord>>;
 
 export interface ResidentialExitAccountMountSummary {
   readonly accountId: number;
@@ -97,6 +122,16 @@ export interface ResidentialExitPoolItemView {
   readonly lastProbeMode: string | null;
   readonly lastProbeError: string | null;
   readonly lastProbedAt: string | null;
+  readonly asnNumber: string | null;
+  readonly asnName: string | null;
+  readonly asnOrg: string | null;
+  readonly geoCountryCode: string | null;
+  readonly geoCountry: string | null;
+  readonly geoRegion: string | null;
+  readonly geoCity: string | null;
+  readonly ipUsageType: ResidentialIpUsageType;
+  readonly isProxyFlagged: boolean;
+  readonly ipIntelCheckedAt: string | null;
   readonly upstreamExpiresAt: string | null;
   readonly note: string | null;
   readonly activePrimaryAccounts: readonly ResidentialExitAccountMountSummary[];
@@ -133,10 +168,17 @@ export interface ResidentialExitHostView {
 }
 
 export interface ResidentialDriftWarning {
-  readonly kind: "invalid_outbound_host" | "region_remark_mismatch" | "pending_idle_sync";
+  readonly kind:
+    | "invalid_outbound_host"
+    | "region_remark_mismatch"
+    | "pending_idle_sync"
+    | "geo_country_mismatch"
+    | "hosting_datacenter_ip";
   readonly severity: "warn" | "error";
   readonly nodeId: number;
   readonly nodeCode: string;
+  readonly exitId?: number;
+  readonly suggestedRegion?: string;
   readonly bindingId?: number;
   readonly accountId?: number;
   readonly accountDisplayName?: string;
@@ -198,6 +240,16 @@ interface ExitRow {
   readonly last_probe_mode: string | null;
   readonly last_probe_error: string | null;
   readonly last_probed_at: string | null;
+  readonly asn_number: string | null;
+  readonly asn_name: string | null;
+  readonly asn_org: string | null;
+  readonly geo_country_code: string | null;
+  readonly geo_country: string | null;
+  readonly geo_region: string | null;
+  readonly geo_city: string | null;
+  readonly ip_usage_type: ResidentialIpUsageType;
+  readonly is_proxy_flagged: 0 | 1;
+  readonly ip_intel_checked_at: string | null;
   readonly upstream_expires_at: string | null;
   readonly note: string | null;
   readonly created_at: string;
@@ -229,15 +281,328 @@ const REGION_KEYWORDS: ReadonlyArray<{
   readonly canonical: string;
   readonly tokens: readonly string[];
 }> = [
-  { canonical: "TW", tokens: ["台湾", "taiwan", "台北"] },
-  { canonical: "MY", tokens: ["马来", "马来西亚", "malaysia", "吉隆坡"] },
+  { canonical: "TW", tokens: ["台湾", "taiwan", "台北", "新北"] },
+  { canonical: "MY", tokens: ["马来", "马来西亚", "malaysia", "吉隆坡", "雪兰莪"] },
   { canonical: "SG", tokens: ["新加坡", "singapore"] },
   { canonical: "VN", tokens: ["越南", "vietnam", "胡志明", "河内"] },
   { canonical: "JP", tokens: ["日本", "japan", "东京", "大阪"] },
+  { canonical: "PH", tokens: ["菲律宾", "philippines", "马尼拉", "manila"] },
+  { canonical: "TH", tokens: ["泰国", "thailand", "曼谷"] },
+  { canonical: "ID", tokens: ["印尼", "印度尼西亚", "indonesia", "雅加达"] },
+  { canonical: "KR", tokens: ["韩国", "korea", "首尔"] },
   { canonical: "TR", tokens: ["土耳其", "turkey", "伊斯坦布尔"] },
+  { canonical: "GB", tokens: ["英国", "united kingdom", "伦敦"] },
+  { canonical: "DE", tokens: ["德国", "germany", "法兰克福"] },
   { canonical: "HK", tokens: ["香港", "hong kong"] },
-  { canonical: "US", tokens: ["美国", "美西", "洛杉矶", "加州", "united states", "att", "frontier"] },
+  { canonical: "US", tokens: ["美国", "美西", "洛杉矶", "加州", "尔湾", "拉斯维加斯", "united states", "att", "frontier"] },
 ];
+
+const DATACENTER_HOSTING_PATTERNS: readonly RegExp[] = [
+  /\bdigitalocean\b/i,
+  /\bchoopa\b/i,
+  /\bvultr\b/i,
+  /\bthe constant company\b/i,
+  /\bamazon\b|\baws\b/i,
+  /\bgoogle cloud\b|\bgoogle llc\b/i,
+  /\bmicrosoft\b|\bazure\b/i,
+  /\boracle\b/i,
+  /\bhetzner\b/i,
+  /\bovh\b/i,
+  /\bcontabo\b/i,
+  /\blinode\b|\bakamai connected cloud\b/i,
+  /\balibaba\b|\baliyuncs\b/i,
+  /\btencent\b/i,
+  /\bdatacamp\b|\bcdnext\b/i,
+  /\bm247\b/i,
+  /\btzulo\b/i,
+  /\bzenlayer\b/i,
+  /\bleaseweb\b/i,
+  /\bcogent\b/i,
+  /\bhurricane electric\b/i,
+  /\bmultacom\b/i,
+  /\bpsychz\b/i,
+  /\bsharktech\b/i,
+  /\bdmit\b/i,
+  /\bevoxt\b/i,
+  /\bmisaka\b/i,
+  /\bxtom\b/i,
+  /\bcloudflare\b/i,
+  /\bkamatera\b/i,
+  /\bhosthatch\b/i,
+  /\bracknerd\b|\bcolocrossing\b/i,
+];
+
+const TRANSIT_BUSINESS_PATTERNS: readonly RegExp[] = [
+  /\bcolt technology\b/i,
+  /\bntt america\b|\bntt global\b|\bntt communications\b/i,
+  /\btelia\b|\barelion\b/i,
+  /\bgtt communications\b/i,
+  /\bzayo\b/i,
+  /\bpccw global\b/i,
+  /\btata communications\b/i,
+];
+
+export function classifyIpUsageType(input: {
+  readonly asnNumber?: string | null;
+  readonly asnName?: string | null;
+  readonly asnOrg?: string | null;
+  readonly isp?: string | null;
+  readonly hosting?: boolean;
+  readonly mobile?: boolean;
+}): ResidentialIpUsageType {
+  const combined = [
+    input.asnNumber ?? "",
+    input.asnName ?? "",
+    input.asnOrg ?? "",
+    input.isp ?? "",
+  ].join(" ");
+  if (
+    input.hosting === true ||
+    DATACENTER_HOSTING_PATTERNS.some((re) => re.test(combined))
+  ) {
+    return "hosting_dc";
+  }
+  if (
+    input.mobile === true ||
+    /\b(mobile|wireless|cellular|cellco)\b/i.test(combined)
+  ) {
+    return "mobile_isp";
+  }
+  if (TRANSIT_BUSINESS_PATTERNS.some((re) => re.test(combined))) {
+    return "business_isp";
+  }
+  if (combined.trim().length === 0) {
+    return "unknown";
+  }
+  return "residential_isp";
+}
+
+function isRfc5737TestNetIp(ip: string): boolean {
+  return (
+    ip.startsWith("192.0.2.") ||
+    ip.startsWith("198.51.100.") ||
+    ip.startsWith("203.0.113.")
+  );
+}
+
+function parseRawAsString(rawAs: string | null | undefined): {
+  readonly asnNumber: string | null;
+  readonly asnOrg: string | null;
+} {
+  const trimmed = (rawAs ?? "").trim();
+  if (trimmed.length === 0) {
+    return { asnNumber: null, asnOrg: null };
+  }
+  const m = /^(AS\d+)\s*(.*)$/i.exec(trimmed);
+  if (!m) {
+    return { asnNumber: null, asnOrg: trimmed };
+  }
+  return {
+    asnNumber: m[1]!.toUpperCase(),
+    asnOrg: m[2]!.trim() || null,
+  };
+}
+
+export function createHttpIpIntelBatchLookup(options?: {
+  readonly timeoutMs?: number;
+}): IpIntelBatchLookup {
+  const timeoutMs = options?.timeoutMs ?? 7_000;
+  return async (ips: readonly string[]) => {
+    const out = new Map<string, IpIntelRecord>();
+    const uniquePublicIps = Array.from(
+      new Set(
+        ips
+          .map((ip) => ip.trim())
+          .filter(
+            (ip) =>
+              isIP(ip) !== 0 &&
+              !isBlockedAddress(ip) &&
+              !isRfc5737TestNetIp(ip),
+          ),
+      ),
+    );
+    if (uniquePublicIps.length === 0) {
+      return out;
+    }
+
+    // Primary batch lookup via ip-api.com/batch (up to 80 IPs per batch)
+    for (let offset = 0; offset < uniquePublicIps.length; offset += 80) {
+      const chunk = uniquePublicIps.slice(offset, offset + 80);
+      try {
+        const res = await fetch(
+          "http://ip-api.com/batch?lang=zh-CN&fields=status,query,country,countryCode,regionName,city,isp,org,as,asname,mobile,proxy,hosting",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(chunk),
+            signal: AbortSignal.timeout(timeoutMs),
+          },
+        );
+        if (res.ok) {
+          const arr = (await res.json()) as unknown;
+          if (Array.isArray(arr)) {
+            for (const item of arr) {
+              if (typeof item !== "object" || item === null) continue;
+              const rec = item as Record<string, unknown>;
+              if (rec.status !== "success" || typeof rec.query !== "string") {
+                continue;
+              }
+              const parsedAs = parseRawAsString(
+                typeof rec.as === "string" ? rec.as : null,
+              );
+              const isp =
+                typeof rec.isp === "string" && rec.isp.trim()
+                  ? rec.isp.trim()
+                  : null;
+              const org =
+                typeof rec.org === "string" && rec.org.trim()
+                  ? rec.org.trim()
+                  : null;
+              const asnName =
+                typeof rec.asname === "string" && rec.asname.trim()
+                  ? rec.asname.trim()
+                  : null;
+              const asnOrg = parsedAs.asnOrg ?? isp ?? org;
+              const ipUsageType = classifyIpUsageType({
+                asnNumber: parsedAs.asnNumber,
+                asnName,
+                asnOrg,
+                isp: isp ?? org,
+                hosting: rec.hosting === true,
+                mobile: rec.mobile === true,
+              });
+              out.set(rec.query, {
+                ip: rec.query,
+                asnNumber: parsedAs.asnNumber,
+                asnName,
+                asnOrg,
+                isp: isp ?? org,
+                countryCode:
+                  typeof rec.countryCode === "string" && rec.countryCode.trim()
+                    ? rec.countryCode.trim().toUpperCase()
+                    : null,
+                country:
+                  typeof rec.country === "string" && rec.country.trim()
+                    ? rec.country.trim()
+                    : null,
+                region:
+                  typeof rec.regionName === "string" && rec.regionName.trim()
+                    ? rec.regionName.trim()
+                    : null,
+                city:
+                  typeof rec.city === "string" && rec.city.trim()
+                    ? rec.city.trim()
+                    : null,
+                ipUsageType,
+                isProxyFlagged: rec.proxy === true,
+              });
+            }
+          }
+        }
+      } catch {
+        // Fall through to HTTPS per-IP fallback below
+      }
+    }
+
+    // Secondary HTTPS fallback (api.ipapi.is) for any IP missed by batch endpoint
+    const remaining = uniquePublicIps.filter((ip) => !out.has(ip)).slice(0, 15);
+    for (const ip of remaining) {
+      try {
+        const res = await fetch(
+          `https://api.ipapi.is/?q=${encodeURIComponent(ip)}`,
+          { signal: AbortSignal.timeout(5_000) },
+        );
+        if (!res.ok) continue;
+        const rec = (await res.json()) as Record<string, unknown>;
+        const rawAsn =
+          typeof rec.asn === "string"
+            ? parseRawAsString(rec.asn)
+            : typeof rec.asn === "object" && rec.asn !== null
+              ? {
+                  asnNumber:
+                    typeof (rec.asn as Record<string, unknown>).asn === "number"
+                      ? `AS${(rec.asn as Record<string, unknown>).asn}`
+                      : null,
+                  asnOrg:
+                    typeof (rec.asn as Record<string, unknown>).org === "string"
+                      ? ((rec.asn as Record<string, unknown>).org as string)
+                      : null,
+                }
+              : { asnNumber: null, asnOrg: null };
+        const companyName =
+          typeof rec.company === "string"
+            ? rec.company.trim()
+            : typeof rec.company === "object" &&
+                rec.company !== null &&
+                typeof (rec.company as Record<string, unknown>).name === "string"
+              ? ((rec.company as Record<string, unknown>).name as string)
+              : null;
+        const companyType =
+          typeof rec.company === "object" &&
+          rec.company !== null &&
+          typeof (rec.company as Record<string, unknown>).type === "string"
+            ? ((rec.company as Record<string, unknown>).type as string)
+            : "";
+        const locObj =
+          typeof rec.location === "object" && rec.location !== null
+            ? (rec.location as Record<string, unknown>)
+            : rec;
+        const isHosting =
+          rec.is_datacenter === true ||
+          companyType.toLowerCase() === "hosting";
+        const isMobile = rec.is_mobile === true;
+        out.set(ip, {
+          ip,
+          asnNumber: rawAsn.asnNumber,
+          asnName: null,
+          asnOrg: rawAsn.asnOrg ?? companyName,
+          isp: companyName ?? rawAsn.asnOrg,
+          countryCode:
+            typeof locObj.country_code === "string"
+              ? locObj.country_code.toUpperCase()
+              : null,
+          country:
+            typeof locObj.country === "string" ? locObj.country : null,
+          region:
+            typeof locObj.state === "string"
+              ? locObj.state
+              : typeof locObj.region === "string"
+                ? locObj.region
+                : null,
+          city: typeof locObj.city === "string" ? locObj.city : null,
+          ipUsageType: classifyIpUsageType({
+            asnNumber: rawAsn.asnNumber,
+            asnOrg: rawAsn.asnOrg,
+            isp: companyName,
+            hosting: isHosting,
+            mobile: isMobile,
+          }),
+          isProxyFlagged: rec.is_proxy === true || rec.is_vpn === true,
+        });
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+
+    return out;
+  };
+}
+
+function formatGeoLocationSummary(
+  country: string | null | undefined,
+  region: string | null | undefined,
+  city: string | null | undefined,
+): string | null {
+  const parts: string[] = [];
+  for (const raw of [country, region, city]) {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) continue;
+    if (!parts.some((p) => p.toLowerCase() === trimmed.toLowerCase())) {
+      parts.push(trimmed);
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
 
 function detectRegionTag(text: string | null | undefined): string | null {
   if (!text) return null;
@@ -802,12 +1167,22 @@ export function listResidentialExitPool(
           detectRegionTag(b.clientComment) ??
           detectRegionTag(acct.displayName);
         const actualRegion =
-          detectRegionTag(matchedExit.region) ?? detectRegionTag(matchedExit.label);
+          matchedExit.geo_country_code?.trim().toUpperCase() ??
+          detectRegionTag(matchedExit.region) ??
+          detectRegionTag(matchedExit.label);
         if (
           expectedRegion !== null &&
           actualRegion !== null &&
           expectedRegion !== actualRegion
         ) {
+          const actualGeoLabel =
+            formatGeoLocationSummary(
+              matchedExit.geo_country,
+              matchedExit.geo_region,
+              matchedExit.geo_city,
+            ) ??
+            matchedExit.region ??
+            actualRegion;
           driftWarnings.push({
             kind: "region_remark_mismatch",
             severity: "warn",
@@ -819,7 +1194,7 @@ export function listResidentialExitPool(
             inboundPort: b.inboundPort,
             outboundTag: b.outboundTag ?? undefined,
             currentExitKey: matchedExit.exit_key,
-            message: `地区错配预警：账户「${acct.displayName}」(${b.nodeCode}:${b.inboundPort}) 备注为 ${expectedRegion}，但当前 Xray 出站实际指向「${matchedExit.label}」(${matchedExit.region ?? actualRegion})`,
+            message: `地区错配预警：账户「${acct.displayName}」(${b.nodeCode}:${b.inboundPort}) 备注为 ${expectedRegion}，但当前 Xray 出站实际指向「${matchedExit.label}」(${actualGeoLabel})`,
           });
         }
       }
@@ -886,6 +1261,47 @@ export function listResidentialExitPool(
       ? `${protoPrefix}://***@${ex.connect_host}:${ex.connect_port}`
       : `${protoPrefix}://${ex.connect_host}:${ex.connect_port}`;
 
+    const nodeMounts = mountsByExitId.get(ex.id) ?? [];
+    const firstMount = nodeMounts[0];
+    const geoCc = ex.geo_country_code?.trim().toUpperCase() || null;
+    const configuredCc = detectRegionTag(ex.region) ?? detectRegionTag(ex.label);
+    if (geoCc !== null && configuredCc !== null && geoCc !== configuredCc) {
+      const suggestedRegion =
+        formatGeoLocationSummary(ex.geo_country, ex.geo_region, ex.geo_city) ??
+        geoCc;
+      const asnSummary = [ex.asn_number, ex.asn_org ?? ex.isp]
+        .filter(Boolean)
+        .join(" · ");
+      driftWarnings.push({
+        kind: "geo_country_mismatch",
+        severity: "warn",
+        nodeId: firstMount?.nodeId ?? 0,
+        nodeCode: firstMount?.nodeCode ?? "-",
+        exitId: ex.id,
+        suggestedRegion,
+        currentExitKey: ex.exit_key,
+        message: `BGP 归属国家偏差：出口「${ex.label}」(${ex.egress_ip ?? ex.connect_host}) 标注为 ${configuredCc}，但实测 IP 归属地为「${suggestedRegion}」${asnSummary ? ` (${asnSummary})` : ""}`,
+      });
+    }
+    if (
+      ex.exit_class === "proxy" &&
+      ex.ip_usage_type === "hosting_dc" &&
+      ex.purity_status !== "polluted_disabled"
+    ) {
+      const asnSummary = [ex.asn_number, ex.asn_org ?? ex.isp]
+        .filter(Boolean)
+        .join(" · ");
+      driftWarnings.push({
+        kind: "hosting_datacenter_ip",
+        severity: "warn",
+        nodeId: firstMount?.nodeId ?? 0,
+        nodeCode: firstMount?.nodeCode ?? "-",
+        exitId: ex.id,
+        currentExitKey: ex.exit_key,
+        message: `非原生家宽识别：出口「${ex.label}」(${ex.egress_ip ?? ex.connect_host}) 识别为机房/云商 Hosting IP${asnSummary ? ` (${asnSummary})` : ""}，TikTok/电商直播慎作主线`,
+      });
+    }
+
     const view: ResidentialExitPoolItemView = {
       id: ex.id,
       exitKey: ex.exit_key,
@@ -913,11 +1329,21 @@ export function listResidentialExitPool(
       lastProbeMode: ex.last_probe_mode,
       lastProbeError: ex.last_probe_error,
       lastProbedAt: ex.last_probed_at,
+      asnNumber: ex.asn_number,
+      asnName: ex.asn_name,
+      asnOrg: ex.asn_org,
+      geoCountryCode: ex.geo_country_code,
+      geoCountry: ex.geo_country,
+      geoRegion: ex.geo_region,
+      geoCity: ex.geo_city,
+      ipUsageType: ex.ip_usage_type ?? "unknown",
+      isProxyFlagged: ex.is_proxy_flagged === 1,
+      ipIntelCheckedAt: ex.ip_intel_checked_at,
       upstreamExpiresAt: ex.upstream_expires_at ?? parentHost?.upstream_expires_at ?? null,
       note: ex.note,
       activePrimaryAccounts: primaryList,
       activeBackupAccounts: backupList,
-      nodeMounts: mountsByExitId.get(ex.id) ?? [],
+      nodeMounts,
       monthlyUsed2xBytes: usage?.used2xBytes ?? 0,
       monthlyUsedRawBytes: usage?.usedRawBytes ?? 0,
       isAssignable,
@@ -986,6 +1412,7 @@ export async function extractResidentialExitsFromNodes(
     readonly database: DatabaseConnection;
     readonly encKeyring: TokenHmacKeyring;
     readonly xuiClient: XuiClient;
+    readonly ipIntelLookup?: IpIntelBatchLookup;
     readonly allowLocalLoopback?: boolean;
     readonly now?: () => Date;
   },
@@ -1407,12 +1834,18 @@ export async function extractResidentialExitsFromNodes(
   });
   tx();
 
+  const enriched = await inspectResidentialExitsIpIntel(
+    options,
+    { probeSocksEgress: false },
+    null,
+  );
+
   return {
     extractedExits,
     extractedHosts,
     updatedMounts,
     invalidOutboundWarnings,
-    overview: listResidentialExitPool(options.database, options.now),
+    overview: enriched.overview,
   };
 }
 
@@ -2479,6 +2912,7 @@ export async function replaceResidentialExitEndpoint(
     readonly database: DatabaseConnection;
     readonly encKeyring: TokenHmacKeyring;
     readonly xuiClient: XuiClient;
+    readonly ipIntelLookup?: IpIntelBatchLookup;
     readonly allowLocalLoopback?: boolean;
     readonly now?: () => Date;
   },
@@ -2598,6 +3032,12 @@ export async function replaceResidentialExitEndpoint(
     connectHost: cHost,
     nowIso,
   });
+
+  await inspectResidentialExitsIpIntel(
+    options,
+    { exitIds: [exitId], probeSocksEgress: false },
+    null,
+  );
 
   const mountedNodes = options.database
     .prepare(
@@ -3068,6 +3508,7 @@ export async function detectResidentialExitEgressIp(
   options: {
     readonly database: DatabaseConnection;
     readonly encKeyring: TokenHmacKeyring;
+    readonly ipIntelLookup?: IpIntelBatchLookup;
     readonly allowLocalLoopback?: boolean;
     readonly now?: () => Date;
   },
@@ -3148,6 +3589,12 @@ export async function detectResidentialExitEgressIp(
     nowIso,
   });
 
+  const enriched = await inspectResidentialExitsIpIntel(
+    options,
+    { exitIds: [exitId], probeSocksEgress: false },
+    null,
+  );
+
   recordTrafficEvent(options.database, {
     eventType: "residential_exit_ip_detected",
     actorAdminId: adminUserId,
@@ -3159,6 +3606,292 @@ export async function detectResidentialExitEgressIp(
   return {
     egressIp: detectedIp,
     loc: detectedLoc,
+    overview: enriched.overview,
+  };
+}
+
+const LEGACY_AUTO_LABEL_PREFIX_RE =
+  /^(台湾|马来|马来西亚|新加坡|越南|日本|菲律宾|泰国|印尼|印度尼西亚|韩国|土耳其|英国|德国|香港|美国|美西)住宅出口/;
+
+export async function inspectResidentialExitsIpIntel(
+  options: {
+    readonly database: DatabaseConnection;
+    readonly encKeyring: TokenHmacKeyring;
+    readonly ipIntelLookup?: IpIntelBatchLookup;
+    readonly allowLocalLoopback?: boolean;
+    readonly now?: () => Date;
+  },
+  params?: {
+    readonly exitIds?: readonly number[];
+    readonly probeSocksEgress?: boolean;
+    readonly calibrateRegionAndIsp?: boolean;
+  },
+  adminUserId?: number | null,
+): Promise<{
+  readonly inspectedCount: number;
+  readonly socksEgressDetectedCount: number;
+  readonly calibratedCount: number;
+  readonly residentialCount: number;
+  readonly hostingCount: number;
+  readonly overview: ResidentialExitPoolOverview;
+}> {
+  const allowLoopback = options.allowLocalLoopback === true;
+  const allExits = options.database
+    .prepare("SELECT * FROM residential_exits ORDER BY id ASC")
+    .all() as ExitRow[];
+  const targetIdSet =
+    params?.exitIds && params.exitIds.length > 0
+      ? new Set(params.exitIds)
+      : null;
+  const targets =
+    targetIdSet !== null
+      ? allExits.filter((ex) => targetIdSet.has(ex.id))
+      : allExits;
+
+  const nowIso = (options.now ? options.now() : new Date()).toISOString();
+  const effectiveEgressByExitId = new Map<number, string | null>();
+  for (const ex of targets) {
+    effectiveEgressByExitId.set(ex.id, ex.egress_ip);
+  }
+
+  let socksEgressDetectedCount = 0;
+  if (params?.probeSocksEgress === true) {
+    const socksTargets = targets.filter(
+      (ex) => ex.protocol === "socks" && ex.exit_class === "proxy",
+    );
+    for (let offset = 0; offset < socksTargets.length; offset += 6) {
+      const batch = socksTargets.slice(offset, offset + 6);
+      await Promise.allSettled(
+        batch.map(async (ex) => {
+          if (!isStrictValidHostOrIp(ex.connect_host, allowLoopback)) return;
+          const resolved = await dnsLookup(ex.connect_host, { all: true });
+          if (
+            resolved.length === 0 ||
+            resolved.some(
+              (a) =>
+                !(
+                  allowLoopback &&
+                  (a.address === "127.0.0.1" || a.address === "::1")
+                ) && isBlockedAddress(a.address),
+            )
+          ) {
+            return;
+          }
+          const creds = decryptExitCredentials(ex, options.encKeyring);
+          const traceText = await queryCloudflareTraceViaSocks5({
+            host: resolved[0]!.address,
+            port: ex.connect_port,
+            username: creds?.username,
+            password: creds?.password,
+            timeoutMs: 5_000,
+          });
+          let detectedIp = "";
+          for (const line of traceText.split(/\r?\n/)) {
+            if (line.startsWith("ip=")) {
+              detectedIp = line.slice(3).trim();
+              break;
+            }
+          }
+          if (isIP(detectedIp) !== 0) {
+            effectiveEgressByExitId.set(ex.id, detectedIp);
+            socksEgressDetectedCount += 1;
+            options.database
+              .prepare(
+                `UPDATE residential_exits
+                 SET egress_ip = ?, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(detectedIp, nowIso, ex.id);
+          }
+        }),
+      );
+    }
+  }
+
+  const resolvedIpByExitId = new Map<number, string>();
+  for (const ex of targets) {
+    const candidate = (
+      effectiveEgressByExitId.get(ex.id) ?? ex.connect_host
+    )
+      .trim()
+      .replace(/^\[|\]$/g, "");
+    if (!candidate) continue;
+    if (isIP(candidate) !== 0) {
+      resolvedIpByExitId.set(ex.id, candidate);
+    } else if (isStrictValidHostOrIp(candidate, allowLoopback)) {
+      try {
+        const res = await dnsLookup(candidate);
+        if (isIP(res.address) !== 0) {
+          resolvedIpByExitId.set(ex.id, res.address);
+        }
+      } catch {
+        // Non-fatal DNS resolution failure
+      }
+    }
+  }
+
+  const lookup = options.ipIntelLookup ?? createHttpIpIntelBatchLookup();
+  const intelMap = await lookup(Array.from(resolvedIpByExitId.values()));
+
+  let inspectedCount = 0;
+  let calibratedCount = 0;
+  let residentialCount = 0;
+  let hostingCount = 0;
+  const forceCalibrate = params?.calibrateRegionAndIsp === true;
+
+  const tx = options.database.transaction(() => {
+    for (const ex of targets) {
+      const targetIp = resolvedIpByExitId.get(ex.id);
+      if (!targetIp) continue;
+      const intel = intelMap.get(targetIp);
+      if (!intel) continue;
+
+      inspectedCount += 1;
+      if (intel.ipUsageType === "hosting_dc") {
+        hostingCount += 1;
+      } else if (
+        intel.ipUsageType === "residential_isp" ||
+        intel.ipUsageType === "mobile_isp"
+      ) {
+        residentialCount += 1;
+      }
+
+      const geoSummary = formatGeoLocationSummary(
+        intel.country,
+        intel.region,
+        intel.city,
+      );
+      const detectedIsp = intel.isp ?? intel.asnOrg ?? null;
+      const curRegion = (ex.region ?? "").trim();
+      const shouldSetRegion =
+        geoSummary !== null &&
+        (curRegion === "" ||
+          /^[A-Za-z]{2}$/.test(curRegion) ||
+          forceCalibrate);
+      const nextRegion = shouldSetRegion ? geoSummary : ex.region;
+
+      const curIsp = (ex.isp ?? "").trim();
+      const shouldSetIsp =
+        detectedIsp !== null && (curIsp === "" || forceCalibrate);
+      const nextIsp = shouldSetIsp ? detectedIsp : ex.isp;
+
+      let nextLabel = ex.label;
+      if (
+        forceCalibrate &&
+        intel.country &&
+        intel.countryCode &&
+        LEGACY_AUTO_LABEL_PREFIX_RE.test(ex.label)
+      ) {
+        const labelCc = detectRegionTag(ex.label);
+        if (labelCc && labelCc !== intel.countryCode.toUpperCase()) {
+          nextLabel = ex.label.replace(
+            LEGACY_AUTO_LABEL_PREFIX_RE,
+            `${intel.country}住宅出口`,
+          );
+        }
+      }
+
+      if (
+        forceCalibrate &&
+        (nextRegion !== ex.region ||
+          nextIsp !== ex.isp ||
+          nextLabel !== ex.label)
+      ) {
+        calibratedCount += 1;
+      }
+
+      const latestEgress =
+        effectiveEgressByExitId.get(ex.id) ??
+        (isIP(ex.connect_host) !== 0 ? ex.connect_host : null);
+
+      options.database
+        .prepare(
+          `UPDATE residential_exits
+           SET label = ?, region = ?, isp = ?, egress_ip = COALESCE(?, egress_ip),
+               asn_number = ?, asn_name = ?, asn_org = ?,
+               geo_country_code = ?, geo_country = ?, geo_region = ?, geo_city = ?,
+               ip_usage_type = ?, is_proxy_flagged = ?, ip_intel_checked_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextLabel,
+          nextRegion,
+          nextIsp,
+          latestEgress,
+          intel.asnNumber,
+          intel.asnName,
+          intel.asnOrg,
+          intel.countryCode,
+          intel.country,
+          intel.region,
+          intel.city,
+          intel.ipUsageType,
+          intel.isProxyFlagged ? 1 : 0,
+          nowIso,
+          nowIso,
+          ex.id,
+        );
+
+      if (ex.host_id !== null) {
+        if (forceCalibrate) {
+          options.database
+            .prepare(
+              `UPDATE residential_exit_hosts
+               SET region = COALESCE(?, region),
+                   isp = COALESCE(?, isp),
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(geoSummary, detectedIsp, nowIso, ex.host_id);
+        } else {
+          options.database
+            .prepare(
+              `UPDATE residential_exit_hosts
+               SET region = CASE WHEN region IS NULL OR TRIM(region) = '' THEN ? ELSE region END,
+                   isp = CASE WHEN isp IS NULL OR TRIM(isp) = '' THEN ? ELSE isp END,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(geoSummary, detectedIsp, nowIso, ex.host_id);
+        }
+      }
+
+      syncExitNoteMirror(options.database, {
+        exitKey: ex.exit_key,
+        label: nextLabel,
+        region: nextRegion,
+        egressIp: latestEgress ?? ex.egress_ip,
+        connectHost: ex.connect_host,
+        nowIso,
+      });
+    }
+
+    if (adminUserId !== undefined && adminUserId !== null) {
+      recordTrafficEvent(options.database, {
+        eventType: "residential_ip_intel_inspected",
+        actorAdminId: adminUserId,
+        summary: `Inspected IP ASN/Geo/Usage for ${inspectedCount} exit(s) (residential=${residentialCount}, hosting=${hostingCount}, socksEgress=${socksEgressDetectedCount}, calibrated=${calibratedCount})`,
+        details: {
+          inspectedCount,
+          socksEgressDetectedCount,
+          calibratedCount,
+          residentialCount,
+          hostingCount,
+          forceCalibrate,
+        },
+        createdAt: nowIso,
+      });
+    }
+  });
+  tx();
+
+  return {
+    inspectedCount,
+    socksEgressDetectedCount,
+    calibratedCount,
+    residentialCount,
+    hostingCount,
     overview: listResidentialExitPool(options.database, options.now),
   };
 }
@@ -3172,17 +3905,19 @@ function queryCloudflareTraceViaSocks5(params: {
 }): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const socket: Socket = netConnect({ host: params.host, port: params.port });
+    let tlsSock: ReturnType<typeof tlsConnect> | null = null;
     let settled = false;
     const finishErr = (msg: string) => {
       if (settled) return;
       settled = true;
+      tlsSock?.destroy();
       socket.destroy();
       reject(new TrafficControlDomainError(502, "socks5_egress_probe_failed", msg));
     };
     const timer = setTimeout(() => finishErr("Socks5 握手或出网超时"), params.timeoutMs);
 
     const hasUser = Boolean(params.username && params.username.length > 0);
-    let stage: "greeting" | "auth" | "connect" | "http" = "greeting";
+    let stage: "greeting" | "auth" | "connect" | "tls_http" = "greeting";
     let buf = Buffer.alloc(0);
 
     socket.once("connect", () => {
@@ -3194,7 +3929,8 @@ function queryCloudflareTraceViaSocks5(params: {
       clearTimeout(timer);
       finishErr(err.message);
     });
-    socket.on("data", (chunk: Buffer) => {
+
+    const onSocksData = (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
       if (stage === "greeting") {
         if (buf.length < 2) return;
@@ -3226,8 +3962,8 @@ function queryCloudflareTraceViaSocks5(params: {
           return;
         }
         stage = "connect";
-        // Connect to 1.1.1.1:80 (0x01, 0x01, 0x01, 0x01, port 80 = 0x00, 0x50)
-        socket.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]));
+        // Connect to 1.1.1.1:443 (port 443 = 0x01, 0xbb) for HTTPS /cdn-cgi/trace
+        socket.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb]));
         return;
       }
 
@@ -3241,7 +3977,7 @@ function queryCloudflareTraceViaSocks5(params: {
           return;
         }
         stage = "connect";
-        socket.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]));
+        socket.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb]));
         return;
       }
 
@@ -3262,25 +3998,56 @@ function queryCloudflareTraceViaSocks5(params: {
                 ? 7 + buf[4]!
                 : 999;
         if (buf.length < needLen) return;
-        buf = buf.subarray(needLen);
-        stage = "http";
-        socket.write(
-          "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n",
-        );
-        return;
+        const leftover = buf.subarray(needLen);
+        buf = Buffer.alloc(0);
+        stage = "tls_http";
+        socket.removeListener("data", onSocksData);
+        socket.removeAllListeners("end");
+        if (leftover.length > 0) {
+          socket.unshift(leftover);
+        }
+
+        const tlsChunks: Buffer[] = [];
+        const finalizeTlsHttp = () => {
+          clearTimeout(timer);
+          if (settled) return;
+          const rawHttp = Buffer.concat(tlsChunks).toString("utf8");
+          if (rawHttp.length === 0) {
+            finishErr("Socks5 TLS 响应为空");
+            return;
+          }
+          settled = true;
+          const bodySplit = rawHttp.indexOf("\r\n\r\n");
+          resolve(bodySplit >= 0 ? rawHttp.slice(bodySplit + 4) : rawHttp);
+        };
+
+        tlsSock = tlsConnect({
+          socket,
+          servername: "1.1.1.1",
+        });
+        tlsSock.once("error", (err) => {
+          clearTimeout(timer);
+          finishErr(err.message);
+        });
+        tlsSock.once("secureConnect", () => {
+          tlsSock?.write(
+            "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n",
+          );
+        });
+        tlsSock.on("data", (c: Buffer) => {
+          tlsChunks.push(c);
+        });
+        tlsSock.once("end", finalizeTlsHttp);
+        tlsSock.once("close", finalizeTlsHttp);
       }
-    });
+    };
+
+    socket.on("data", onSocksData);
     socket.once("end", () => {
-      clearTimeout(timer);
-      if (settled) return;
-      if (stage !== "http") {
+      if (stage !== "tls_http") {
+        clearTimeout(timer);
         finishErr("Socks5 响应提前断开");
-        return;
       }
-      settled = true;
-      const rawHttp = buf.toString("utf8");
-      const bodySplit = rawHttp.indexOf("\r\n\r\n");
-      resolve(bodySplit >= 0 ? rawHttp.slice(bodySplit + 4) : rawHttp);
     });
   });
 }

@@ -16,6 +16,7 @@ import {
   gibToBytes,
   groupSelectedCandidatesForImport,
   importAdminResidentialExits,
+  inspectAdminResidentialExitsIpIntel,
   patchAdminResidentialExitHost,
   patchAdminResidentialExitMeta,
   patchAdminTrafficBinding,
@@ -463,6 +464,11 @@ test("centralized residential exit pool API helpers send exact CSRF-protected pa
       allocationMode: "exclusive",
     });
     await probeAdminResidentialExits("csrf-res", [11]);
+    await inspectAdminResidentialExitsIpIntel("csrf-res", {
+      exitIds: [11],
+      probeSocksEgress: true,
+      calibrateRegionAndIsp: true,
+    });
     await patchAdminResidentialExitHost("csrf-res", 3, {
       monthlyCapBytes: 2000 * GIB_BYTES,
     });
@@ -488,6 +494,7 @@ test("centralized residential exit pool API helpers send exact CSRF-protected pa
         "POST /api/admin/traffic/residential-pool/init-script",
         "POST /api/admin/traffic/residential-pool/import",
         "POST /api/admin/traffic/residential-pool/probe",
+        "POST /api/admin/traffic/residential-pool/inspect-ip",
         "PATCH /api/admin/traffic/residential-pool/hosts/3",
         "PATCH /api/admin/traffic/residential-pool/exits/11",
         "POST /api/admin/traffic/residential-pool/exits/11/sync-nodes",

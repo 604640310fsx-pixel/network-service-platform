@@ -63,6 +63,7 @@ import {
   extractResidentialExitsFromNodes,
   generateResidentialInitScript,
   importResidentialExitsBatch,
+  inspectResidentialExitsIpIntel,
   listResidentialExitPool,
   probeResidentialExitsHealth,
   replaceResidentialExitEndpoint,
@@ -70,6 +71,7 @@ import {
   syncResidentialExitToNodes,
   updateResidentialExitHost,
   updateResidentialExitMeta,
+  type IpIntelBatchLookup,
   type ResidentialAllocationMode,
   type ResidentialPurityStatus,
 } from "../traffic/residential-exit-service.js";
@@ -89,6 +91,7 @@ export interface TrafficAdminHttpDependencies {
   readonly csrfSigningKey: Buffer;
   readonly xuiClient?: XuiClient;
   readonly webhookSender?: TrafficWebhookSender;
+  readonly ipIntelLookup?: IpIntelBatchLookup;
   readonly monitorTargetCatalog?: MonitorTargetCatalog | null;
   readonly publicWebOrigin?: string;
   readonly allowLocalLoopback?: boolean;
@@ -200,6 +203,9 @@ export function registerTrafficAdminHttpRoutes(
       : {}),
     xuiClient,
     webhookSender,
+    ...(dependencies.ipIntelLookup !== undefined
+      ? { ipIntelLookup: dependencies.ipIntelLookup }
+      : {}),
     monitorTargetCatalog: dependencies.monitorTargetCatalog ?? null,
     ...(dependencies.publicWebOrigin !== undefined
       ? { publicWebOrigin: dependencies.publicWebOrigin }
@@ -2052,6 +2058,77 @@ export function registerTrafficAdminHttpRoutes(
               : {}),
             upstreamExpiresAt:
               (body.upstreamExpiresAt as string | null | undefined) ?? null,
+          },
+          auth.admin.userId,
+        );
+        await inspectResidentialExitsIpIntel(
+          serviceOptions,
+          { probeSocksEgress: false },
+          null,
+        );
+        return reply.code(200).send({
+          importedCount: result.importedCount,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/residential-pool/inspect-ip",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      let exitIds: number[] | undefined;
+      let probeSocksEgress: boolean | undefined;
+      let calibrateRegionAndIsp: boolean | undefined;
+      if (request.body !== undefined && request.body !== null) {
+        const body = plainObject(request.body);
+        if (body === null) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        if (body.exitIds !== undefined) {
+          if (
+            !Array.isArray(body.exitIds) ||
+            body.exitIds.some(
+              (id) =>
+                typeof id !== "number" || !Number.isSafeInteger(id) || id < 1,
+            )
+          ) {
+            return reply.code(400).send(errorBody("invalid_request"));
+          }
+          exitIds = body.exitIds as number[];
+        }
+        if (body.probeSocksEgress !== undefined) {
+          if (typeof body.probeSocksEgress !== "boolean") {
+            return reply.code(400).send(errorBody("invalid_request"));
+          }
+          probeSocksEgress = body.probeSocksEgress;
+        }
+        if (body.calibrateRegionAndIsp !== undefined) {
+          if (typeof body.calibrateRegionAndIsp !== "boolean") {
+            return reply.code(400).send(errorBody("invalid_request"));
+          }
+          calibrateRegionAndIsp = body.calibrateRegionAndIsp;
+        }
+      }
+      try {
+        const result = await inspectResidentialExitsIpIntel(
+          serviceOptions,
+          {
+            ...(exitIds !== undefined ? { exitIds } : {}),
+            ...(probeSocksEgress !== undefined ? { probeSocksEgress } : {}),
+            ...(calibrateRegionAndIsp !== undefined
+              ? { calibrateRegionAndIsp }
+              : {}),
           },
           auth.admin.userId,
         );

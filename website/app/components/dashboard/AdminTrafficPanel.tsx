@@ -26,6 +26,7 @@ import {
   groupSelectedCandidatesForImport,
   importAdminResidentialExits,
   importAdminTrafficGroups,
+  inspectAdminResidentialExitsIpIntel,
   patchAdminResidentialExitHost,
   patchAdminResidentialExitMeta,
   patchAdminTrafficAccount,
@@ -616,6 +617,7 @@ export function AdminTrafficPanel({
   const [resPoolBusy, setResPoolBusy] = useState(false);
   const [resPoolExtracting, setResPoolExtracting] = useState(false);
   const [resPoolProbing, setResPoolProbing] = useState(false);
+  const [resPoolInspectingIp, setResPoolInspectingIp] = useState(false);
   const [showResImportDrawer, setShowResImportDrawer] = useState(false);
   const [showResInitDrawer, setShowResInitDrawer] = useState(false);
   const [initPrefix, setInitPrefix] = useState("");
@@ -2852,6 +2854,11 @@ export function AdminTrafficPanel({
 
   const filteredPoolHosts = useMemo(() => {
     const q = resPoolSearch.trim().toLowerCase();
+    const driftExitIdSet = new Set<number>(
+      residentialPool.driftWarnings
+        .map((w) => w.exitId)
+        .filter((id): id is number => typeof id === "number"),
+    );
     const matchesExit = (
       ex: AdminResidentialPoolExit,
       host: AdminResidentialPoolHost | null,
@@ -2864,6 +2871,21 @@ export function AdminTrafficPanel({
         if (!ex.isAssignable || ex.activePrimaryAccounts.length > 0) return false;
       } else if (resPoolStateFilter === "exclusive") {
         if (ex.allocationMode !== "exclusive") return false;
+      } else if (resPoolStateFilter === "native_isp") {
+        if (
+          ex.ipUsageType !== "residential_isp" &&
+          ex.ipUsageType !== "mobile_isp"
+        ) {
+          return false;
+        }
+      } else if (resPoolStateFilter === "hosting_geo") {
+        if (
+          ex.ipUsageType !== "hosting_dc" &&
+          !ex.isProxyFlagged &&
+          !driftExitIdSet.has(ex.id)
+        ) {
+          return false;
+        }
       } else if (resPoolStateFilter === "alert") {
         const hasPendingMount = ex.nodeMounts.some(
           (m) => m.syncStatus !== "synced",
@@ -2872,6 +2894,8 @@ export function AdminTrafficPanel({
           ex.healthStatus !== "down" &&
           ex.healthStatus !== "degraded" &&
           ex.purityStatus !== "polluted_disabled" &&
+          ex.ipUsageType !== "hosting_dc" &&
+          !driftExitIdSet.has(ex.id) &&
           !hasPendingMount &&
           !host?.isExpiringSoonWithActiveUsers
         ) {
@@ -2887,6 +2911,14 @@ export function AdminTrafficPanel({
           ex.egressIp ?? "",
           reg,
           ex.isp ?? "",
+          ex.asnNumber ?? "",
+          ex.asnName ?? "",
+          ex.asnOrg ?? "",
+          ex.geoCountryCode ?? "",
+          ex.geoCountry ?? "",
+          ex.geoRegion ?? "",
+          ex.geoCity ?? "",
+          ex.ipUsageType ?? "",
           host?.label ?? "",
           host?.vendorName ?? "",
           ...ex.activePrimaryAccounts.map((a) => `${a.displayName} ${a.accountKey}`),
@@ -2960,6 +2992,40 @@ export function AdminTrafficPanel({
       setError(translateError(err));
     } finally {
       setResPoolProbing(false);
+    }
+  }
+
+  async function handleInspectResidentialIpIntel(opts?: {
+    readonly exitIds?: readonly number[];
+    readonly probeSocksEgress?: boolean;
+    readonly calibrateRegionAndIsp?: boolean;
+  }) {
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    setResPoolInspectingIp(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await inspectAdminResidentialExitsIpIntel(csrfToken, opts);
+      setOverview(res);
+      if (opts?.calibrateRegionAndIsp) {
+        setNotice(copy.residentialPool.calibrateGeoDoneNotice);
+      } else {
+        setNotice(
+          copy.residentialPool.inspectIpDoneNotice(
+            res.inspectedCount,
+            res.residentialCount,
+            res.hostingCount,
+            res.socksEgressDetectedCount,
+          ),
+        );
+      }
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolInspectingIp(false);
     }
   }
 
@@ -6479,13 +6545,24 @@ export function AdminTrafficPanel({
                                                     (a) =>
                                                       a.accountId === acct.id,
                                                   );
+                                                const usageHint =
+                                                  ex.ipUsageType === "residential_isp"
+                                                    ? ` · ${copy.residentialPool.usageResidentialIsp}`
+                                                    : ex.ipUsageType === "mobile_isp"
+                                                      ? ` · ${copy.residentialPool.usageMobileIsp}`
+                                                      : ex.ipUsageType === "hosting_dc"
+                                                        ? ` · ${copy.residentialPool.usageHostingDc}`
+                                                        : "";
+                                                const asnHint = ex.asnNumber
+                                                  ? ` · ${ex.asnNumber}`
+                                                  : "";
                                                 return (
                                                   <option
                                                     key={ex.id}
                                                     value={ex.id}
                                                     disabled={!allowed}
                                                   >
-                                                    {`${ex.region ? `[${ex.region}] ` : ""}${ex.label} (${ex.egressIp ?? ex.connectHost}:${ex.connectPort})${
+                                                    {`${ex.region ? `[${ex.region}] ` : ""}${ex.label} (${ex.egressIp ?? ex.connectHost}:${ex.connectPort})${asnHint}${usageHint}${
                                                       !allowed &&
                                                       ex.unassignableReason
                                                         ? ` — ${ex.unassignableReason}`
@@ -8054,6 +8131,24 @@ export function AdminTrafficPanel({
                   <button
                     type="button"
                     className="dash-traffic-btn-secondary"
+                    disabled={
+                      resPoolInspectingIp ||
+                      csrfToken === null ||
+                      residentialPool.exits.length === 0
+                    }
+                    onClick={() =>
+                      void handleInspectResidentialIpIntel({
+                        probeSocksEgress: true,
+                      })
+                    }
+                  >
+                    {resPoolInspectingIp
+                      ? copy.residentialPool.inspectingIp
+                      : copy.residentialPool.inspectIpBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
                     onClick={() => {
                       setShowResInitDrawer((v) => !v);
                       setShowResImportDrawer(false);
@@ -8166,8 +8261,24 @@ export function AdminTrafficPanel({
                   </strong>
                   <ul>
                     {residentialPool.driftWarnings.map((w, idx) => (
-                      <li key={`${w.kind}:${w.nodeId}:${w.bindingId ?? idx}`}>
+                      <li key={`${w.kind}:${w.nodeId}:${w.exitId ?? w.bindingId ?? idx}`}>
                         <span>{w.message}</span>
+                        {w.kind === "geo_country_mismatch" &&
+                          w.exitId !== undefined && (
+                            <button
+                              type="button"
+                              className="dash-traffic-mini-btn"
+                              disabled={resPoolInspectingIp || csrfToken === null}
+                              onClick={() =>
+                                void handleInspectResidentialIpIntel({
+                                  exitIds: [w.exitId!],
+                                  calibrateRegionAndIsp: true,
+                                })
+                              }
+                            >
+                              {copy.residentialPool.calibrateGeoBtn}
+                            </button>
+                          )}
                         {w.bindingId !== undefined &&
                           w.accountId !== undefined && (
                             <button
@@ -8485,6 +8596,12 @@ export function AdminTrafficPanel({
                     <option value="exclusive">
                       {copy.residentialPool.filterExclusiveOnly}
                     </option>
+                    <option value="native_isp">
+                      {copy.residentialPool.filterNativeIspOnly}
+                    </option>
+                    <option value="hosting_geo">
+                      {copy.residentialPool.filterHostingOrGeoOnly}
+                    </option>
                     <option value="alert">
                       {copy.residentialPool.filterAlertOnly}
                     </option>
@@ -8751,37 +8868,110 @@ export function AdminTrafficPanel({
                                 ? activeExitDrawer.kind
                                 : null;
 
-                            return (
-                              <div
-                                key={ex.id}
-                                className={`dash-respool-exit-card ${
-                                  ex.healthStatus === "down" ? "is-down" : ""
-                                } ${
-                                  ex.purityStatus === "polluted_disabled"
-                                    ? "is-polluted"
-                                    : ""
-                                } ${
-                                  ex.isAssignable &&
-                                  ex.activePrimaryAccounts.length === 0
-                                    ? "is-idle"
-                                    : ""
-                                }`}
-                              >
-                                <div>
-                                  <div className="dash-respool-exit-top">
-                                    <strong>{ex.label}</strong>
-                                    <span className="dash-traffic-speed">
-                                      {`2X ${formatBytesGiB(ex.monthlyUsed2xBytes)}`}
-                                    </span>
-                                  </div>
+                                    const usageType = ex.ipUsageType ?? "unknown";
+                                    const usageLabel =
+                                      usageType === "residential_isp"
+                                        ? copy.residentialPool.usageResidentialIsp
+                                        : usageType === "mobile_isp"
+                                          ? copy.residentialPool.usageMobileIsp
+                                          : usageType === "business_isp"
+                                            ? copy.residentialPool.usageBusinessIsp
+                                            : usageType === "hosting_dc"
+                                              ? copy.residentialPool.usageHostingDc
+                                              : copy.residentialPool.usageUnknown;
+                                    const usageTone =
+                                      usageType === "residential_isp" ||
+                                      usageType === "mobile_isp"
+                                        ? "is-ok"
+                                        : usageType === "business_isp"
+                                          ? "is-blue"
+                                          : usageType === "hosting_dc"
+                                            ? "is-danger"
+                                            : "";
+                                    const geoParts: string[] = [];
+                                    for (const rawG of [
+                                      ex.geoCountry,
+                                      ex.geoRegion,
+                                      ex.geoCity,
+                                    ]) {
+                                      const g = (rawG ?? "").trim();
+                                      if (
+                                        g &&
+                                        !geoParts.some(
+                                          (p) =>
+                                            p.toLowerCase() === g.toLowerCase(),
+                                        )
+                                      ) {
+                                        geoParts.push(g);
+                                      }
+                                    }
+                                    const geoDisplay =
+                                      geoParts.length > 0
+                                        ? `${geoParts.join(" · ")}${
+                                            ex.geoCountryCode
+                                              ? ` (${ex.geoCountryCode})`
+                                              : ""
+                                          }`
+                                        : ex.region ??
+                                          copy.residentialPool.ipIntelUnchecked;
+                                    const asnCarrierName =
+                                      ex.asnOrg ?? ex.isp ?? null;
+                                    const asnHandleSuffix =
+                                      ex.asnName &&
+                                      (!asnCarrierName ||
+                                        !asnCarrierName
+                                          .toLowerCase()
+                                          .includes(ex.asnName.toLowerCase()))
+                                        ? ` (${ex.asnName})`
+                                        : "";
 
-                                  <div
-                                    className="dash-respool-badges"
-                                    style={{ marginTop: 6 }}
-                                  >
-                                    <span className="dash-respool-pill is-blue">
-                                      {protoLabel}
-                                    </span>
+                                    return (
+                                      <div
+                                        key={ex.id}
+                                        className={`dash-respool-exit-card ${
+                                          ex.healthStatus === "down"
+                                            ? "is-down"
+                                            : ""
+                                        } ${
+                                          ex.purityStatus ===
+                                          "polluted_disabled"
+                                            ? "is-polluted"
+                                            : ""
+                                        } ${
+                                          ex.isAssignable &&
+                                          ex.activePrimaryAccounts.length === 0
+                                            ? "is-idle"
+                                            : ""
+                                        }`}
+                                      >
+                                        <div>
+                                          <div className="dash-respool-exit-top">
+                                            <strong>{ex.label}</strong>
+                                            <span className="dash-traffic-speed">
+                                              {`2X ${formatBytesGiB(ex.monthlyUsed2xBytes)}`}
+                                            </span>
+                                          </div>
+
+                                          <div
+                                            className="dash-respool-badges"
+                                            style={{ marginTop: 6 }}
+                                          >
+                                            <span
+                                              className={`dash-respool-pill ${usageTone}`}
+                                            >
+                                              {usageLabel}
+                                            </span>
+                                            {ex.isProxyFlagged && (
+                                              <span className="dash-respool-pill is-warn">
+                                                {
+                                                  copy.residentialPool
+                                                    .proxyFlaggedBadge
+                                                }
+                                              </span>
+                                            )}
+                                            <span className="dash-respool-pill is-blue">
+                                              {protoLabel}
+                                            </span>
                                     {ex.exitClass === "proxy" && (
                                       <span
                                         className={`dash-respool-pill ${healthTone}`}
@@ -8829,19 +9019,48 @@ export function AdminTrafficPanel({
                                     <dd>
                                       <code>{`${ex.connectHost}:${ex.connectPort}`}</code>
                                     </dd>
-                                    <dt>
-                                      {copy.residentialPool.egressIpLabel}
-                                    </dt>
-                                    <dd>
-                                      <code>
-                                        {ex.egressIp
-                                          ? ex.egressIp === ex.connectHost
-                                            ? `${ex.egressIp} (${copy.residentialPool.egressSameAsConnect})`
-                                            : ex.egressIp
-                                          : copy.residentialPool
-                                              .egressUnverified}
-                                      </code>
-                                    </dd>
+                                      <dt>
+                                        {copy.residentialPool.egressIpLabel}
+                                      </dt>
+                                      <dd>
+                                        <code>
+                                          {ex.egressIp
+                                            ? ex.egressIp === ex.connectHost
+                                              ? `${ex.egressIp} (${copy.residentialPool.egressSameAsConnect})`
+                                              : ex.egressIp
+                                            : copy.residentialPool
+                                                .egressUnverified}
+                                        </code>
+                                      </dd>
+                                      <dt>
+                                        {copy.residentialPool.geoCityLabel}
+                                      </dt>
+                                      <dd>
+                                        <span>{geoDisplay}</span>
+                                      </dd>
+                                      <dt>
+                                        {copy.residentialPool.asnIspLabel}
+                                      </dt>
+                                      <dd>
+                                        {ex.asnNumber || asnCarrierName ? (
+                                          <span>
+                                            {ex.asnNumber && (
+                                              <code style={{ marginRight: 6 }}>
+                                                {ex.asnNumber}
+                                              </code>
+                                            )}
+                                            {asnCarrierName ?? ""}
+                                            {asnHandleSuffix}
+                                          </span>
+                                        ) : (
+                                          <span>
+                                            {
+                                              copy.residentialPool
+                                                .ipIntelUnchecked
+                                            }
+                                          </span>
+                                        )}
+                                      </dd>
                                     <dt>
                                       {copy.residentialPool.mountedRelaysLabel}
                                     </dt>
@@ -9001,6 +9220,23 @@ export function AdminTrafficPanel({
                                         </button>
                                       </>
                                     )}
+                                    <button
+                                      type="button"
+                                      className="dash-traffic-mini-btn"
+                                      disabled={
+                                        resPoolInspectingIp || resPoolBusy
+                                      }
+                                      onClick={() =>
+                                        void handleInspectResidentialIpIntel({
+                                          exitIds: [ex.id],
+                                          probeSocksEgress:
+                                            ex.exitClass === "proxy" &&
+                                            ex.protocol === "socks",
+                                        })
+                                      }
+                                    >
+                                      {copy.residentialPool.inspectOneBtn}
+                                    </button>
                                     <button
                                       type="button"
                                       className={`dash-traffic-mini-btn ${

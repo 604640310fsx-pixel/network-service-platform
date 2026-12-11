@@ -255,6 +255,12 @@ export type AdminResidentialMountSyncStatus =
   | "pending_idle_sync"
   | "drift_detected"
   | "error";
+export type AdminResidentialIpUsageType =
+  | "unknown"
+  | "residential_isp"
+  | "mobile_isp"
+  | "business_isp"
+  | "hosting_dc";
 
 export interface AdminResidentialPoolAccountSummary {
   readonly accountId: number;
@@ -306,6 +312,16 @@ export interface AdminResidentialPoolExit {
   readonly lastProbeMode: string | null;
   readonly lastProbeError: string | null;
   readonly lastProbedAt: string | null;
+  readonly asnNumber?: string | null;
+  readonly asnName?: string | null;
+  readonly asnOrg?: string | null;
+  readonly geoCountryCode?: string | null;
+  readonly geoCountry?: string | null;
+  readonly geoRegion?: string | null;
+  readonly geoCity?: string | null;
+  readonly ipUsageType?: AdminResidentialIpUsageType;
+  readonly isProxyFlagged?: boolean;
+  readonly ipIntelCheckedAt?: string | null;
   readonly upstreamExpiresAt: string | null;
   readonly note: string | null;
   readonly activePrimaryAccounts: readonly AdminResidentialPoolAccountSummary[];
@@ -345,10 +361,14 @@ export interface AdminResidentialDriftWarning {
   readonly kind:
     | "invalid_outbound_host"
     | "region_remark_mismatch"
-    | "pending_idle_sync";
+    | "pending_idle_sync"
+    | "geo_country_mismatch"
+    | "hosting_datacenter_ip";
   readonly severity: "warn" | "error";
   readonly nodeId: number;
   readonly nodeCode: string;
+  readonly exitId?: number;
+  readonly suggestedRegion?: string;
   readonly bindingId?: number;
   readonly accountId?: number;
   readonly accountDisplayName?: string;
@@ -1292,6 +1312,29 @@ export async function probeAdminResidentialExits(
     method: "POST",
     headers: csrfHeaders(csrfToken),
     body: JSON.stringify(exitIds !== undefined ? { exitIds } : {}),
+  });
+}
+
+export async function inspectAdminResidentialExitsIpIntel(
+  csrfToken: string,
+  options?: {
+    readonly exitIds?: readonly number[];
+    readonly probeSocksEgress?: boolean;
+    readonly calibrateRegionAndIsp?: boolean;
+  },
+): Promise<
+  AdminTrafficOverview & {
+    readonly inspectedCount: number;
+    readonly socksEgressDetectedCount: number;
+    readonly calibratedCount: number;
+    readonly residentialCount: number;
+    readonly hostingCount: number;
+  }
+> {
+  return requestJson("/api/admin/traffic/residential-pool/inspect-ip", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(options ?? {}),
   });
 }
 

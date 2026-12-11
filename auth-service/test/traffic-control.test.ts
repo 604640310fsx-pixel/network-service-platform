@@ -6,6 +6,10 @@ import test from "node:test";
 import { buildApp } from "../src/app.js";
 import { parseSubscriptionUserinfo } from "../src/subscription/userinfo.js";
 import {
+  classifyIpUsageType,
+  type IpIntelRecord,
+} from "../src/traffic/residential-exit-service.js";
+import {
   calibrateDeadShareLinkHosts,
   HttpXuiClient,
   normalizeXuiBaseUrl,
@@ -5137,4 +5141,271 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
     await relayLive.close();
     await relayIdle.close();
   }
+});
+
+test("Residential IP intelligence classifies ASN/ISP usage types and calibrates BGP geo mismatches", async () => {
+  assert.equal(
+    classifyIpUsageType({
+      asnNumber: "AS5650",
+      asnName: "FRONTIER-FRTR",
+      asnOrg: "Verizon Business",
+      isp: "Frontier Communications",
+      hosting: false,
+      mobile: false,
+    }),
+    "residential_isp",
+  );
+  assert.equal(
+    classifyIpUsageType({
+      asnNumber: "AS7018",
+      asnName: "ATT-INTERNET4",
+      asnOrg: "AT&T Enterprises, LLC",
+      isp: "AT&T Internet",
+      hosting: false,
+      mobile: false,
+    }),
+    "residential_isp",
+  );
+  assert.equal(
+    classifyIpUsageType({
+      asnNumber: "AS4775",
+      asnName: "GLOBE-TELECOM-AS",
+      asnOrg: "Globe Telecom Inc.",
+      isp: "Globe Telecoms",
+      hosting: false,
+      mobile: true,
+    }),
+    "mobile_isp",
+  );
+  assert.equal(
+    classifyIpUsageType({
+      asnNumber: "AS14061",
+      asnName: "DIGITALOCEAN-ASN",
+      asnOrg: "DigitalOcean, LLC",
+      isp: "DigitalOcean, LLC",
+      hosting: true,
+      mobile: false,
+    }),
+    "hosting_dc",
+  );
+  assert.equal(
+    classifyIpUsageType({
+      asnNumber: "AS2914",
+      asnName: "NTT-LTD-2914",
+      asnOrg: "NTT America, Inc.",
+      isp: "NTT America, Inc.",
+      hosting: false,
+      mobile: false,
+    }),
+    "business_isp",
+  );
+
+  const syntheticIntel = new Map<string, IpIntelRecord>([
+    [
+      "198.51.100.21",
+      {
+        ip: "198.51.100.21",
+        asnNumber: "AS7018",
+        asnName: "ATT-INTERNET4",
+        asnOrg: "AT&T Enterprises, LLC",
+        isp: "AT&T Enterprises, LLC",
+        countryCode: "US",
+        country: "美国",
+        region: "加利福尼亚州",
+        city: "尔湾",
+        ipUsageType: "residential_isp",
+        isProxyFlagged: false,
+      },
+    ],
+    [
+      "198.51.100.22",
+      {
+        ip: "198.51.100.22",
+        asnNumber: "AS4775",
+        asnName: "GLOBE-TELECOM-AS",
+        asnOrg: "Globe Telecoms",
+        isp: "Globe Telecoms",
+        countryCode: "PH",
+        country: "菲律宾",
+        region: "Metro Manila",
+        city: "马尼拉",
+        ipUsageType: "mobile_isp",
+        isProxyFlagged: false,
+      },
+    ],
+    [
+      "198.51.100.23",
+      {
+        ip: "198.51.100.23",
+        asnNumber: "AS14061",
+        asnName: "DIGITALOCEAN-ASN",
+        asnOrg: "DigitalOcean, LLC",
+        isp: "DigitalOcean, LLC",
+        countryCode: "SG",
+        country: "新加坡",
+        region: "新加坡",
+        city: "新加坡",
+        ipUsageType: "hosting_dc",
+        isProxyFlagged: true,
+      },
+    ],
+  ]);
+
+  await withAuthenticationDatabase(async (database) => {
+    const adminId = insertAuthenticationUser(database, {
+      email: "admin-ip-intel@demo.invalid",
+      passwordHash: "synthetic-hash",
+      role: "admin",
+      status: "active",
+    });
+    const session = insertWebSession(database, adminId);
+    const fixedNow = new Date("2026-12-11T08:00:00.000Z");
+    database
+      .prepare(
+        "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = '2027-12-31T00:00:00.000Z'",
+      )
+      .run(fixedNow.toISOString(), fixedNow.toISOString());
+    const app = buildApp({
+      trafficAdmin: {
+        database,
+        tokenHmacKeyring: TOKEN_KEYRING,
+        encKeyring: DELIVERY_KEYRING,
+        csrfSigningKey: CSRF_KEY,
+        allowLocalLoopback: true,
+        now: () => fixedNow,
+        ipIntelLookup: async (ips: readonly string[]) => {
+          const out = new Map<string, IpIntelRecord>();
+          for (const ip of ips) {
+            const found = syntheticIntel.get(ip);
+            if (found) out.set(ip, found);
+          }
+          return out;
+        },
+      },
+    });
+    const headers = {
+      cookie: session.cookie,
+      "x-csrf-token": session.csrfToken,
+    };
+
+    const importRes = await app.inject({
+      method: "POST",
+      url: "/api/admin/traffic/residential-pool/import",
+      headers,
+      payload: {
+        rawText: [
+          "198.51.100.21:6001:demo:pass:美西直播一号·演示数据·非报价",
+          "198.51.100.22:6001:demo:pass:土耳其住宅出口 (198.51.100.22)",
+          "198.51.100.23:6001:demo:pass:外采新加坡测试线·演示数据·非报价",
+        ].join("\n"),
+      },
+    });
+    assert.equal(importRes.statusCode, 200);
+    const importBody = importRes.json() as {
+      importedCount: number;
+      residentialPool: {
+        exits: Array<{
+          id: number;
+          exitKey: string;
+          label: string;
+          region: string | null;
+          isp: string | null;
+          asnNumber: string | null;
+          asnName: string | null;
+          asnOrg: string | null;
+          geoCountryCode: string | null;
+          geoCountry: string | null;
+          geoRegion: string | null;
+          geoCity: string | null;
+          ipUsageType: string;
+          isProxyFlagged: boolean;
+          ipIntelCheckedAt: string | null;
+        }>;
+        driftWarnings: Array<{
+          kind: string;
+          exitId?: number;
+          suggestedRegion?: string;
+          message: string;
+        }>;
+      };
+    };
+    assert.equal(importBody.importedCount, 3);
+
+    const usExit = importBody.residentialPool.exits.find(
+      (e) => e.exitKey === "198.51.100.21:6001",
+    )!;
+    assert.equal(usExit.asnNumber, "AS7018");
+    assert.equal(usExit.asnName, "ATT-INTERNET4");
+    assert.equal(usExit.geoCountryCode, "US");
+    assert.equal(usExit.geoCity, "尔湾");
+    assert.equal(usExit.region, "美国 · 加利福尼亚州 · 尔湾");
+    assert.equal(usExit.isp, "AT&T Enterprises, LLC");
+    assert.equal(usExit.ipUsageType, "residential_isp");
+    assert.equal(usExit.isProxyFlagged, false);
+    assert.ok(usExit.ipIntelCheckedAt);
+
+    const phMislabeled = importBody.residentialPool.exits.find(
+      (e) => e.exitKey === "198.51.100.22:6001",
+    )!;
+    // Simulate legacy pre-existing Turkey region remark before calibration
+    await app.inject({
+      method: "PATCH",
+      url: `/api/admin/traffic/residential-pool/exits/${phMislabeled.id}`,
+      headers,
+      payload: { region: "土耳其" },
+    });
+
+    const ovBeforeCalibrate = (
+      await app.inject({
+        method: "GET",
+        url: "/api/admin/traffic/overview",
+        headers: { cookie: session.cookie },
+      })
+    ).json() as typeof importBody;
+
+    const geoMismatchWarn = ovBeforeCalibrate.residentialPool.driftWarnings.find(
+      (w) => w.kind === "geo_country_mismatch" && w.exitId === phMislabeled.id,
+    );
+    assert.ok(geoMismatchWarn);
+    assert.equal(geoMismatchWarn.suggestedRegion, "菲律宾 · Metro Manila · 马尼拉");
+
+    const hostingWarn = ovBeforeCalibrate.residentialPool.driftWarnings.find(
+      (w) => w.kind === "hosting_datacenter_ip",
+    );
+    assert.ok(hostingWarn);
+    assert.ok(hostingWarn.message.includes("AS14061"));
+
+    // One-click calibration fixes region, ISP, and legacy auto-generated country prefix!
+    const calibrateRes = await app.inject({
+      method: "POST",
+      url: "/api/admin/traffic/residential-pool/inspect-ip",
+      headers,
+      payload: {
+        exitIds: [phMislabeled.id],
+        calibrateRegionAndIsp: true,
+      },
+    });
+    assert.equal(calibrateRes.statusCode, 200);
+    const calBody = calibrateRes.json() as typeof importBody & {
+      calibratedCount: number;
+      inspectedCount: number;
+    };
+    assert.equal(calBody.inspectedCount, 1);
+    assert.equal(calBody.calibratedCount, 1);
+
+    const phFixed = calBody.residentialPool.exits.find(
+      (e) => e.id === phMislabeled.id,
+    )!;
+    assert.equal(phFixed.region, "菲律宾 · Metro Manila · 马尼拉");
+    assert.equal(phFixed.isp, "Globe Telecoms");
+    assert.equal(phFixed.label, "菲律宾住宅出口 (198.51.100.22)");
+    assert.equal(
+      calBody.residentialPool.driftWarnings.some(
+        (w) => w.kind === "geo_country_mismatch" && w.exitId === phMislabeled.id,
+      ),
+      false,
+    );
+
+    await app.close();
+  });
 });
