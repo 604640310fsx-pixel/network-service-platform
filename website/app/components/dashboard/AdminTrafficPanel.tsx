@@ -693,6 +693,7 @@ export function AdminTrafficPanel({
   const [editNodePublicHost, setEditNodePublicHost] = useState("");
   const [editNodeUrl, setEditNodeUrl] = useState("");
   const [editNodeToken, setEditNodeToken] = useState("");
+  const [editNodeRotateAuth, setEditNodeRotateAuth] = useState(false);
   const [editNodeMult, setEditNodeMult] = useState<1 | 2>(2);
   const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<number | null>(null);
 
@@ -2283,6 +2284,7 @@ export function AdminTrafficPanel({
     setEditNodePublicHost(node.publicHost ?? node.relayHost ?? "");
     setEditNodeUrl("");
     setEditNodeToken("");
+    setEditNodeRotateAuth(false);
     setEditNodeMult(node.billingMultiplier);
   }
 
@@ -2301,8 +2303,12 @@ export function AdminTrafficPanel({
           editNodeRelayDomain.trim() !== "" ? editNodeRelayDomain.trim() : null,
         relayIp: editNodeRelayIp.trim() !== "" ? editNodeRelayIp.trim() : null,
         billingMultiplier: editNodeMult,
-        ...(editNodeUrl.trim() !== "" ? { baseUrl: editNodeUrl.trim() } : {}),
-        ...(editNodeToken.trim() !== "" ? { apiToken: editNodeToken.trim() } : {}),
+        ...(editNodeRotateAuth && editNodeUrl.trim() !== ""
+          ? { baseUrl: editNodeUrl.trim() }
+          : {}),
+        ...(editNodeRotateAuth && editNodeToken.trim() !== ""
+          ? { apiToken: editNodeToken.trim() }
+          : {}),
       });
       setOverview((prev) =>
         prev === null
@@ -2313,6 +2319,7 @@ export function AdminTrafficPanel({
             },
       );
       setEditingNodeId(null);
+      setEditNodeRotateAuth(false);
       await reloadAll();
     } catch (err) {
       setError(translateError(err));
@@ -7262,6 +7269,10 @@ export function AdminTrafficPanel({
                     </span>
                     <input
                       type="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      data-1p-ignore="true"
+                      data-lpignore="true"
                       value={nodeBaseUrl}
                       required
                       disabled={creatingNode}
@@ -7273,8 +7284,12 @@ export function AdminTrafficPanel({
                       {copy.nodes.apiToken}
                     </span>
                     <input
-                      type="password"
+                      type="text"
+                      className="dash-traffic-masked-secret"
                       autoComplete="off"
+                      spellCheck={false}
+                      data-1p-ignore="true"
+                      data-lpignore="true"
                       value={nodeApiToken}
                       required
                       disabled={creatingNode}
@@ -7644,26 +7659,29 @@ export function AdminTrafficPanel({
                         {isEditingNode && (
                           <form
                             className="dash-usvc-open"
+                            autoComplete="off"
                             onSubmit={(e) => void handleSaveNodeEdit(e, node.id)}
                           >
                             <div className="dash-traffic-grid-12">
-                              <label className="dash-traffic-field dash-traffic-span-4">
+                              <label className="dash-traffic-field dash-traffic-span-12">
                                 <span className="dash-traffic-field-label">
                                   {copy.nodes.label}
                                 </span>
                                 <input
                                   type="text"
+                                  autoComplete="off"
                                   value={editNodeLabel}
                                   required
                                   onChange={(e) => setEditNodeLabel(e.target.value)}
                                 />
                               </label>
-                              <label className="dash-traffic-field dash-traffic-span-4">
+                              <label className="dash-traffic-field dash-traffic-span-7">
                                 <span className="dash-traffic-field-label">
                                   {copy.nodes.region}
                                 </span>
                                 <input
                                   type="text"
+                                  autoComplete="off"
                                   value={editNodeRegion}
                                   maxLength={80}
                                   placeholder={copy.nodes.regionPlaceholder}
@@ -7672,7 +7690,7 @@ export function AdminTrafficPanel({
                                   }
                                 />
                               </label>
-                              <label className="dash-traffic-field dash-traffic-span-4">
+                              <label className="dash-traffic-field dash-traffic-span-5">
                                 <span className="dash-traffic-field-label">
                                   {copy.nodes.multiplier}
                                 </span>
@@ -7688,12 +7706,13 @@ export function AdminTrafficPanel({
                                   <option value={1}>{copy.nodes.mult1x}</option>
                                 </select>
                               </label>
-                              <label className="dash-traffic-field dash-traffic-span-6">
+                              <label className="dash-traffic-field dash-traffic-span-7">
                                 <span className="dash-traffic-field-label">
                                   {copy.nodes.relayDomain}
                                 </span>
                                 <input
                                   type="text"
+                                  autoComplete="off"
                                   value={editNodeRelayDomain}
                                   maxLength={120}
                                   placeholder={copy.nodes.relayDomainPlaceholder}
@@ -7702,12 +7721,13 @@ export function AdminTrafficPanel({
                                   }
                                 />
                               </label>
-                              <label className="dash-traffic-field dash-traffic-span-6">
+                              <label className="dash-traffic-field dash-traffic-span-5">
                                 <span className="dash-traffic-field-label">
                                   {copy.nodes.relayIp}
                                 </span>
                                 <input
                                   type="text"
+                                  autoComplete="off"
                                   value={editNodeRelayIp}
                                   maxLength={64}
                                   placeholder={copy.nodes.relayIpPlaceholder}
@@ -7716,29 +7736,65 @@ export function AdminTrafficPanel({
                                   }
                                 />
                               </label>
-                              <label className="dash-traffic-field dash-traffic-span-7">
-                                <span className="dash-traffic-field-label">
-                                  {copy.nodes.baseUrl}
-                                </span>
-                                <input
-                                  type="url"
-                                  value={editNodeUrl}
-                                  placeholder={copy.nodes.baseUrlEditPlaceholder}
-                                  onChange={(e) => setEditNodeUrl(e.target.value)}
-                                />
-                              </label>
-                              <label className="dash-traffic-field dash-traffic-span-5">
-                                <span className="dash-traffic-field-label">
-                                  {copy.nodes.apiToken}
-                                </span>
-                                <input
-                                  type="password"
-                                  autoComplete="off"
-                                  value={editNodeToken}
-                                  placeholder={copy.nodes.apiTokenEditPlaceholder}
-                                  onChange={(e) => setEditNodeToken(e.target.value)}
-                                />
-                              </label>
+                              <div className="dash-traffic-span-12 dash-traffic-cred-strip">
+                                <span>{copy.nodes.savedCredsHint}</span>
+                                <button
+                                  type="button"
+                                  className="dash-traffic-mini-btn"
+                                  onClick={() => {
+                                    setEditNodeRotateAuth((v) => !v);
+                                    setEditNodeUrl("");
+                                    setEditNodeToken("");
+                                  }}
+                                >
+                                  {editNodeRotateAuth
+                                    ? copy.nodes.cancelRotateCredsBtn
+                                    : copy.nodes.rotateCredsBtn}
+                                </button>
+                              </div>
+                              {editNodeRotateAuth && (
+                                <>
+                                  <label className="dash-traffic-field dash-traffic-span-12">
+                                    <span className="dash-traffic-field-label">
+                                      {copy.nodes.baseUrl}
+                                    </span>
+                                    <input
+                                      type="url"
+                                      autoComplete="off"
+                                      spellCheck={false}
+                                      data-1p-ignore="true"
+                                      data-lpignore="true"
+                                      value={editNodeUrl}
+                                      placeholder={
+                                        copy.nodes.baseUrlEditPlaceholder
+                                      }
+                                      onChange={(e) =>
+                                        setEditNodeUrl(e.target.value)
+                                      }
+                                    />
+                                  </label>
+                                  <label className="dash-traffic-field dash-traffic-span-12">
+                                    <span className="dash-traffic-field-label">
+                                      {copy.nodes.apiToken}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      className="dash-traffic-masked-secret"
+                                      autoComplete="off"
+                                      spellCheck={false}
+                                      data-1p-ignore="true"
+                                      data-lpignore="true"
+                                      value={editNodeToken}
+                                      placeholder={
+                                        copy.nodes.apiTokenEditPlaceholder
+                                      }
+                                      onChange={(e) =>
+                                        setEditNodeToken(e.target.value)
+                                      }
+                                    />
+                                  </label>
+                                </>
+                              )}
                             </div>
                             <div className="dash-usvc-foot">
                               <button type="submit" className="dash-primary-link">

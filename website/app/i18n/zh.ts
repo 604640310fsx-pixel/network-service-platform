@@ -2298,6 +2298,9 @@ export const zh = {
       collapseNodeExitsBtn: "收起其余出口",
       exitChannelsBadge: (n: number) => `${n} 通道`,
       noBindingsSafeEditHint: "当前无绑定客户线路，可随时修改或移除该节点。",
+      savedCredsHint: "面板地址与 API Token 已加密保存，修改上方信息无需重填。",
+      rotateCredsBtn: "更换面板地址 / Token",
+      cancelRotateCredsBtn: "保持原凭据不变",
     },
     scan: {
       lead: "只读扫描全部启用中转节点，自动剔除已禁用僵尸入站与 20001/监控探针账号，不会修改远端 3x-ui 任何配置。支持将同一客户的直播与看播线路合并到同一分组标识共享流量池。",

@@ -725,6 +725,9 @@ label.dash-traffic-check-row span { flex: 1 1 auto; min-width: 0; color: var(--c
 .dash-traffic-nodes-topbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 14px; }
 .dash-traffic-nodes-topbar .dash-usvc-lead { margin: 0; flex: 1 1 320px; }
 .dash-traffic-nodes-topbar .dash-primary-link { height: 36px; padding: 0 15px; border-radius: 8px; font-size: 13px; white-space: nowrap; }
+.dash-traffic-masked-secret { -webkit-text-security: disc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.dash-traffic-cred-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; padding: 9px 11px; border: 1px dashed var(--cc-line); border-radius: 8px; background: var(--cc-inset); color: var(--cc-text-3); font-size: 12px; line-height: 1.45; }
+.dash-traffic-cred-strip > span { flex: 1 1 180px; min-width: 0; }
 
 .dash-traffic-nodes-cards { align-items: stretch; }
 .dash-traffic-nodes-cards > .dash-plan-card { display: flex; flex-direction: column; }

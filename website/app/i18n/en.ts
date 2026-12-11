@@ -2298,6 +2298,9 @@ export const en: Messages = {
       collapseNodeExitsBtn: "Show fewer",
       exitChannelsBadge: (n: number) => `${n} ch`,
       noBindingsSafeEditHint: "No client legs bound to this relay node.",
+      savedCredsHint: "Panel URL & API Token are stored encrypted; no need to re-enter.",
+      rotateCredsBtn: "Change URL / Token",
+      cancelRotateCredsBtn: "Keep Existing",
     },
     scan: {
       lead: "Read-only scan across enabled relay nodes. Disabled zombie inbounds and port-20001 / probe accounts are filtered out automatically without mutating remote 3x-ui state.",
