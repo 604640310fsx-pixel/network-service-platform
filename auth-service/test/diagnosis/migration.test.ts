@@ -320,8 +320,8 @@ test("applies Migrations 016-032 to an existing 001-015 database without changin
       },
       before,
     );
-    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 33);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 34);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.deepEqual(
       database.prepare("SELECT * FROM diagnosis_requests").all(),
       legacyDiagnosisBefore,

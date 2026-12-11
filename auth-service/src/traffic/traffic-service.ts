@@ -20,6 +20,7 @@ import {
   hashSubscriptionToken,
   maskSecretUrl,
 } from "./traffic-crypto.js";
+import { assertResidentialExitAssignable } from "./residential-exit-service.js";
 import {
   applySurgicalPort443ClientRoute,
   hasPort443CatchAllBlackhole,
@@ -391,6 +392,7 @@ export interface TrafficServiceRuntimeOptions {
   readonly monitorTargetCatalog?: MonitorTargetCatalog | null;
   readonly publicWebOrigin?: string;
   readonly allowLocalLoopback?: boolean;
+  readonly enablePeriodicExitProbe?: boolean;
   readonly now?: () => Date;
 }
 
@@ -5130,6 +5132,20 @@ export async function addBindingToTrafficAccount(
     } | null = null;
 
     if (requestedExitKey !== null) {
+      assertResidentialExitAssignable(
+        options.database,
+        requestedExitKey,
+        accountId,
+        {
+          isBackupLeg: isBackupBindingLeg(role, clientEmail),
+          sourceIsWgCarrier:
+            input.terminalProfile === "wg_carrier"
+              ? true
+              : input.terminalProfile !== undefined || role === "app"
+                ? false
+                : undefined,
+        },
+      );
       if (
         options.xuiClient.getXrayTemplate === undefined ||
         options.xuiClient.updateXrayTemplate === undefined
@@ -6016,6 +6032,15 @@ export async function updateTrafficBinding(
       excludeFromSub: target.exclude_from_sub === 1,
       clientFlow: remoteClientFlow,
     });
+    assertResidentialExitAssignable(
+      options.database,
+      effectiveTargetExitKey,
+      accountId,
+      {
+        isBackupLeg: isBackupBindingLeg(nextRole, target.client_email),
+        sourceIsWgCarrier: inheritedChannelMode === "wg_carrier",
+      },
+    );
     let patched;
     try {
       patched = applySurgicalPort443ClientRoute(snap.xraySettingJson, {

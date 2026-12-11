@@ -52,6 +52,10 @@ async function startMockXuiServer(options: {
   readonly inbounds: MockXuiInboundRecord[];
   readonly overrideAddedClientUuid?: string;
   readonly initialXraySetting?: Record<string, unknown>;
+  readonly outboundProbeHandler?: (
+    outbound: Record<string, unknown>,
+    mode: string,
+  ) => { success: boolean; delay?: number; error?: string };
 }) {
   let currentXraySetting: Record<string, unknown> | null =
     options.initialXraySetting !== undefined
@@ -313,6 +317,53 @@ async function startMockXuiServer(options: {
       currentXraySetting = nextObj;
       calls.xrayUpdates.push(structuredClone(nextObj));
       sendJson(res, 200, { success: true });
+      return;
+    }
+
+    if (req.method === "POST" && subPath === "/xray/testOutbounds") {
+      const rawBody = await readBody(req);
+      const ct = String(req.headers["content-type"] ?? "");
+      let outboundsArr: Array<Record<string, unknown>> = [];
+      let mode = "http";
+      if (ct.includes("application/x-www-form-urlencoded")) {
+        const form = new URLSearchParams(rawBody);
+        outboundsArr = JSON.parse(form.get("outbounds") ?? "[]") as Array<
+          Record<string, unknown>
+        >;
+        mode = form.get("mode") ?? "http";
+      } else {
+        const parsed = JSON.parse(rawBody) as {
+          outbounds: string | Array<Record<string, unknown>>;
+          mode?: string;
+        };
+        outboundsArr =
+          typeof parsed.outbounds === "string"
+            ? (JSON.parse(parsed.outbounds) as Array<Record<string, unknown>>)
+            : parsed.outbounds;
+        mode = parsed.mode ?? "http";
+      }
+      const probeResults = outboundsArr.map((ob) => {
+        const tag = String(ob.tag ?? "probe");
+        const custom = options.outboundProbeHandler
+          ? options.outboundProbeHandler(ob, mode)
+          : { success: true, delay: 185 };
+        return custom.success
+          ? {
+              tag,
+              success: true,
+              delay: custom.delay ?? 185,
+              mode,
+              httpStatus: 204,
+            }
+          : {
+              tag,
+              success: false,
+              delay: 0,
+              mode,
+              error: custom.error ?? "dial tcp timeout",
+            };
+      });
+      sendJson(res, 200, { success: true, obj: probeResults });
       return;
     }
 
@@ -4389,5 +4440,701 @@ test("legacy x-ui v2.x session-cookie auth & multi-port Socks residential exit d
     assert.equal(loginCount, 2);
   } finally {
     await new Promise<void>((resolve) => legacyPanel.close(() => resolve()));
+  }
+});
+
+test("centralized residential exit pool: legacy extraction, malformed IP & region drift detection, NSP-EXIT SS-2022 & Socks5 import, 1-customer-1-IP / purity / WG locks, live-stream deferred sync & 3-strike health probing", async () => {
+  let currentNow = new Date("2026-12-11T08:00:00.000Z");
+  let failPort6002Probe = false;
+
+  // Relay 1 (Streaming US node with dual-channel :443 WG + Proxy, plus malformed .299 outbound)
+  const relayLive = await startMockXuiServer({
+    expectedToken: "synthetic-res-pool-token-1",
+    basePath: "/res-live",
+    outboundProbeHandler: (ob) => {
+      const st = (ob.settings ?? {}) as {
+        servers?: Array<{ address?: string; port?: number }>;
+      };
+      const srv = st.servers?.[0];
+      if (failPort6002Probe && srv?.port === 6002) {
+        return { success: false, error: "upstream connection refused" };
+      }
+      return { success: true, delay: 142 };
+    },
+    inbounds: [
+      {
+        id: 1,
+        port: 443,
+        protocol: "vless",
+        remark: "美西443总入站 · 演示数据 · 非报价",
+        enable: true,
+        clients: [
+          {
+            id: "00000000-0000-4000-8000-000000000901",
+            email: "live-streamer1-wg",
+            subId: "subwg1",
+            comment: "主播一号软路由 · 演示数据 · 非报价",
+            enable: true,
+            up: 10 * GiB,
+            down: 1 * GiB,
+            totalBytes: 0,
+            expiryTimeMs: 0,
+            shareLink: "vless://00000000-0000-4000-8000-000000000901@198.51.100.61:443#LiveWG1",
+          },
+          {
+            id: "00000000-0000-4000-8000-000000000902",
+            email: "app-streamer1-phone",
+            subId: "subapp1",
+            comment: "主播一号手机 · 演示数据 · 非报价",
+            enable: true,
+            up: 1 * GiB,
+            down: 2 * GiB,
+            totalBytes: 0,
+            expiryTimeMs: 0,
+            shareLink: "vless://00000000-0000-4000-8000-000000000902@198.51.100.61:443#App1",
+          },
+        ],
+      },
+    ],
+    initialXraySetting: {
+      outbounds: [
+        { tag: "direct", protocol: "freedom", settings: {} },
+        {
+          tag: "198.51.100.88-live",
+          protocol: "freedom",
+          settings: { redirect: "198.51.100.88:51820" },
+        },
+        {
+          tag: "198.51.100.88-app",
+          protocol: "socks",
+          settings: {
+            servers: [
+              {
+                address: "198.51.100.88",
+                port: 1080,
+                users: [{ user: "res1", pass: "sec1" }],
+              },
+            ],
+          },
+        },
+        {
+          tag: "residential-bad",
+          protocol: "socks",
+          settings: {
+            servers: [{ address: "203.0.113.299", port: 6001 }],
+          },
+        },
+        { tag: "blocked", protocol: "blackhole", settings: {} },
+      ],
+      routing: {
+        domainStrategy: "AsIs",
+        rules: [
+          {
+            type: "field",
+            inboundTag: ["inbound-443"],
+            user: ["live-streamer1-wg"],
+            outboundTag: "198.51.100.88-live",
+          },
+          {
+            type: "field",
+            inboundTag: ["inbound-443"],
+            user: ["app-streamer1-phone"],
+            outboundTag: "198.51.100.88-app",
+          },
+          {
+            type: "field",
+            inboundTag: ["inbound-443"],
+            outboundTag: "blocked",
+          },
+        ],
+      },
+    },
+  });
+
+  // Relay 2 (Idle Asia node with multi-port Malaysia Socks + Taiwan remark mismatch on :10008)
+  const relayIdle = await startMockXuiServer({
+    expectedToken: "synthetic-res-pool-token-2",
+    basePath: "/res-idle",
+    outboundProbeHandler: (ob) => {
+      const st = (ob.settings ?? {}) as {
+        servers?: Array<{ address?: string; port?: number }>;
+      };
+      const srv = st.servers?.[0];
+      if (failPort6002Probe && srv?.port === 6002) {
+        return { success: false, error: "socks5 handshake timeout" };
+      }
+      return { success: true, delay: 68 };
+    },
+    inbounds: [
+      {
+        id: 1,
+        port: 10008,
+        protocol: "vless",
+        remark: "台湾独享专线 · 演示数据 · 非报价",
+        enable: true,
+        clients: [
+          {
+            id: "00000000-0000-4000-8000-000000000903",
+            email: "tw-customer-08",
+            subId: "subtw08",
+            comment: "台湾买家 · 演示数据 · 非报价",
+            enable: true,
+            up: 2 * GiB,
+            down: 3 * GiB,
+            totalBytes: 0,
+            expiryTimeMs: 0,
+            shareLink: "vless://00000000-0000-4000-8000-000000000903@198.51.100.62:10008#TW08",
+          },
+        ],
+      },
+      {
+        id: 2,
+        port: 443,
+        protocol: "vless",
+        remark: "亚太443共享入站 · 演示数据 · 非报价",
+        enable: true,
+        clients: [],
+      },
+    ],
+    initialXraySetting: {
+      outbounds: [
+        { tag: "direct", protocol: "freedom", settings: {} },
+        {
+          tag: "residential-1",
+          protocol: "socks",
+          settings: {
+            servers: [
+              {
+                address: "203.0.113.40",
+                port: 6001,
+                users: [{ user: "myuser", pass: "mypass1" }],
+              },
+            ],
+          },
+        },
+        {
+          tag: "residential-2",
+          protocol: "socks",
+          settings: {
+            servers: [
+              {
+                address: "203.0.113.40",
+                port: 6002,
+                users: [{ user: "myuser", pass: "mypass2" }],
+              },
+            ],
+          },
+        },
+        { tag: "blocked", protocol: "blackhole", settings: {} },
+      ],
+      routing: {
+        domainStrategy: "AsIs",
+        rules: [
+          {
+            type: "field",
+            inboundTag: ["inbound-10008"],
+            outboundTag: "residential-1",
+          },
+          {
+            type: "field",
+            inboundTag: ["inbound-443"],
+            outboundTag: "blocked",
+          },
+        ],
+      },
+    },
+  });
+
+  const sentWebhooks: string[] = [];
+
+  try {
+    await withAuthenticationDatabase(async (db) => {
+      const adminId = insertAuthenticationUser(db, {
+        email: "respool-admin@example.invalid",
+        passwordHash: "synthetic-hash",
+        role: "admin",
+        status: "active",
+      });
+      const adminSession = insertWebSession(db, adminId);
+      db.prepare(
+        "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = '2027-12-31T00:00:00.000Z'",
+      ).run(currentNow.toISOString(), currentNow.toISOString());
+
+      const app = buildApp({
+        trafficAdmin: {
+          database: db,
+          tokenHmacKeyring: TOKEN_KEYRING,
+          encKeyring: TOKEN_KEYRING,
+          deliveryEncKeyring: DELIVERY_KEYRING,
+          csrfSigningKey: CSRF_KEY,
+          xuiClient: new HttpXuiClient({ allowLocalLoopback: true }),
+          webhookSender: async (_url, message) => {
+            sentWebhooks.push(message);
+          },
+          allowLocalLoopback: true,
+          now: () => currentNow,
+        },
+      });
+
+      const headers = {
+        cookie: adminSession.cookie,
+        "x-csrf-token": adminSession.csrfToken,
+      };
+
+      // Configure webhook for down alerts
+      const settingsRes = await app.inject({
+        method: "PATCH",
+        url: "/api/admin/traffic/settings",
+        headers,
+        payload: { webhookUrl: "http://127.0.0.1:19999/webhook-demo" },
+      });
+      assert.equal(settingsRes.statusCode, 200);
+
+      // Register both relay nodes
+      const n1Res = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/nodes",
+        headers,
+        payload: {
+          code: "relay-live",
+          label: "美西直播节点 · 演示数据 · 非报价",
+          region: "美国",
+          baseUrl: relayLive.baseUrl,
+          apiToken: "synthetic-res-pool-token-1",
+          billingMultiplier: 2,
+        },
+      });
+      assert.equal(n1Res.statusCode, 201);
+      const relayLiveId = (n1Res.json() as { node: { id: number } }).node.id;
+
+      const n2Res = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/nodes",
+        headers,
+        payload: {
+          code: "relay-idle",
+          label: "新加坡空闲节点 · 演示数据 · 非报价",
+          region: "新加坡",
+          baseUrl: relayIdle.baseUrl,
+          apiToken: "synthetic-res-pool-token-2",
+          billingMultiplier: 2,
+        },
+      });
+      assert.equal(n2Res.statusCode, 201);
+      const relayIdleId = (n2Res.json() as { node: { id: number } }).node.id;
+
+      // Seed exit note labeling 203.0.113.40:6001 as Malaysia so region mismatch on :10008 (台湾) is caught
+      await app.inject({
+        method: "PUT",
+        url: "/api/admin/traffic/exits/203.0.113.40%3A6001/note",
+        headers,
+        payload: {
+          label: "马来多口家宽 :6001 · 演示数据 · 非报价",
+          region: "马来西亚",
+          exitIp: "203.0.113.40",
+        },
+      });
+
+      // Import the 2 existing accounts
+      const importRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/import",
+        headers,
+        payload: {
+          groups: [
+            {
+              accountKey: "streamer-alpha",
+              displayName: "美西主播一号 · 演示数据 · 非报价",
+              monthlyQuotaBytes: 1000 * GiB,
+              isLiveProtected: true,
+              bindings: [
+                { nodeId: relayLiveId, clientEmail: "live-streamer1-wg", role: "live" },
+                { nodeId: relayLiveId, clientEmail: "app-streamer1-phone", role: "app" },
+              ],
+            },
+            {
+              accountKey: "tw-buyer-08",
+              displayName: "台湾专线客户 · 演示数据 · 非报价",
+              monthlyQuotaBytes: 200 * GiB,
+              bindings: [
+                { nodeId: relayIdleId, clientEmail: "tw-customer-08", role: "primary" },
+              ],
+            },
+          ],
+        },
+      });
+      assert.equal(importRes.statusCode, 201);
+
+      // 1. Extract legacy residential exits from all relays
+      const extractRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/residential-pool/extract",
+        headers,
+      });
+      assert.equal(extractRes.statusCode, 200);
+      const extractBody = extractRes.json() as {
+        extractedExits: number;
+        extractedHosts: number;
+        invalidOutboundWarnings: string[];
+        residentialPool: {
+          hosts: Array<{ id: number; primaryIp: string; exits: Array<{ id: number; exitKey: string; exitClass: string }> }>;
+          exits: Array<{
+            id: number;
+            exitKey: string;
+            exitClass: string;
+            protocol: string;
+            healthStatus: string;
+            activePrimaryAccounts: Array<{ accountKey: string }>;
+          }>;
+          driftWarnings: Array<{ kind: string; bindingId?: number; message: string }>;
+        };
+      };
+      // 4 valid exits: 198.51.100.88:wg (wg_carrier), 198.51.100.88 (proxy), 203.0.113.40:6001, 203.0.113.40:6002
+      assert.equal(extractBody.extractedExits, 4);
+      assert.equal(extractBody.extractedHosts, 2);
+      assert.equal(extractBody.invalidOutboundWarnings.length, 1);
+      assert.match(extractBody.invalidOutboundWarnings[0]!, /203\.0\.113\.299:6001/);
+
+      // Verify WG carrier vs Proxy sibling separation on 198.51.100.88
+      const wgExit = extractBody.residentialPool.exits.find(
+        (e) => e.exitKey === "198.51.100.88:wg",
+      )!;
+      const appProxyExit = extractBody.residentialPool.exits.find(
+        (e) => e.exitKey === "198.51.100.88",
+      )!;
+      assert.equal(wgExit.exitClass, "wg_carrier");
+      assert.equal(appProxyExit.exitClass, "proxy");
+      assert.deepEqual(
+        wgExit.activePrimaryAccounts.map((a) => a.accountKey),
+        ["streamer-alpha"],
+      );
+      assert.deepEqual(
+        appProxyExit.activePrimaryAccounts.map((a) => a.accountKey),
+        ["streamer-alpha"],
+      );
+
+      // Verify region mismatch drift warning caught on :10008 (remark 台湾 -> routed to 马来西亚)
+      const mismatchWarn = extractBody.residentialPool.driftWarnings.find(
+        (w) => w.kind === "region_remark_mismatch",
+      );
+      assert.ok(mismatchWarn !== undefined);
+      assert.ok(typeof mismatchWarn.bindingId === "number");
+
+      // 2. Generate one-shot SS-2022 init script & import NSP-EXIT bundle + Socks5 lines
+      const scriptRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/residential-pool/init-script",
+        headers,
+        payload: {
+          labelPrefix: "台湾家宽母机 · 演示数据 · 非报价",
+          region: "中国台湾",
+          isp: "HiNet",
+          startPort: 26001,
+          endPort: 26010,
+        },
+      });
+      assert.equal(scriptRes.statusCode, 200);
+      const scriptText = (scriptRes.json() as { script: string }).script;
+      assert.match(scriptText, /2022-blake3-aes-128-gcm/);
+      assert.match(scriptText, /1\.1\.1\.1\/cdn-cgi\/trace/);
+      assert.doesNotMatch(scriptText, /siqiapparel\.com/);
+
+      // Invalid SS-2022 non-16-byte key must fail closed with 400
+      const badBundle =
+        "NSP-EXIT://" +
+        Buffer.from(
+          JSON.stringify({
+            v: 1,
+            hostLabel: "坏密钥测试 · 演示数据 · 非报价",
+            primaryIp: "198.51.100.99",
+            exits: [
+              {
+                connectHost: "198.51.100.99",
+                connectPort: 26001,
+                method: "2022-blake3-aes-128-gcm",
+                password: "not-16-byte-base64",
+              },
+            ],
+          }),
+          "utf8",
+        ).toString("base64url");
+      const badImportRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/residential-pool/import",
+        headers,
+        payload: { rawText: badBundle },
+      });
+      assert.equal(badImportRes.statusCode, 400);
+      assert.equal(
+        (badImportRes.json() as { error: { code: string } }).error.code,
+        "invalid_ss2022_base64_key",
+      );
+
+      // Valid 16-byte Base64 PSK NSP-EXIT bundle + third-party Socks5 line
+      const validPsk16 = Buffer.alloc(16, 0x42).toString("base64");
+      const validBundle =
+        "NSP-EXIT://" +
+        Buffer.from(
+          JSON.stringify({
+            v: 1,
+            hostLabel: "台湾多IP母机 · 演示数据 · 非报价",
+            primaryIp: "203.0.113.77",
+            region: "中国台湾",
+            isp: "HiNet",
+            exits: [
+              {
+                label: "台湾新家宽 #1 · 演示数据 · 非报价",
+                connectHost: "203.0.113.77",
+                connectPort: 26001,
+                egressIp: "203.0.113.77",
+                method: "2022-blake3-aes-128-gcm",
+                password: validPsk16,
+              },
+            ],
+          }),
+          "utf8",
+        ).toString("base64url");
+
+      const importPoolRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/residential-pool/import",
+        headers,
+        payload: {
+          rawText: `${validBundle}\n203.0.113.78:1080:twuser:twsecret:台湾外采家宽 · 演示数据 · 非报价`,
+          defaultRegion: "中国台湾",
+          allocationMode: "exclusive",
+          vendorName: "演示供应商 · 非报价",
+          monthlyCapBytes: 2000 * GiB,
+        },
+      });
+      assert.equal(importPoolRes.statusCode, 200);
+      const afterImportPool = (
+        importPoolRes.json() as {
+          importedCount: number;
+          residentialPool: {
+            exits: Array<{ id: number; exitKey: string; allocationMode: string }>;
+          };
+        }
+      );
+      assert.equal(afterImportPool.importedCount, 2);
+
+      // Verify credentials are encrypted in SQLite (never stored in plaintext)
+      const rawDbText = JSON.stringify(
+        db
+          .prepare(
+            "SELECT exit_key, cred_key_version, length(cred_ciphertext) AS clen FROM residential_exits WHERE exit_key IN ('203.0.113.77:26001', '203.0.113.78:1080')",
+          )
+          .all(),
+      );
+      assert.doesNotMatch(rawDbText, /twsecret/);
+      assert.match(rawDbText, /"cred_key_version":1/);
+
+      const twNewExit = afterImportPool.residentialPool.exits.find(
+        (e) => e.exitKey === "203.0.113.77:26001",
+      )!;
+      const twSpareExit = afterImportPool.residentialPool.exits.find(
+        (e) => e.exitKey === "203.0.113.78:1080",
+      )!;
+
+      // 3. Switch :10008 non-443 port exit from Malaysia to Taiwan SS-2022 exit -> fixes region mismatch!
+      const switchPortRes = await app.inject({
+        method: "POST",
+        url: `/api/admin/traffic/bindings/${mismatchWarn!.bindingId!}/switch-port-exit`,
+        headers,
+        payload: { targetExitId: twNewExit.id },
+      });
+      assert.equal(switchPortRes.statusCode, 200);
+      const switchPortBody = switchPortRes.json() as {
+        appliedImmediately: boolean;
+        residentialPool: {
+          driftWarnings: Array<{ kind: string }>;
+        };
+      };
+      assert.equal(switchPortBody.appliedImmediately, true);
+      assert.equal(
+        switchPortBody.residentialPool.driftWarnings.filter(
+          (w) => w.kind === "region_remark_mismatch",
+        ).length,
+        0,
+      );
+
+      // 4. Hard Safety Locks:
+      // 4a. Exclusive 1-customer-1-IP lock blocks assigning twNewExit (now occupied by tw-buyer-08) to another primary customer!
+      const secondAcctRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/accounts",
+        headers,
+        payload: {
+          accountKey: "second-buyer",
+          displayName: "二号买家 · 演示数据 · 非报价",
+          monthlyQuotaBytes: 200 * GiB,
+          initialLeg: {
+            mode: "create_remote",
+            nodeId: relayIdleId,
+            inboundId: 2,
+            clientEmail: "second-buyer-443",
+            role: "app",
+            targetExitKey: "203.0.113.77:26001",
+          },
+        },
+      });
+      assert.equal(secondAcctRes.statusCode, 409);
+      assert.equal(
+        (secondAcctRes.json() as { error: { code: string } }).error.code,
+        "exit_exclusive_already_occupied",
+      );
+
+      // 4b. Polluted exit lock blocks new assignment
+      const polluteRes = await app.inject({
+        method: "PATCH",
+        url: `/api/admin/traffic/residential-pool/exits/${twSpareExit.id}`,
+        headers,
+        payload: {
+          purityStatus: "polluted_disabled",
+          purityNote: "TikTok 送中 · 演示数据 · 非报价",
+        },
+      });
+      assert.equal(polluteRes.statusCode, 200);
+
+      const pollutedAssignRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/accounts",
+        headers,
+        payload: {
+          accountKey: "polluted-test-buyer",
+          displayName: "测试污染拦截 · 演示数据 · 非报价",
+          monthlyQuotaBytes: 200 * GiB,
+          initialLeg: {
+            mode: "create_remote",
+            nodeId: relayIdleId,
+            inboundId: 2,
+            clientEmail: "polluted-test-443",
+            role: "app",
+            targetExitKey: "203.0.113.78:1080",
+          },
+        },
+      });
+      assert.equal(pollutedAssignRes.statusCode, 409);
+      assert.equal(
+        (pollutedAssignRes.json() as { error: { code: string } }).error.code,
+        "exit_polluted_disabled",
+      );
+
+      // 4c. WG carrier immutability lock blocks syncing/replacing WG carrier row
+      const wgSyncAttempt = await app.inject({
+        method: "POST",
+        url: `/api/admin/traffic/residential-pool/exits/${wgExit.id}/sync-nodes`,
+        headers,
+        payload: { nodeIds: [relayIdleId] },
+      });
+      assert.equal(wgSyncAttempt.statusCode, 409);
+      assert.equal(
+        (wgSyncAttempt.json() as { error: { code: string } }).error.code,
+        "wg_carrier_tunnel_immutable",
+      );
+
+      // 4d. Deletion guard blocks deleting occupied twNewExit, allows deleting idle twSpareExit
+      const blockedDelRes = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/traffic/residential-pool/exits/${twNewExit.id}`,
+        headers,
+      });
+      assert.equal(blockedDelRes.statusCode, 409);
+      assert.equal(
+        (blockedDelRes.json() as { error: { code: string } }).error.code,
+        "exit_in_use_by_accounts",
+      );
+
+      const okDelRes = await app.inject({
+        method: "DELETE",
+        url: `/api/admin/traffic/residential-pool/exits/${twSpareExit.id}`,
+        headers,
+      });
+      assert.equal(okDelRes.statusCode, 200);
+
+      // 5. Live-stream protection defers sync on relay-live, then auto-flushes when stream goes idle!
+      // Simulate active 3.6 Mbps broadcast on relay-live
+      relayLive.inbounds[0]!.clients[0]!.up += 27 * 1024 * 1024; // ~3600 kbps over 60s
+      currentNow = new Date("2026-12-11T08:01:00.000Z");
+      await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/poll-now",
+        headers,
+      });
+
+      const syncWhileLiveRes = await app.inject({
+        method: "POST",
+        url: `/api/admin/traffic/residential-pool/exits/${twNewExit.id}/sync-nodes`,
+        headers,
+        payload: { nodeIds: [relayLiveId] },
+      });
+      assert.equal(syncWhileLiveRes.statusCode, 200);
+      const syncWhileLiveBody = syncWhileLiveRes.json() as {
+        syncedNodes: string[];
+        queuedIdleNodes: string[];
+      };
+      assert.deepEqual(syncWhileLiveBody.syncedNodes, []);
+      assert.deepEqual(syncWhileLiveBody.queuedIdleNodes, ["relay-live"]);
+
+      // Advance 12 minutes with 0 upload delta -> off-air idle window flushes pending_idle_sync!
+      currentNow = new Date("2026-12-11T08:13:00.000Z");
+      const idlePollRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/poll-now",
+        headers,
+      });
+      assert.equal(idlePollRes.statusCode, 200);
+      const flushedExit = (
+        idlePollRes.json() as {
+          residentialPool: {
+            exits: Array<{
+              id: number;
+              nodeMounts: Array<{ nodeCode: string; syncStatus: string }>;
+            }>;
+          };
+        }
+      ).residentialPool.exits.find((e) => e.id === twNewExit.id)!;
+      assert.equal(
+        flushedExit.nodeMounts.find((m) => m.nodeCode === "relay-live")?.syncStatus,
+        "synced",
+      );
+
+      // 6. In-region testOutbounds health probing with 3-strike debounce -> down + webhook alert
+      failPort6002Probe = true;
+      const my6002 = extractBody.residentialPool.exits.find(
+        (e) => e.exitKey === "203.0.113.40:6002",
+      )!;
+      const statuses: string[] = [];
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const probeRes = await app.inject({
+          method: "POST",
+          url: "/api/admin/traffic/residential-pool/probe",
+          headers,
+        });
+        assert.equal(probeRes.statusCode, 200);
+        const poolAfterProbe = (
+          probeRes.json() as {
+            residentialPool: {
+              exits: Array<{ id: number; healthStatus: string; lastLatencyMs: number | null }>;
+            };
+          }
+        ).residentialPool;
+        statuses.push(
+          poolAfterProbe.exits.find((e) => e.id === my6002.id)!.healthStatus,
+        );
+        if (attempt === 1) {
+          const healthyTw = poolAfterProbe.exits.find((e) => e.id === twNewExit.id)!;
+          assert.equal(healthyTw.healthStatus, "ok");
+          assert.ok((healthyTw.lastLatencyMs ?? 0) > 0);
+        }
+      }
+      assert.deepEqual(statuses, ["degraded", "degraded", "down"]);
+      assert.ok(sentWebhooks.some((msg) => msg.includes("家宽离线告警") && msg.includes("203.0.113.40:6002")));
+
+      await app.close();
+    });
+  } finally {
+    await relayLive.close();
+    await relayIdle.close();
   }
 });

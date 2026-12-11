@@ -229,11 +229,147 @@ export interface AdminTrafficEvent {
   readonly createdAt: string;
 }
 
+export type AdminResidentialPoolSourceType =
+  | "managed_host"
+  | "external_proxy"
+  | "discovered_legacy";
+export type AdminResidentialPoolClass = "proxy" | "wg_carrier";
+export type AdminResidentialPoolProtocol =
+  | "socks"
+  | "shadowsocks"
+  | "vless"
+  | "freedom_redirect"
+  | "wireguard";
+export type AdminResidentialAllocationMode = "exclusive" | "shared";
+export type AdminResidentialPurityStatus =
+  | "clean"
+  | "polluted_disabled"
+  | "standby";
+export type AdminResidentialHealthStatus =
+  | "untested"
+  | "ok"
+  | "degraded"
+  | "down";
+export type AdminResidentialMountSyncStatus =
+  | "synced"
+  | "pending_idle_sync"
+  | "drift_detected"
+  | "error";
+
+export interface AdminResidentialPoolAccountSummary {
+  readonly accountId: number;
+  readonly accountKey: string;
+  readonly displayName: string;
+  readonly status: string;
+  readonly isCurrentlyStreaming: boolean;
+  readonly nodeCodes: readonly string[];
+  readonly ports: readonly number[];
+}
+
+export interface AdminResidentialPoolNodeMount {
+  readonly id: number;
+  readonly nodeId: number;
+  readonly nodeCode: string;
+  readonly nodeLabel: string;
+  readonly nodeRegion: string | null;
+  readonly outboundTag: string;
+  readonly syncStatus: AdminResidentialMountSyncStatus;
+  readonly desiredAction: "upsert" | "remove";
+  readonly lastError: string | null;
+  readonly lastSyncedAt: string | null;
+}
+
+export interface AdminResidentialPoolExit {
+  readonly id: number;
+  readonly exitKey: string;
+  readonly hostId: number | null;
+  readonly hostLabel: string | null;
+  readonly label: string;
+  readonly region: string | null;
+  readonly isp: string | null;
+  readonly exitClass: AdminResidentialPoolClass;
+  readonly protocol: AdminResidentialPoolProtocol;
+  readonly connectHost: string;
+  readonly connectPort: number;
+  readonly egressIp: string | null;
+  readonly cipherOrFlow: string | null;
+  readonly hasCredentials: boolean;
+  readonly maskedEndpoint: string;
+  readonly allocationMode: AdminResidentialAllocationMode;
+  readonly maxAccounts: number;
+  readonly purityStatus: AdminResidentialPurityStatus;
+  readonly purityNote: string | null;
+  readonly healthStatus: AdminResidentialHealthStatus;
+  readonly consecutiveFailures: number;
+  readonly lastLatencyMs: number | null;
+  readonly lastProbeNodeCode: string | null;
+  readonly lastProbeMode: string | null;
+  readonly lastProbeError: string | null;
+  readonly lastProbedAt: string | null;
+  readonly upstreamExpiresAt: string | null;
+  readonly note: string | null;
+  readonly activePrimaryAccounts: readonly AdminResidentialPoolAccountSummary[];
+  readonly activeBackupAccounts: readonly AdminResidentialPoolAccountSummary[];
+  readonly nodeMounts: readonly AdminResidentialPoolNodeMount[];
+  readonly monthlyUsed2xBytes: number;
+  readonly monthlyUsedRawBytes: number;
+  readonly isAssignable: boolean;
+  readonly unassignableReason: string | null;
+  readonly updatedAt: string;
+}
+
+export interface AdminResidentialPoolHost {
+  readonly id: number;
+  readonly hostKey: string;
+  readonly label: string;
+  readonly region: string | null;
+  readonly isp: string | null;
+  readonly primaryIp: string | null;
+  readonly sourceType: AdminResidentialPoolSourceType;
+  readonly monthlyCapBytes: number;
+  readonly monthlyUsed2xBytes: number;
+  readonly monthlyUsedRawBytes: number;
+  readonly billingResetDay: number;
+  readonly vendorName: string | null;
+  readonly monthlyCostNote: string | null;
+  readonly upstreamExpiresAt: string | null;
+  readonly daysUntilExpiry: number | null;
+  readonly isExpiringSoonWithActiveUsers: boolean;
+  readonly isIdleCandidate: boolean;
+  readonly note: string | null;
+  readonly exits: readonly AdminResidentialPoolExit[];
+  readonly updatedAt: string;
+}
+
+export interface AdminResidentialDriftWarning {
+  readonly kind:
+    | "invalid_outbound_host"
+    | "region_remark_mismatch"
+    | "pending_idle_sync";
+  readonly severity: "warn" | "error";
+  readonly nodeId: number;
+  readonly nodeCode: string;
+  readonly bindingId?: number;
+  readonly accountId?: number;
+  readonly accountDisplayName?: string;
+  readonly inboundPort?: number;
+  readonly outboundTag?: string;
+  readonly currentExitKey?: string;
+  readonly message: string;
+}
+
+export interface AdminResidentialPoolOverview {
+  readonly hosts: readonly AdminResidentialPoolHost[];
+  readonly exits: readonly AdminResidentialPoolExit[];
+  readonly driftWarnings: readonly AdminResidentialDriftWarning[];
+}
+
 export interface AdminTrafficOverview {
   readonly settings: AdminTrafficSettings;
   readonly nodes: readonly AdminXuiNode[];
   readonly accounts: readonly AdminTrafficAccount[];
   readonly residentialExits?: readonly AdminResidentialExitTopology[];
+  readonly residentialPool?: AdminResidentialPoolOverview;
   readonly recentEvents: readonly AdminTrafficEvent[];
 }
 
@@ -1085,5 +1221,218 @@ export async function getAdminTrafficBindingLinks(
   return requestJson(
     `/api/admin/traffic/accounts/${accountId}/bindings/${bindingId}/links`,
     { method: "GET" },
+  );
+}
+
+export async function extractAdminResidentialExits(
+  csrfToken: string,
+): Promise<
+  AdminTrafficOverview & {
+    readonly extractedExits: number;
+    readonly extractedHosts: number;
+    readonly updatedMounts: number;
+    readonly invalidOutboundWarnings: readonly string[];
+  }
+> {
+  return requestJson("/api/admin/traffic/residential-pool/extract", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken, false),
+  });
+}
+
+export async function generateAdminResidentialInitScript(
+  csrfToken: string,
+  input: {
+    readonly labelPrefix?: string | null;
+    readonly region?: string | null;
+    readonly isp?: string | null;
+    readonly startPort?: number;
+    readonly endPort?: number;
+  },
+): Promise<{ readonly script: string; readonly summary: string }> {
+  return requestJson("/api/admin/traffic/residential-pool/init-script", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
+export async function importAdminResidentialExits(
+  csrfToken: string,
+  input: {
+    readonly rawText: string;
+    readonly defaultRegion?: string | null;
+    readonly defaultIsp?: string | null;
+    readonly allocationMode?: AdminResidentialAllocationMode;
+    readonly maxAccounts?: number;
+    readonly vendorName?: string | null;
+    readonly monthlyCostNote?: string | null;
+    readonly monthlyCapBytes?: number;
+    readonly upstreamExpiresAt?: string | null;
+  },
+): Promise<AdminTrafficOverview & { readonly importedCount: number }> {
+  return requestJson("/api/admin/traffic/residential-pool/import", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
+export async function probeAdminResidentialExits(
+  csrfToken: string,
+  exitIds?: readonly number[],
+): Promise<
+  AdminTrafficOverview & {
+    readonly probedCount: number;
+    readonly okCount: number;
+    readonly failedCount: number;
+  }
+> {
+  return requestJson("/api/admin/traffic/residential-pool/probe", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(exitIds !== undefined ? { exitIds } : {}),
+  });
+}
+
+export async function patchAdminResidentialExitHost(
+  csrfToken: string,
+  hostId: number,
+  patch: {
+    readonly label?: string;
+    readonly region?: string | null;
+    readonly isp?: string | null;
+    readonly monthlyCapBytes?: number;
+    readonly billingResetDay?: number;
+    readonly vendorName?: string | null;
+    readonly monthlyCostNote?: string | null;
+    readonly upstreamExpiresAt?: string | null;
+    readonly note?: string | null;
+  },
+): Promise<AdminTrafficOverview> {
+  return requestJson(`/api/admin/traffic/residential-pool/hosts/${hostId}`, {
+    method: "PATCH",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function patchAdminResidentialExitMeta(
+  csrfToken: string,
+  exitId: number,
+  patch: {
+    readonly label?: string;
+    readonly region?: string | null;
+    readonly isp?: string | null;
+    readonly egressIp?: string | null;
+    readonly allocationMode?: AdminResidentialAllocationMode;
+    readonly maxAccounts?: number;
+    readonly purityStatus?: AdminResidentialPurityStatus;
+    readonly purityNote?: string | null;
+    readonly upstreamExpiresAt?: string | null;
+    readonly note?: string | null;
+  },
+): Promise<AdminTrafficOverview> {
+  return requestJson(`/api/admin/traffic/residential-pool/exits/${exitId}`, {
+    method: "PATCH",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteAdminResidentialExit(
+  csrfToken: string,
+  exitId: number,
+): Promise<AdminTrafficOverview & { readonly deleted: boolean }> {
+  return requestJson(`/api/admin/traffic/residential-pool/exits/${exitId}`, {
+    method: "DELETE",
+    headers: csrfHeaders(csrfToken, false),
+  });
+}
+
+export async function syncAdminResidentialExitToNodes(
+  csrfToken: string,
+  exitId: number,
+  nodeIds: readonly number[],
+): Promise<
+  AdminTrafficOverview & {
+    readonly syncedNodes: readonly string[];
+    readonly queuedIdleNodes: readonly string[];
+  }
+> {
+  return requestJson(
+    `/api/admin/traffic/residential-pool/exits/${exitId}/sync-nodes`,
+    {
+      method: "POST",
+      headers: csrfHeaders(csrfToken),
+      body: JSON.stringify({ nodeIds }),
+    },
+  );
+}
+
+export async function replaceAdminResidentialExitEndpoint(
+  csrfToken: string,
+  exitId: number,
+  input: {
+    readonly protocol: "socks" | "shadowsocks";
+    readonly connectHost: string;
+    readonly connectPort: number;
+    readonly egressIp?: string | null;
+    readonly cipherOrFlow?: string | null;
+    readonly username?: string | null;
+    readonly password?: string | null;
+    readonly label?: string;
+    readonly region?: string | null;
+  },
+): Promise<
+  AdminTrafficOverview & {
+    readonly syncedNodes: readonly string[];
+    readonly queuedIdleNodes: readonly string[];
+  }
+> {
+  return requestJson(
+    `/api/admin/traffic/residential-pool/exits/${exitId}/replace`,
+    {
+      method: "POST",
+      headers: csrfHeaders(csrfToken),
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function detectAdminResidentialExitEgressIp(
+  csrfToken: string,
+  exitId: number,
+): Promise<
+  AdminTrafficOverview & {
+    readonly egressIp: string;
+    readonly loc: string | null;
+  }
+> {
+  return requestJson(
+    `/api/admin/traffic/residential-pool/exits/${exitId}/detect-egress-ip`,
+    {
+      method: "POST",
+      headers: csrfHeaders(csrfToken, false),
+    },
+  );
+}
+
+export async function switchAdminNon443BindingPortExit(
+  csrfToken: string,
+  bindingId: number,
+  targetExitId: number,
+): Promise<
+  AdminTrafficOverview & {
+    readonly appliedImmediately: boolean;
+  }
+> {
+  return requestJson(
+    `/api/admin/traffic/bindings/${bindingId}/switch-port-exit`,
+    {
+      method: "POST",
+      headers: csrfHeaders(csrfToken),
+      body: JSON.stringify({ targetExitId }),
+    },
   );
 }

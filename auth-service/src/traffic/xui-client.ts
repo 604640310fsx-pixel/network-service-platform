@@ -107,6 +107,15 @@ export interface XuiXrayTemplateSnapshot {
   readonly outboundTestUrl?: string;
 }
 
+export interface XuiOutboundProbeResult {
+  readonly tag: string;
+  readonly success: boolean;
+  readonly delayMs: number | null;
+  readonly mode: "tcp" | "http";
+  readonly httpStatus?: number;
+  readonly error: string | null;
+}
+
 export interface XuiExitGroupSummary {
   readonly exitKey: string;
   readonly targetHost: string;
@@ -152,6 +161,14 @@ export interface XuiClient {
     auth: XuiNodeAuth,
     input: XuiXrayTemplateSnapshot,
   ): Promise<void>;
+  testOutbounds?(
+    auth: XuiNodeAuth,
+    params: {
+      readonly outbounds: readonly Record<string, unknown>[];
+      readonly allOutbounds?: readonly Record<string, unknown>[];
+      readonly mode: "tcp" | "http";
+    },
+  ): Promise<readonly XuiOutboundProbeResult[]>;
   addInboundClient(
     auth: XuiNodeAuth,
     input: XuiAddInboundClientInput,
@@ -2192,6 +2209,90 @@ export class HttpXuiClient implements XuiClient {
           : "3x-ui restartXrayService failed after xray/update",
       );
     }
+  }
+
+  async testOutbounds(
+    auth: XuiNodeAuth,
+    params: {
+      readonly outbounds: readonly Record<string, unknown>[];
+      readonly allOutbounds?: readonly Record<string, unknown>[];
+      readonly mode: "tcp" | "http";
+    },
+  ): Promise<readonly XuiOutboundProbeResult[]> {
+    if (params.outbounds.length === 0) {
+      return [];
+    }
+    const base = normalizeXuiBaseUrl(auth.baseUrl, this.allowLocalLoopback);
+    const url = buildEndpointUrl(base, "/panel/api/xray/testOutbounds");
+    const response = await sendJsonRequest(url, {
+      method: "POST",
+      apiToken: auth.apiToken,
+      body: {
+        outbounds: JSON.stringify(params.outbounds),
+        allOutbounds: JSON.stringify(params.allOutbounds ?? params.outbounds),
+        mode: params.mode,
+      },
+      contentType: "form",
+      allowLocalLoopback: this.allowLocalLoopback,
+      timeoutMs: Math.max(this.timeoutMs, 20_000),
+    });
+    if (response.status === 404 || response.status === 405) {
+      throw new XuiClientError(
+        "upstream_error",
+        "3x-ui panel version does not support /panel/api/xray/testOutbounds",
+      );
+    }
+    if (
+      response.status < 200 ||
+      response.status >= 300 ||
+      response.json.success !== true ||
+      !Array.isArray(response.json.obj)
+    ) {
+      throw new XuiClientError(
+        "upstream_error",
+        typeof response.json.msg === "string" && response.json.msg.length > 0
+          ? response.json.msg
+          : "3x-ui testOutbounds returned failure",
+      );
+    }
+    const rawList = response.json.obj as unknown[];
+    return params.outbounds.map((ob, idx) => {
+      const fallbackTag = typeof ob.tag === "string" ? ob.tag : `outbound-${idx}`;
+      const item = rawList[idx];
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        return {
+          tag: fallbackTag,
+          success: false,
+          delayMs: null,
+          mode: params.mode,
+          error: "Missing probe result",
+        };
+      }
+      const rec = item as Record<string, unknown>;
+      const ok = rec.success === true;
+      const delayMs =
+        typeof rec.delay === "number" && Number.isFinite(rec.delay) && rec.delay >= 0
+          ? Math.round(rec.delay)
+          : null;
+      const httpStatus =
+        typeof rec.httpStatus === "number" && Number.isSafeInteger(rec.httpStatus)
+          ? rec.httpStatus
+          : undefined;
+      const errMsg =
+        !ok && typeof rec.error === "string" && rec.error.trim().length > 0
+          ? rec.error.trim()
+          : ok
+            ? null
+            : "Probe failed";
+      return {
+        tag: typeof rec.tag === "string" && rec.tag.trim().length > 0 ? rec.tag.trim() : fallbackTag,
+        success: ok,
+        delayMs,
+        mode: params.mode,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        error: errMsg,
+      };
+    });
   }
 
   async addInboundClient(

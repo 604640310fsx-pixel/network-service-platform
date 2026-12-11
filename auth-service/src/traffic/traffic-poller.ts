@@ -2,6 +2,7 @@ import {
   __trafficInternal,
   assertNotProtectedProbe,
   BATCH_DISABLE_CIRCUIT_BREAKER_THRESHOLD,
+  evaluateNodeStreamActivity,
   EXPIRY_WARNING_WINDOW_MS,
   LIVE_ACTIVE_UP_KBPS,
   MAX_REASONABLE_TICK_RAW_DELTA_BYTES,
@@ -13,6 +14,10 @@ import {
   type TrafficServiceRuntimeOptions,
 } from "./traffic-service.js";
 import {
+  flushPendingResidentialExitSyncsForNode,
+  probeResidentialExitsHealth,
+} from "./residential-exit-service.js";
+import {
   parseXrayResidentialTopology,
   type XuiClientRouteStatus,
   type XuiInboundSummary,
@@ -22,6 +27,8 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const GiB = 1024 * 1024 * 1024;
+const PERIODIC_EXIT_PROBE_INTERVAL_MS = 5 * 60_000;
+const lastPeriodicExitProbeByDb = new WeakMap<object, number>();
 
 export interface TrafficPollTickResult {
   readonly polledNodes: number;
@@ -908,8 +915,34 @@ export async function runTrafficPollTick(
     }
   }
 
-  // 7. Auto-apply any deferred :443 residential routes once an entire relay node is stream-idle (< 100 kbps + past 10m live grace)
+  // 7. Auto-apply any deferred :443 residential routes & pending residential exit mounts once an entire relay node is stream-idle (< 100 kbps + past 10m live grace)
   for (const [nodeId, nodeInfo] of reachableNodeClients.entries()) {
+    const nodeRow = enabledNodes.find((n) => n.id === nodeId);
+    if (
+      nodeRow !== undefined &&
+      !evaluateNodeStreamActivity(options.database, nodeId, nowMs).hasActiveStream
+    ) {
+      try {
+        const flushedExits = await flushPendingResidentialExitSyncsForNode({
+          database: options.database,
+          encKeyring: options.encKeyring,
+          xuiClient: options.xuiClient,
+          allowLocalLoopback: options.allowLocalLoopback,
+          nodeRow: nodeRow as unknown as Record<string, unknown> & {
+            id: number;
+            code: string;
+          },
+          nowIso,
+        });
+        if (flushedExits > 0) {
+          pendingWebhookAlerts.push(
+            `[空窗期家宽已同步] ${nodeInfo.code} 检测到整机无在播推流，已自动同步 ${flushedExits} 条待生效家宽出站配置`,
+          );
+        }
+      } catch {
+        // Keep deferred mounts queued for next idle tick if upstream Xray update fails
+      }
+    }
     try {
       const applied = await __trafficInternal.applyPendingRoutesForNode(
         options,
@@ -922,6 +955,28 @@ export async function runTrafficPollTick(
       }
     } catch {
       // Keep deferred routes queued for next idle tick if upstream Xray update fails
+    }
+  }
+
+  // 8. Throttled background in-region residential exit health probe (every 5 minutes when enabled)
+  if (
+    options.enablePeriodicExitProbe === true &&
+    options.xuiClient.testOutbounds !== undefined
+  ) {
+    const lastProbedMs = lastPeriodicExitProbeByDb.get(options.database) ?? 0;
+    if (nowMs - lastProbedMs >= PERIODIC_EXIT_PROBE_INTERVAL_MS) {
+      lastPeriodicExitProbeByDb.set(options.database, nowMs);
+      try {
+        await probeResidentialExitsHealth({
+          database: options.database,
+          encKeyring: options.encKeyring,
+          xuiClient: options.xuiClient,
+          webhookSender: options.webhookSender,
+          now: options.now,
+        });
+      } catch {
+        // Non-fatal background probe
+      }
     }
   }
 

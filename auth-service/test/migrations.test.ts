@@ -176,7 +176,7 @@ test("032 upgrades populated030 with nullable snapshots, directory states and lo
   db.prepare('UPDATE orders SET residential_options_json=NULL').run();
   const after=db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();runMigrations(db);
   assert.deepEqual(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all(),after);
-  assert.equal(firstNumber(db,'SELECT MAX(version) FROM schema_migrations'),33);
+  assert.equal(firstNumber(db,'SELECT MAX(version) FROM schema_migrations'),34);
   assert.deepEqual(db.pragma('foreign_key_check'),[]);assert.deepEqual(db.pragma('integrity_check'),[{integrity_check:'ok'}]);
  }finally{db.close();await rm(directory,{recursive:true,force:true});}
 });
@@ -185,7 +185,7 @@ test("applies the frozen migration sequence once and preserves SQLite PRAGMAs", 
   await withTemporaryDatabase((database) => {
     assert.equal(
       MIGRATION_FILES.at(-1),
-      "033_traffic_control.sql",
+      "034_residential_exit_pool.sql",
     );
     const migrationRows = database
       .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version")
@@ -193,7 +193,7 @@ test("applies the frozen migration sequence once and preserves SQLite PRAGMAs", 
 
     assert.deepEqual(
       migrationRows.map((row) => row.version),
-      Array.from({ length: 33 }, (_, index) => index + 1),
+      Array.from({ length: 34 }, (_, index) => index + 1),
     );
     for (const row of migrationRows) {
       assert.match(row.applied_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
@@ -279,6 +279,9 @@ test("creates every frozen table and named index", async () => {
       "rate_limit_buckets",
       "referral_attribution_candidates",
       "referral_profiles",
+      "residential_exit_hosts",
+      "residential_exit_node_mounts",
+      "residential_exits",
       "schema_migrations",
       "sellable_operators",
       "sellable_plan_price_history",
@@ -339,8 +342,11 @@ test("creates every frozen table and named index", async () => {
       "idx_redemptions_code",
       "idx_redemptions_user",
       "idx_referral_candidate_owner_page",
+      "idx_res_exit_mounts_node",
       "idx_reset_tokens_expiry",
       "idx_reset_tokens_user",
+      "idx_residential_exits_host",
+      "idx_residential_exits_purity",
       "idx_sellable_plans_active",
       "idx_sellable_plans_unique_combo",
       "idx_service_change_one_active",
@@ -380,7 +386,7 @@ test("Migration 022 adds nullable service columns and admin_grants on a 021 data
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.deepEqual(columnNames(database, "services"), [...servicesBefore, "ends_at", "plan_override", "admin_note"]);
     // Running to the latest schema also applies 023/024, which append the structured/delivery columns.
     assert.deepEqual(columnNames(database, "admin_grants").slice(0, 10), [
@@ -416,7 +422,7 @@ test("Migration 023 structures admin_grants and adds encrypted grant delivery it
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.deepEqual(columnNames(database, "admin_grants"), [
       "id", "user_id", "granted_by_admin_id", "label", "starts_at", "ends_at",
       "status", "reason", "created_at", "updated_at",
@@ -474,7 +480,7 @@ test("Migration 024 adds a nullable monitor_target to gift delivery lines on a 0
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.equal(columnNames(database, "admin_grant_delivery_items").at(-1), "monitor_target");
     // The 023 line keeps every value and is unbound.
     assert.deepEqual(
@@ -515,7 +521,7 @@ test("Migration 025 adds ticket attachments and the grant link on a 024 database
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.deepEqual(columnNames(database, "ticket_attachments"), [
       "id", "attachment_ref", "message_id", "content_type", "byte_size", "content", "created_at",
     ]);
@@ -585,7 +591,7 @@ test("Migration 026 adds the wallet accounting tables on a 025 database", async 
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.deepEqual(
       objectNames(database, "table").filter((name) => name.startsWith("wallet_")).sort(),
       [
@@ -808,7 +814,7 @@ test("populated synthetic 026 upgrades to 032 preserving relations, admin catalo
     assert.equal(firstNumber(database,'SELECT COUNT(*) FROM orders WHERE residential_options_json IS NOT NULL'),0);
     assert.deepEqual(database.prepare("SELECT * FROM schema_migrations WHERE version<=26 ORDER BY version").all(),oldHistory);
     assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      Array.from({length:33},(_,index)=>({version:index+1})));
+      Array.from({length:34},(_,index)=>({version:index+1})));
     for (const before of oldPlans) {
       const expected = {...before};
       if (!adminIds.has(before.id as number)) {
@@ -835,6 +841,7 @@ test("populated synthetic 026 upgrades to 032 preserving relations, admin catalo
       ["service_entitlements","service_change_quotes","service_changes","sellable_regions","sellable_operators","idx_service_entitlements_user",
         "idx_service_change_quotes_service","idx_service_change_one_active","idx_service_changes_user",
         "traffic_account_bindings","traffic_accounts","traffic_control_events","traffic_control_settings","xui_exit_notes","xui_nodes","xui_routing_snapshots",
+        "residential_exit_hosts","residential_exit_node_mounts","residential_exits","idx_res_exit_mounts_node","idx_residential_exits_host","idx_residential_exits_purity",
         "idx_traffic_accounts_status","idx_traffic_bindings_account","idx_traffic_events_account_created","idx_traffic_events_created","idx_xui_nodes_enabled","idx_xui_routing_snapshots_node"].sort());
     for (const table of ["service_entitlements","service_change_quotes","service_changes"])
       assert.equal(firstNumber(database,`SELECT COUNT(*) FROM ${table}`),0);
@@ -1060,7 +1067,7 @@ test("Migration 019 upgrades an 018 database with the bounded owner-page query i
     assert.equal(objectNames(database, "index").includes("idx_referral_candidate_owner_page"), false);
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.equal(objectNames(database, "index").filter((name) => name === "idx_referral_candidate_owner_page").length, 1);
     const queryPlan = database.prepare(
       `EXPLAIN QUERY PLAN
@@ -1093,12 +1100,12 @@ test("Migration 020 adds only ticket tables on a 019 database and enforces its c
 
     runMigrations(database);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT MAX(version) FROM schema_migrations"), 34);
     assert.deepEqual(
       objectNames(database, "table").filter((name) => !tablesBefore.includes(name)),
       // Running to the latest schema also applies 022/023/025, which add admin_grants, its delivery items, ticket attachments, and the wallet tables.
       [
-        "admin_grant_delivery_items", "admin_grants", "sellable_operators", "sellable_regions", "service_change_quotes", "service_changes",
+        "admin_grant_delivery_items", "admin_grants", "residential_exit_hosts", "residential_exit_node_mounts", "residential_exits", "sellable_operators", "sellable_regions", "service_change_quotes", "service_changes",
         "service_entitlements", "ticket_attachments", "ticket_messages", "tickets",
         "traffic_account_bindings", "traffic_accounts", "traffic_control_events", "traffic_control_settings",
         "wallet_accounts", "wallet_consent_history", "wallet_consents", "wallet_ledger",
@@ -1262,7 +1269,7 @@ test("continuous Schema 14 upgrades directly through 15-26 with legacy rows", as
     runMigrations(database);
     assert.deepEqual(
       (database.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ readonly version: number }>).map((row) => row.version),
-      Array.from({ length: 33 }, (_, index) => index + 1),
+      Array.from({ length: 34 }, (_, index) => index + 1),
     );
     assert.equal(objectNames(database, "table").includes("diagnosis_request_idempotency"), true);
     assert.equal(objectNames(database, "index").includes("idx_referral_candidate_owner_page"), true);
@@ -1270,7 +1277,7 @@ test("continuous Schema 14 upgrades directly through 15-26 with legacy rows", as
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM mail_outbox"), 0);
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM invite_codes WHERE id = 1 AND revoked_at IS NOT NULL"), 1);
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 34);
   } finally {
     database.close();
     await rm(temporaryDirectory, { recursive: true, force: true });
@@ -1389,7 +1396,7 @@ test("Migration 016 revokes legacy codes without guessing email and preserves hi
           .prepare("SELECT version FROM schema_migrations ORDER BY version")
           .all() as Array<{ readonly version: number }>
       ).map((row) => row.version),
-      Array.from({ length: 33 }, (_, index) => index + 1),
+      Array.from({ length: 34 }, (_, index) => index + 1),
     );
     assert.deepEqual(
       database
@@ -1468,7 +1475,7 @@ test("Migration 016 revokes legacy codes without guessing email and preserves hi
     );
 
     runMigrations(database);
-    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 33);
+    assert.equal(firstNumber(database, "SELECT COUNT(*) FROM schema_migrations"), 34);
     assert.equal(firstNumber(database, "SELECT COUNT(*) FROM invite_code_redemptions"), 2);
   } finally {
     database.close();
@@ -1890,7 +1897,7 @@ test("missing, extra, and unknown migration registry states fail closed", async 
       }
       if (scenario === "extra") {
         await writeFile(
-          join(migrationsDirectory, "034_unexpected.sql"),
+          join(migrationsDirectory, "035_unexpected.sql"),
           "SELECT 1;",
           "utf8",
         );
@@ -1926,15 +1933,15 @@ test("missing, extra, and unknown migration registry states fail closed", async 
         applied_at TEXT NOT NULL
       );
       INSERT INTO schema_migrations (version, applied_at)
-      VALUES (34, '${NOW}');
+      VALUES (35, '${NOW}');
     `);
     assert.throws(
       () => runMigrations(database),
-      /database contains unknown migration version 34/,
+      /database contains unknown migration version 35/,
     );
     assert.deepEqual(
       database.prepare("SELECT version FROM schema_migrations").all(),
-      [{ version: 34 }],
+      [{ version: 35 }],
     );
   } finally {
     database.close();

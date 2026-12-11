@@ -58,6 +58,22 @@ import {
   detectSubscriptionFormat,
 } from "../traffic/clash-sub.js";
 import {
+  deleteResidentialExit,
+  detectResidentialExitEgressIp,
+  extractResidentialExitsFromNodes,
+  generateResidentialInitScript,
+  importResidentialExitsBatch,
+  listResidentialExitPool,
+  probeResidentialExitsHealth,
+  replaceResidentialExitEndpoint,
+  switchNon443InboundPortResidentialExit,
+  syncResidentialExitToNodes,
+  updateResidentialExitHost,
+  updateResidentialExitMeta,
+  type ResidentialAllocationMode,
+  type ResidentialPurityStatus,
+} from "../traffic/residential-exit-service.js";
+import {
   createHttpTrafficWebhookSender,
   HttpXuiClient,
   type TrafficWebhookSender,
@@ -233,6 +249,10 @@ export function registerTrafficAdminHttpRoutes(
       ),
       accounts: listTrafficAccounts(dependencies.database, dependencies.now),
       residentialExits: listResidentialExitTopologies(
+        dependencies.database,
+        dependencies.now,
+      ),
+      residentialPool: listResidentialExitPool(
         dependencies.database,
         dependencies.now,
       ),
@@ -1863,6 +1883,597 @@ export function registerTrafficAdminHttpRoutes(
           serviceOptions,
           nodeId,
           { force },
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  // =========================================================================
+  // Centralized Residential Exit Pool Management Routes
+  // =========================================================================
+  app.get("/api/admin/traffic/residential-pool", async (request, reply) => {
+    setNoStore(reply);
+    const auth = authorizeAdmin(request, dependencies);
+    if (!auth.ok) {
+      return reply.code(auth.statusCode).send(errorBody(auth.code));
+    }
+    try {
+      return reply.code(200).send({
+        residentialPool: listResidentialExitPool(
+          dependencies.database,
+          dependencies.now,
+        ),
+      });
+    } catch (error) {
+      return domainErrorReply(error, reply);
+    }
+  });
+
+  app.post(
+    "/api/admin/traffic/residential-pool/extract",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      try {
+        const result = await extractResidentialExitsFromNodes(
+          serviceOptions,
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/residential-pool/init-script",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const body =
+        request.body === undefined || request.body === null
+          ? {}
+          : plainObject(request.body);
+      if (body === null) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const optStr = (v: unknown) =>
+        v === undefined || v === null || typeof v === "string";
+      const optNum = (v: unknown) =>
+        v === undefined || (typeof v === "number" && Number.isSafeInteger(v));
+      if (
+        !optStr(body.labelPrefix) ||
+        !optStr(body.region) ||
+        !optStr(body.isp) ||
+        !optNum(body.startPort) ||
+        !optNum(body.endPort)
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const generated = generateResidentialInitScript({
+          labelPrefix: (body.labelPrefix as string | null | undefined) ?? null,
+          region: (body.region as string | null | undefined) ?? null,
+          isp: (body.isp as string | null | undefined) ?? null,
+          ...(typeof body.startPort === "number"
+            ? { startPort: body.startPort }
+            : {}),
+          ...(typeof body.endPort === "number"
+            ? { endPort: body.endPort }
+            : {}),
+        });
+        return reply.code(200).send(generated);
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/residential-pool/import",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const body = plainObject(request.body);
+      if (body === null || typeof body.rawText !== "string") {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const optStr = (v: unknown) =>
+        v === undefined || v === null || typeof v === "string";
+      if (
+        !optStr(body.defaultRegion) ||
+        !optStr(body.defaultIsp) ||
+        !optStr(body.vendorName) ||
+        !optStr(body.monthlyCostNote) ||
+        !optStr(body.upstreamExpiresAt) ||
+        (body.allocationMode !== undefined &&
+          body.allocationMode !== "exclusive" &&
+          body.allocationMode !== "shared") ||
+        (body.maxAccounts !== undefined &&
+          (typeof body.maxAccounts !== "number" ||
+            !Number.isSafeInteger(body.maxAccounts))) ||
+        (body.monthlyCapBytes !== undefined &&
+          (typeof body.monthlyCapBytes !== "number" ||
+            !Number.isSafeInteger(body.monthlyCapBytes)))
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const result = importResidentialExitsBatch(
+          serviceOptions,
+          {
+            rawText: body.rawText,
+            defaultRegion:
+              (body.defaultRegion as string | null | undefined) ?? null,
+            defaultIsp: (body.defaultIsp as string | null | undefined) ?? null,
+            ...(body.allocationMode !== undefined
+              ? {
+                  allocationMode:
+                    body.allocationMode as ResidentialAllocationMode,
+                }
+              : {}),
+            ...(typeof body.maxAccounts === "number"
+              ? { maxAccounts: body.maxAccounts }
+              : {}),
+            vendorName: (body.vendorName as string | null | undefined) ?? null,
+            monthlyCostNote:
+              (body.monthlyCostNote as string | null | undefined) ?? null,
+            ...(typeof body.monthlyCapBytes === "number"
+              ? { monthlyCapBytes: body.monthlyCapBytes }
+              : {}),
+            upstreamExpiresAt:
+              (body.upstreamExpiresAt as string | null | undefined) ?? null,
+          },
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/residential-pool/probe",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      let exitIds: number[] | undefined;
+      if (request.body !== undefined && request.body !== null) {
+        const body = plainObject(request.body);
+        if (body === null) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        if (body.exitIds !== undefined) {
+          if (
+            !Array.isArray(body.exitIds) ||
+            body.exitIds.some(
+              (id) =>
+                typeof id !== "number" || !Number.isSafeInteger(id) || id < 1,
+            )
+          ) {
+            return reply.code(400).send(errorBody("invalid_request"));
+          }
+          exitIds = body.exitIds as number[];
+        }
+      }
+      try {
+        const result = await probeResidentialExitsHealth(
+          serviceOptions,
+          exitIds,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.patch<{ Params: { hostId: string }; Body: unknown }>(
+    "/api/admin/traffic/residential-pool/hosts/:hostId",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const hostId = positiveId(request.params.hostId);
+      const body = plainObject(request.body);
+      if (hostId === null || body === null) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const optStr = (v: unknown) =>
+        v === undefined || v === null || typeof v === "string";
+      if (
+        (body.label !== undefined && typeof body.label !== "string") ||
+        !optStr(body.region) ||
+        !optStr(body.isp) ||
+        !optStr(body.vendorName) ||
+        !optStr(body.monthlyCostNote) ||
+        !optStr(body.upstreamExpiresAt) ||
+        !optStr(body.note) ||
+        (body.monthlyCapBytes !== undefined &&
+          (typeof body.monthlyCapBytes !== "number" ||
+            !Number.isSafeInteger(body.monthlyCapBytes))) ||
+        (body.billingResetDay !== undefined &&
+          (typeof body.billingResetDay !== "number" ||
+            !Number.isSafeInteger(body.billingResetDay)))
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        updateResidentialExitHost(
+          dependencies.database,
+          hostId,
+          {
+            ...(typeof body.label === "string" ? { label: body.label } : {}),
+            ...(body.region !== undefined
+              ? { region: body.region as string | null }
+              : {}),
+            ...(body.isp !== undefined
+              ? { isp: body.isp as string | null }
+              : {}),
+            ...(typeof body.monthlyCapBytes === "number"
+              ? { monthlyCapBytes: body.monthlyCapBytes }
+              : {}),
+            ...(typeof body.billingResetDay === "number"
+              ? { billingResetDay: body.billingResetDay }
+              : {}),
+            ...(body.vendorName !== undefined
+              ? { vendorName: body.vendorName as string | null }
+              : {}),
+            ...(body.monthlyCostNote !== undefined
+              ? { monthlyCostNote: body.monthlyCostNote as string | null }
+              : {}),
+            ...(body.upstreamExpiresAt !== undefined
+              ? { upstreamExpiresAt: body.upstreamExpiresAt as string | null }
+              : {}),
+            ...(body.note !== undefined
+              ? { note: body.note as string | null }
+              : {}),
+          },
+          auth.admin.userId,
+          dependencies.now,
+        );
+        return reply.code(200).send(buildOverviewPayload());
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.patch<{ Params: { exitId: string }; Body: unknown }>(
+    "/api/admin/traffic/residential-pool/exits/:exitId",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const exitId = positiveId(request.params.exitId);
+      const body = plainObject(request.body);
+      if (exitId === null || body === null) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const optStr = (v: unknown) =>
+        v === undefined || v === null || typeof v === "string";
+      if (
+        (body.label !== undefined && typeof body.label !== "string") ||
+        !optStr(body.region) ||
+        !optStr(body.isp) ||
+        !optStr(body.egressIp) ||
+        !optStr(body.purityNote) ||
+        !optStr(body.upstreamExpiresAt) ||
+        !optStr(body.note) ||
+        (body.allocationMode !== undefined &&
+          body.allocationMode !== "exclusive" &&
+          body.allocationMode !== "shared") ||
+        (body.maxAccounts !== undefined &&
+          (typeof body.maxAccounts !== "number" ||
+            !Number.isSafeInteger(body.maxAccounts))) ||
+        (body.purityStatus !== undefined &&
+          body.purityStatus !== "clean" &&
+          body.purityStatus !== "polluted_disabled" &&
+          body.purityStatus !== "standby")
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        updateResidentialExitMeta(
+          dependencies.database,
+          exitId,
+          {
+            ...(typeof body.label === "string" ? { label: body.label } : {}),
+            ...(body.region !== undefined
+              ? { region: body.region as string | null }
+              : {}),
+            ...(body.isp !== undefined
+              ? { isp: body.isp as string | null }
+              : {}),
+            ...(body.egressIp !== undefined
+              ? { egressIp: body.egressIp as string | null }
+              : {}),
+            ...(body.allocationMode !== undefined
+              ? {
+                  allocationMode:
+                    body.allocationMode as ResidentialAllocationMode,
+                }
+              : {}),
+            ...(typeof body.maxAccounts === "number"
+              ? { maxAccounts: body.maxAccounts }
+              : {}),
+            ...(body.purityStatus !== undefined
+              ? { purityStatus: body.purityStatus as ResidentialPurityStatus }
+              : {}),
+            ...(body.purityNote !== undefined
+              ? { purityNote: body.purityNote as string | null }
+              : {}),
+            ...(body.upstreamExpiresAt !== undefined
+              ? { upstreamExpiresAt: body.upstreamExpiresAt as string | null }
+              : {}),
+            ...(body.note !== undefined
+              ? { note: body.note as string | null }
+              : {}),
+          },
+          auth.admin.userId,
+          dependencies.now,
+        );
+        return reply.code(200).send(buildOverviewPayload());
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.delete<{ Params: { exitId: string } }>(
+    "/api/admin/traffic/residential-pool/exits/:exitId",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const exitId = positiveId(request.params.exitId);
+      if (exitId === null) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        deleteResidentialExit(
+          dependencies.database,
+          exitId,
+          auth.admin.userId,
+          dependencies.now,
+        );
+        return reply.code(200).send({
+          deleted: true,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { exitId: string }; Body: unknown }>(
+    "/api/admin/traffic/residential-pool/exits/:exitId/sync-nodes",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const exitId = positiveId(request.params.exitId);
+      const body = plainObject(request.body);
+      if (
+        exitId === null ||
+        body === null ||
+        !Array.isArray(body.nodeIds) ||
+        body.nodeIds.some(
+          (id) => typeof id !== "number" || !Number.isSafeInteger(id) || id < 1,
+        )
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const result = await syncResidentialExitToNodes(
+          serviceOptions,
+          exitId,
+          body.nodeIds as number[],
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { exitId: string }; Body: unknown }>(
+    "/api/admin/traffic/residential-pool/exits/:exitId/replace",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const exitId = positiveId(request.params.exitId);
+      const body = plainObject(request.body);
+      if (
+        exitId === null ||
+        body === null ||
+        (body.protocol !== "socks" && body.protocol !== "shadowsocks") ||
+        typeof body.connectHost !== "string" ||
+        typeof body.connectPort !== "number" ||
+        !Number.isSafeInteger(body.connectPort)
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const optStr = (v: unknown) =>
+        v === undefined || v === null || typeof v === "string";
+      if (
+        !optStr(body.egressIp) ||
+        !optStr(body.cipherOrFlow) ||
+        !optStr(body.username) ||
+        !optStr(body.password) ||
+        !optStr(body.label) ||
+        !optStr(body.region)
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const result = await replaceResidentialExitEndpoint(
+          serviceOptions,
+          exitId,
+          {
+            protocol: body.protocol,
+            connectHost: body.connectHost,
+            connectPort: body.connectPort,
+            ...(body.egressIp !== undefined
+              ? { egressIp: body.egressIp as string | null }
+              : {}),
+            ...(body.cipherOrFlow !== undefined
+              ? { cipherOrFlow: body.cipherOrFlow as string | null }
+              : {}),
+            ...(body.username !== undefined
+              ? { username: body.username as string | null }
+              : {}),
+            ...(body.password !== undefined
+              ? { password: body.password as string | null }
+              : {}),
+            ...(typeof body.label === "string" ? { label: body.label } : {}),
+            ...(body.region !== undefined
+              ? { region: body.region as string | null }
+              : {}),
+          },
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { exitId: string } }>(
+    "/api/admin/traffic/residential-pool/exits/:exitId/detect-egress-ip",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const exitId = positiveId(request.params.exitId);
+      if (exitId === null) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const result = await detectResidentialExitEgressIp(
+          serviceOptions,
+          exitId,
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { bindingId: string }; Body: unknown }>(
+    "/api/admin/traffic/bindings/:bindingId/switch-port-exit",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const bindingId = positiveId(request.params.bindingId);
+      const body = plainObject(request.body);
+      if (
+        bindingId === null ||
+        body === null ||
+        typeof body.targetExitId !== "number" ||
+        !Number.isSafeInteger(body.targetExitId) ||
+        body.targetExitId < 1
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const result = await switchNon443InboundPortResidentialExit(
+          serviceOptions,
+          bindingId,
+          body.targetExitId,
           auth.admin.userId,
         );
         return reply.code(200).send({

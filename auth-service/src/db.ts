@@ -81,6 +81,7 @@ export const MIGRATION_FILES = [
   "031_residential_order_options.sql",
   "032_catalog_directory_and_last_login.sql",
   "033_traffic_control.sql",
+  "034_residential_exit_pool.sql",
 ] as const;
 
 // Migrations that rebuild a table other tables reference with ON DELETE

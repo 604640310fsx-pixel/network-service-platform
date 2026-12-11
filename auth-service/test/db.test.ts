@@ -112,14 +112,14 @@ test("database readiness prepares the exact bounded statement once", () => {
   );
 });
 
-test("database readiness rejects unknown 034 appended to a complete 001–033 database", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "auth-service-readiness-034-"));
+test("database readiness rejects unknown 035 appended to a complete 001–034 database", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "auth-service-readiness-035-"));
   const database = initializeDatabase(join(directory, "synthetic.sqlite"));
   try {
     const readiness = prepareDatabaseReadinessProbe(database);
     assert.equal(readiness.isReady(), true);
     database.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-      .run(34, "2026-11-10T00:00:00.000Z");
+      .run(35, "2026-11-10T00:00:00.000Z");
     assert.equal(readiness.isReady(), false);
   } finally {
     database.close();
@@ -149,8 +149,8 @@ test("database readiness fails closed for incomplete, malformed, unknown, and th
       ),
     },
     {
-      name: "unknown 034",
-      rows: [...exactRows, { version: 34 }],
+      name: "unknown 035",
+      rows: [...exactRows, { version: 35 }],
     },
     { name: "query throws", throwOnAll: true },
     { name: "prepare throws", throwOnPrepare: true },

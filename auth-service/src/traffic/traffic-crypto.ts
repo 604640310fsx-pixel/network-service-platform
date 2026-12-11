@@ -16,7 +16,8 @@ export type TrafficSecretDomain =
   | "xui_node_url"
   | "xui_node_token"
   | "traffic_webhook"
-  | "traffic_sub_token";
+  | "traffic_sub_token"
+  | "res_exit_cred";
 
 export interface EncryptedTrafficSecret {
   readonly keyVersion: number;

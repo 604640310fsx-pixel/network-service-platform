@@ -449,6 +449,7 @@ async function start(): Promise<void> {
                 xuiClient: trafficXuiClient,
                 webhookSender: trafficWebhookSender,
                 allowLocalLoopback,
+                enablePeriodicExitProbe: true,
               })
             : null,
       };

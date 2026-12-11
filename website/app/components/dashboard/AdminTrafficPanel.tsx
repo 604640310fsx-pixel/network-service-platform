@@ -7,11 +7,15 @@ import {
   createAdminTrafficAccount,
   createAdminXuiNode,
   defaultTerminalProfileForRole,
+  deleteAdminResidentialExit,
   deleteAdminTrafficAccount,
   deleteAdminXuiNode,
   deliverAdminTrafficAccountToBuyer,
+  detectAdminResidentialExitEgressIp,
   extendAdminTrafficAccountExpiry,
+  extractAdminResidentialExits,
   formatBytesGiB,
+  generateAdminResidentialInitScript,
   generateAdminTrafficSubToken,
   getAdminTrafficBindingLinks,
   getAdminTrafficLinkableTargets,
@@ -20,15 +24,20 @@ import {
   getAdminXuiNodeProvisioningOptions,
   gibToBytes,
   groupSelectedCandidatesForImport,
+  importAdminResidentialExits,
   importAdminTrafficGroups,
+  patchAdminResidentialExitHost,
+  patchAdminResidentialExitMeta,
   patchAdminTrafficAccount,
   patchAdminTrafficBinding,
   patchAdminTrafficSettings,
   patchAdminXuiNode,
   PENDING_SERVICE_PREFILL_STORAGE_KEY,
   pollAdminTrafficNow,
+  probeAdminResidentialExits,
   putAdminResidentialExitNote,
   removeAdminTrafficAccountBinding,
+  replaceAdminResidentialExitEndpoint,
   resetAdminTrafficAccountCycle,
   resetAdminTrafficCircuitBreaker,
   rollbackAdminNodeRoutingSnapshot,
@@ -36,6 +45,8 @@ import {
   searchAdminTrafficClientsAcrossNodes,
   setAdminTrafficAccountEnable,
   suggestClientEmail,
+  switchAdminNon443BindingPortExit,
+  syncAdminResidentialExitToNodes,
   testAdminXuiNode,
   topupAdminTrafficAccount,
   TrafficAdminApiError,
@@ -44,7 +55,11 @@ import {
   type AdminDeliverToBuyerPayload,
   type AdminLinkableGrantTarget,
   type AdminLinkableServiceTarget,
+  type AdminResidentialAllocationMode,
   type AdminResidentialExitTopology,
+  type AdminResidentialPoolExit,
+  type AdminResidentialPoolHost,
+  type AdminResidentialPurityStatus,
   type AdminLinkableTargets,
   type AdminNodeInboundOption,
   type AdminNodeUnboundClientOption,
@@ -75,7 +90,12 @@ import {
 } from "../../lib/payment-api";
 import { resolveSelection } from "../../lib/resolveSelection";
 
-type TrafficSubview = "accounts" | "nodes" | "import" | "audit";
+type TrafficSubview =
+  | "accounts"
+  | "residentialPool"
+  | "nodes"
+  | "import"
+  | "audit";
 type ProvisionLegMode = "create_remote" | "bind_existing" | "empty";
 type AccountSortMode = "risk" | "expiry" | "updated";
 type AccountActionDrawer =
@@ -238,6 +258,14 @@ const ZH_AUDIT_EVENT_BADGES: Readonly<
   node_updated: { label: "更新中转节点" },
   node_deleted: { label: "删除中转节点", tone: "is-warn" },
   settings_updated: { label: "更新全局门禁配置" },
+  residential_exits_extracted: { label: "提取现网家宽池", tone: "is-handled" },
+  residential_exits_imported: { label: "批量导入家宽", tone: "is-handled" },
+  residential_host_updated: { label: "更新家宽母机台账" },
+  residential_exit_updated: { label: "更新家宽属性" },
+  residential_exit_deleted: { label: "移除空闲家宽", tone: "is-warn" },
+  residential_exit_synced: { label: "下发家宽到中转", tone: "is-handled" },
+  port_exit_switched: { label: "切换端口家宽出口", tone: "is-handled" },
+  residential_exit_ip_detected: { label: "核验真实出口IP", tone: "is-handled" },
 };
 
 function translateAuditSummaryZh(raw: string): string {
@@ -576,8 +604,66 @@ export function AdminTrafficPanel({
   const [addLegTargetExitKey, setAddLegTargetExitKey] = useState<string>("");
   const [switchingExitBindingId, setSwitchingExitBindingId] = useState<number | null>(null);
   const [switchExitTargetKey, setSwitchExitTargetKey] = useState<string>("");
+  const [switchingPortExitBindingId, setSwitchingPortExitBindingId] = useState<number | null>(null);
+  const [switchPortTargetExitId, setSwitchPortTargetExitId] = useState<number>(0);
   const [busyNodeRouteId, setBusyNodeRouteId] = useState<number | null>(null);
   const [confirmRollbackNodeId, setConfirmRollbackNodeId] = useState<number | null>(null);
+
+  // Centralized Residential Exit Pool UI state
+  const [resPoolSearch, setResPoolSearch] = useState("");
+  const [resPoolRegionFilter, setResPoolRegionFilter] = useState("all");
+  const [resPoolStateFilter, setResPoolStateFilter] = useState("all");
+  const [resPoolBusy, setResPoolBusy] = useState(false);
+  const [resPoolExtracting, setResPoolExtracting] = useState(false);
+  const [resPoolProbing, setResPoolProbing] = useState(false);
+  const [showResImportDrawer, setShowResImportDrawer] = useState(false);
+  const [showResInitDrawer, setShowResInitDrawer] = useState(false);
+  const [initPrefix, setInitPrefix] = useState("");
+  const [initRegion, setInitRegion] = useState("");
+  const [initIsp, setInitIsp] = useState("");
+  const [initStartPort, setInitStartPort] = useState("26001");
+  const [initEndPort, setInitEndPort] = useState("26030");
+  const [generatedInitScript, setGeneratedInitScript] = useState<string | null>(null);
+  const [generatingInitScript, setGeneratingInitScript] = useState(false);
+  const [copiedInitScript, setCopiedInitScript] = useState(false);
+  const [importRawText, setImportRawText] = useState("");
+  const [importRegion, setImportRegion] = useState("");
+  const [importIsp, setImportIsp] = useState("");
+  const [importAllocMode, setImportAllocMode] =
+    useState<AdminResidentialAllocationMode>("exclusive");
+  const [importMaxAccts, setImportMaxAccts] = useState("5");
+  const [importVendor, setImportVendor] = useState("");
+  const [importCostNote, setImportCostNote] = useState("");
+  const [importCapGiB, setImportCapGiB] = useState("0");
+  const [importExpiresAt, setImportExpiresAt] = useState("");
+
+  const [editingHostId, setEditingHostId] = useState<number | null>(null);
+  const [hostLabelDraft, setHostLabelDraft] = useState("");
+  const [hostRegionDraft, setHostRegionDraft] = useState("");
+  const [hostVendorDraft, setHostVendorDraft] = useState("");
+  const [hostCostDraft, setHostCostDraft] = useState("");
+  const [hostCapGiBDraft, setHostCapGiBDraft] = useState("0");
+  const [hostExpiresDraft, setHostExpiresDraft] = useState("");
+
+  const [activeExitDrawer, setActiveExitDrawer] = useState<{
+    readonly exitId: number;
+    readonly kind: "sync" | "replace" | "edit" | "delete";
+  } | null>(null);
+  const [syncSelectedNodeIds, setSyncSelectedNodeIds] = useState<number[]>([]);
+  const [replaceProto, setReplaceProto] = useState<"socks" | "shadowsocks">("shadowsocks");
+  const [replaceHost, setReplaceHost] = useState("");
+  const [replacePort, setReplacePort] = useState("");
+  const [replaceUsername, setReplaceUsername] = useState("");
+  const [replaceSecret, setReplaceSecret] = useState("");
+  const [editExitLabel, setEditExitLabel] = useState("");
+  const [editExitRegion, setEditExitRegion] = useState("");
+  const [editExitEgressIp, setEditExitEgressIp] = useState("");
+  const [editExitAlloc, setEditExitAlloc] =
+    useState<AdminResidentialAllocationMode>("exclusive");
+  const [editExitMaxAccts, setEditExitMaxAccts] = useState("5");
+  const [editExitPurity, setEditExitPurity] =
+    useState<AdminResidentialPurityStatus>("clean");
+  const [editExitPurityNote, setEditExitPurityNote] = useState("");
 
   // "+ New Traffic Account" form state
   const [showCreateAccount, setShowCreateAccount] = useState(false);
@@ -753,6 +839,32 @@ export function AdminTrafficPanel({
           return copy.errors.deliveryEncryptionMissing;
         case "exit_switch_requires_port_443":
           return copy.errors.exitSwitchPort443Only;
+        case "exit_exclusive_already_occupied":
+          return copy.errors.exitExclusiveOccupied;
+        case "exit_shared_capacity_full":
+          return copy.errors.exitSharedFull;
+        case "exit_polluted_disabled":
+          return copy.errors.exitPollutedDisabled;
+        case "wg_carrier_tunnel_immutable":
+          return copy.errors.wgCarrierImmutable;
+        case "exit_in_use_by_accounts":
+          return copy.errors.exitInUse;
+        case "invalid_ss2022_base64_key":
+          return copy.errors.invalidSs2022Key;
+        case "invalid_nsp_exit_bundle":
+        case "empty_nsp_exit_bundle":
+          return copy.errors.invalidNspExitBundle;
+        case "invalid_exit_endpoint":
+        case "invalid_exit_host":
+        case "unrecognized_exit_import_format":
+          return copy.errors.invalidExitEndpoint;
+        case "shared_port_cannot_rebind_inbound_rule":
+          return copy.errors.sharedPortCannotRebind;
+        case "socks5_egress_probe_failed":
+        case "egress_ip_trace_parse_failed":
+          return copy.errors.socksEgressProbeFailed;
+        case "direct_egress_detect_requires_socks":
+          return copy.errors.directDetectRequiresSocks;
         case "inbound_not_found_or_disabled":
           return copy.errors.inboundMissingOrDisabled;
         case "remote_client_not_found_on_enabled_inbound":
@@ -2675,6 +2787,478 @@ export function AdminTrafficPanel({
     return { autoCount, streamingCount, pendingOffairCount, disabledCount };
   }, [accounts]);
 
+  const residentialPool = overview?.residentialPool ?? {
+    hosts: [],
+    exits: [],
+    driftWarnings: [],
+  };
+
+  const poolProxyExits = useMemo(
+    () => residentialPool.exits.filter((e) => e.exitClass === "proxy"),
+    [residentialPool.exits],
+  );
+
+  const resPoolStats = useMemo(() => {
+    const totalExits = residentialPool.exits.length;
+    const totalHosts = residentialPool.hosts.length;
+    let healthyCount = 0;
+    let untestedCount = 0;
+    let assignableIdleCount = 0;
+    let exclusiveCount = 0;
+    let downOrPollutedCount = 0;
+    for (const ex of residentialPool.exits) {
+      if (ex.healthStatus === "ok") healthyCount += 1;
+      if (ex.healthStatus === "untested") untestedCount += 1;
+      if (ex.isAssignable && ex.activePrimaryAccounts.length === 0) {
+        assignableIdleCount += 1;
+      }
+      if (ex.allocationMode === "exclusive") exclusiveCount += 1;
+      if (
+        ex.healthStatus === "down" ||
+        ex.healthStatus === "degraded" ||
+        ex.purityStatus === "polluted_disabled"
+      ) {
+        downOrPollutedCount += 1;
+      }
+    }
+    const expiringHostsCount = residentialPool.hosts.filter(
+      (h) => h.isExpiringSoonWithActiveUsers,
+    ).length;
+    const alertTotal =
+      residentialPool.driftWarnings.length +
+      downOrPollutedCount +
+      expiringHostsCount;
+    return {
+      totalExits,
+      totalHosts,
+      healthyCount,
+      untestedCount,
+      assignableIdleCount,
+      exclusiveCount,
+      alertTotal,
+    };
+  }, [residentialPool]);
+
+  const resPoolRegions = useMemo(() => {
+    const set = new Set<string>();
+    for (const h of residentialPool.hosts) {
+      if (h.region && h.region.trim() !== "") set.add(h.region.trim());
+    }
+    for (const ex of residentialPool.exits) {
+      if (ex.region && ex.region.trim() !== "") set.add(ex.region.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [residentialPool]);
+
+  const filteredPoolHosts = useMemo(() => {
+    const q = resPoolSearch.trim().toLowerCase();
+    const matchesExit = (
+      ex: AdminResidentialPoolExit,
+      host: AdminResidentialPoolHost | null,
+    ): boolean => {
+      const reg = ex.region ?? host?.region ?? "";
+      if (resPoolRegionFilter !== "all" && reg !== resPoolRegionFilter) {
+        return false;
+      }
+      if (resPoolStateFilter === "idle") {
+        if (!ex.isAssignable || ex.activePrimaryAccounts.length > 0) return false;
+      } else if (resPoolStateFilter === "exclusive") {
+        if (ex.allocationMode !== "exclusive") return false;
+      } else if (resPoolStateFilter === "alert") {
+        const hasPendingMount = ex.nodeMounts.some(
+          (m) => m.syncStatus !== "synced",
+        );
+        if (
+          ex.healthStatus !== "down" &&
+          ex.healthStatus !== "degraded" &&
+          ex.purityStatus !== "polluted_disabled" &&
+          !hasPendingMount &&
+          !host?.isExpiringSoonWithActiveUsers
+        ) {
+          return false;
+        }
+      }
+      if (q !== "") {
+        const hay = [
+          ex.label,
+          ex.exitKey,
+          ex.connectHost,
+          String(ex.connectPort),
+          ex.egressIp ?? "",
+          reg,
+          ex.isp ?? "",
+          host?.label ?? "",
+          host?.vendorName ?? "",
+          ...ex.activePrimaryAccounts.map((a) => `${a.displayName} ${a.accountKey}`),
+          ...ex.nodeMounts.map((m) => `${m.nodeCode} ${m.outboundTag}`),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    };
+
+    const result: Array<{
+      readonly host: AdminResidentialPoolHost;
+      readonly exits: readonly AdminResidentialPoolExit[];
+    }> = [];
+    for (const h of residentialPool.hosts) {
+      const matched = h.exits.filter((ex) => matchesExit(ex, h));
+      if (matched.length > 0) {
+        result.push({ host: h, exits: matched });
+      }
+    }
+    return result;
+  }, [residentialPool, resPoolSearch, resPoolRegionFilter, resPoolStateFilter]);
+
+  async function handleExtractResidentialPool() {
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    setResPoolExtracting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await extractAdminResidentialExits(csrfToken);
+      setOverview(res);
+      setNotice(
+        copy.residentialPool.extractDoneNotice(
+          res.extractedExits,
+          res.extractedHosts,
+          res.updatedMounts,
+          res.invalidOutboundWarnings.length,
+        ),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolExtracting(false);
+    }
+  }
+
+  async function handleProbeResidentialPool(exitIds?: readonly number[]) {
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    setResPoolProbing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await probeAdminResidentialExits(csrfToken, exitIds);
+      setOverview(res);
+      setNotice(
+        copy.residentialPool.probeDoneNotice(
+          res.probedCount,
+          res.okCount,
+          res.failedCount,
+        ),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolProbing(false);
+    }
+  }
+
+  async function handleGenerateInitScript(e: FormEvent) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    setGeneratingInitScript(true);
+    setError(null);
+    try {
+      const sPort = Number.parseInt(initStartPort, 10);
+      const ePort = Number.parseInt(initEndPort, 10);
+      const res = await generateAdminResidentialInitScript(csrfToken, {
+        labelPrefix: initPrefix.trim() || null,
+        region: initRegion.trim() || null,
+        isp: initIsp.trim() || null,
+        ...(Number.isSafeInteger(sPort) ? { startPort: sPort } : {}),
+        ...(Number.isSafeInteger(ePort) ? { endPort: ePort } : {}),
+      });
+      setGeneratedInitScript(res.script);
+      setCopiedInitScript(false);
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setGeneratingInitScript(false);
+    }
+  }
+
+  async function handleImportResidentialPool(e: FormEvent) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    if (importRawText.trim() === "") {
+      setError(copy.errors.invalidInput);
+      return;
+    }
+    setResPoolBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const capGiB = Number.parseFloat(importCapGiB);
+      const maxAccts = Number.parseInt(importMaxAccts, 10);
+      const res = await importAdminResidentialExits(csrfToken, {
+        rawText: importRawText,
+        defaultRegion: importRegion.trim() || null,
+        defaultIsp: importIsp.trim() || null,
+        allocationMode: importAllocMode,
+        ...(importAllocMode === "shared" && Number.isSafeInteger(maxAccts)
+          ? { maxAccounts: maxAccts }
+          : {}),
+        vendorName: importVendor.trim() || null,
+        monthlyCostNote: importCostNote.trim() || null,
+        monthlyCapBytes:
+          Number.isFinite(capGiB) && capGiB > 0 ? gibToBytes(capGiB) : 0,
+        upstreamExpiresAt: importExpiresAt.trim() || null,
+      });
+      setOverview(res);
+      setImportRawText("");
+      setShowResImportDrawer(false);
+      setNotice(copy.residentialPool.importSuccessNotice(res.importedCount));
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  function openHostEditor(host: AdminResidentialPoolHost) {
+    setEditingHostId(host.id);
+    setHostLabelDraft(host.label);
+    setHostRegionDraft(host.region ?? "");
+    setHostVendorDraft(host.vendorName ?? "");
+    setHostCostDraft(host.monthlyCostNote ?? "");
+    setHostCapGiBDraft(bytesToGiBString(host.monthlyCapBytes));
+    setHostExpiresDraft(
+      host.upstreamExpiresAt ? host.upstreamExpiresAt.slice(0, 10) : "",
+    );
+  }
+
+  async function handleSaveResidentialHost(e: FormEvent, hostId: number) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    setResPoolBusy(true);
+    setError(null);
+    try {
+      const capNum = Number.parseFloat(hostCapGiBDraft);
+      const res = await patchAdminResidentialExitHost(csrfToken, hostId, {
+        label: hostLabelDraft.trim(),
+        region: hostRegionDraft.trim() || null,
+        vendorName: hostVendorDraft.trim() || null,
+        monthlyCostNote: hostCostDraft.trim() || null,
+        monthlyCapBytes:
+          Number.isFinite(capNum) && capNum > 0 ? gibToBytes(capNum) : 0,
+        upstreamExpiresAt: hostExpiresDraft.trim() || null,
+      });
+      setOverview(res);
+      setEditingHostId(null);
+      setNotice(copy.residentialPool.hostSavedNotice);
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  function openExitDrawer(
+    ex: AdminResidentialPoolExit,
+    kind: "sync" | "replace" | "edit" | "delete",
+  ) {
+    if (
+      activeExitDrawer?.exitId === ex.id &&
+      activeExitDrawer.kind === kind
+    ) {
+      setActiveExitDrawer(null);
+      return;
+    }
+    setActiveExitDrawer({ exitId: ex.id, kind });
+    if (kind === "sync") {
+      const mountedIds = ex.nodeMounts.map((m) => m.nodeId);
+      setSyncSelectedNodeIds(
+        mountedIds.length > 0
+          ? mountedIds
+          : (overview?.nodes ?? []).slice(0, 1).map((n) => n.id),
+      );
+    } else if (kind === "replace") {
+      setReplaceProto(ex.protocol === "socks" ? "socks" : "shadowsocks");
+      setReplaceHost(ex.connectHost);
+      setReplacePort(String(ex.connectPort));
+      setReplaceUsername("");
+      setReplaceSecret("");
+    } else if (kind === "edit") {
+      setEditExitLabel(ex.label);
+      setEditExitRegion(ex.region ?? "");
+      setEditExitEgressIp(ex.egressIp ?? "");
+      setEditExitAlloc(ex.allocationMode);
+      setEditExitMaxAccts(String(Math.max(ex.maxAccounts, 2)));
+      setEditExitPurity(ex.purityStatus);
+      setEditExitPurityNote(ex.purityNote ?? "");
+    }
+  }
+
+  async function handleSaveExitMeta(e: FormEvent, exitId: number) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    setResPoolBusy(true);
+    setError(null);
+    try {
+      const maxN = Number.parseInt(editExitMaxAccts, 10);
+      const res = await patchAdminResidentialExitMeta(csrfToken, exitId, {
+        label: editExitLabel.trim(),
+        region: editExitRegion.trim() || null,
+        egressIp: editExitEgressIp.trim() || null,
+        allocationMode: editExitAlloc,
+        ...(editExitAlloc === "shared" && Number.isSafeInteger(maxN)
+          ? { maxAccounts: maxN }
+          : {}),
+        purityStatus: editExitPurity,
+        purityNote: editExitPurityNote.trim() || null,
+      });
+      setOverview(res);
+      setActiveExitDrawer(null);
+      setNotice(copy.residentialPool.exitMetaSavedNotice);
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  async function handleSyncExitNodes(exitId: number) {
+    if (csrfToken === null || syncSelectedNodeIds.length === 0) return;
+    setResPoolBusy(true);
+    setError(null);
+    try {
+      const res = await syncAdminResidentialExitToNodes(
+        csrfToken,
+        exitId,
+        syncSelectedNodeIds,
+      );
+      setOverview(res);
+      setActiveExitDrawer(null);
+      setNotice(
+        copy.residentialPool.syncNodesDoneNotice(
+          res.syncedNodes.length,
+          res.queuedIdleNodes.length,
+        ),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  async function handleReplaceExitEndpoint(e: FormEvent, exitId: number) {
+    e.preventDefault();
+    if (csrfToken === null) return;
+    const pNum = Number.parseInt(replacePort, 10);
+    if (replaceHost.trim() === "" || !Number.isSafeInteger(pNum)) {
+      setError(copy.errors.invalidInput);
+      return;
+    }
+    setResPoolBusy(true);
+    setError(null);
+    try {
+      const res = await replaceAdminResidentialExitEndpoint(csrfToken, exitId, {
+        protocol: replaceProto,
+        connectHost: replaceHost.trim(),
+        connectPort: pNum,
+        ...(replaceProto === "socks"
+          ? { username: replaceUsername.trim() || null }
+          : {}),
+        password: replaceSecret.trim() || null,
+      });
+      setOverview(res);
+      setActiveExitDrawer(null);
+      setNotice(
+        copy.residentialPool.replaceDoneNotice(
+          res.syncedNodes.length,
+          res.queuedIdleNodes.length,
+        ),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  async function handleDetectExitEgressIp(exitId: number) {
+    if (csrfToken === null) return;
+    setResPoolBusy(true);
+    setError(null);
+    try {
+      const res = await detectAdminResidentialExitEgressIp(csrfToken, exitId);
+      setOverview(res);
+      setNotice(
+        copy.residentialPool.detectIpDoneNotice(res.egressIp, res.loc),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  async function handleDeleteExit(exitId: number) {
+    if (csrfToken === null) return;
+    setResPoolBusy(true);
+    setError(null);
+    try {
+      const res = await deleteAdminResidentialExit(csrfToken, exitId);
+      setOverview(res);
+      setActiveExitDrawer(null);
+      setNotice(copy.residentialPool.exitDeletedNotice);
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setResPoolBusy(false);
+    }
+  }
+
+  async function handleSwitchNon443PortExit(
+    accountId: number,
+    bindingId: number,
+    targetExitId: number,
+  ) {
+    if (csrfToken === null || targetExitId <= 0) return;
+    setBusyAccountId(accountId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await switchAdminNon443BindingPortExit(
+        csrfToken,
+        bindingId,
+        targetExitId,
+      );
+      setOverview(res);
+      setSwitchingPortExitBindingId(null);
+      setNotice(
+        copy.accountCard.switchPortExitDoneNotice(res.appliedImmediately),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setBusyAccountId(null);
+    }
+  }
+
   return (
     <section className="dash-panel dash-traffic-panel" aria-labelledby="dash-admin-traffic-title">
       <h2 id="dash-admin-traffic-title">
@@ -2756,18 +3340,41 @@ export function AdminTrafficPanel({
         role="tablist"
         aria-label={copy.title}
       >
-        {(["accounts", "nodes", "import", "audit"] as const).map((key) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={subview === key}
-            className={subview === key ? "is-active" : undefined}
-            onClick={() => setSubview(key)}
-          >
-            {copy.subviews[key]}
-          </button>
-        ))}
+        {(
+          ["accounts", "residentialPool", "nodes", "import", "audit"] as const
+        ).map((key) => {
+          const count =
+            overview === null
+              ? null
+              : key === "accounts"
+                ? accounts.length
+                : key === "residentialPool"
+                  ? residentialPool.exits.length
+                  : key === "nodes"
+                    ? overview.nodes.length
+                    : null;
+          return (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={subview === key}
+              className={subview === key ? "is-active" : undefined}
+              onClick={() => setSubview(key)}
+            >
+              {copy.subviews[key]}
+              {count !== null && (
+                <span className="dash-traffic-tab-count">{count}</span>
+              )}
+              {key === "residentialPool" && resPoolStats.alertTotal > 0 && (
+                <span
+                  className="dash-traffic-tab-alert-dot"
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {overview !== null && overview.settings.circuitBreakerTrippedAt !== null && (
@@ -3372,6 +3979,13 @@ export function AdminTrafficPanel({
                             {copy.accountCard.exitStripClearFilter}
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="dash-traffic-mini-btn"
+                          onClick={() => setSubview("residentialPool")}
+                        >
+                          {copy.accountCard.openResidentialPoolBtn}
+                        </button>
                         <button
                           type="button"
                           className="dash-traffic-mini-btn"
@@ -5326,6 +5940,58 @@ export function AdminTrafficPanel({
                                                     {copy.accountCard.switchExitBtn}
                                                   </button>
                                                 )}
+                                              {leg.inboundPort !== 443 &&
+                                                poolProxyExits.length > 0 && (
+                                                  <button
+                                                    type="button"
+                                                    className="dash-traffic-mini-btn"
+                                                    disabled={isBusy}
+                                                    onClick={() => {
+                                                      if (
+                                                        switchingPortExitBindingId ===
+                                                        leg.id
+                                                      ) {
+                                                        setSwitchingPortExitBindingId(
+                                                          null,
+                                                        );
+                                                      } else {
+                                                        const eligible =
+                                                          poolProxyExits.filter(
+                                                            (ex) =>
+                                                              ex.isAssignable ||
+                                                              ex.activePrimaryAccounts.some(
+                                                                (a) =>
+                                                                  a.accountId ===
+                                                                  acct.id,
+                                                              ),
+                                                          );
+                                                        const curMatch =
+                                                          eligible.find(
+                                                            (ex) =>
+                                                              ex.exitKey.toLowerCase() ===
+                                                              (
+                                                                leg.exitGroupKey ??
+                                                                ""
+                                                              ).toLowerCase(),
+                                                          );
+                                                        setSwitchingPortExitBindingId(
+                                                          leg.id,
+                                                        );
+                                                        setSwitchPortTargetExitId(
+                                                          curMatch?.id ??
+                                                            eligible[0]?.id ??
+                                                            poolProxyExits[0]!
+                                                              .id,
+                                                        );
+                                                      }
+                                                    }}
+                                                  >
+                                                    {
+                                                      copy.accountCard
+                                                        .switchPortExitBtn
+                                                    }
+                                                  </button>
+                                                )}
                                               <button
                                                 type="button"
                                                 className="dash-traffic-mini-btn"
@@ -5792,6 +6458,77 @@ export function AdminTrafficPanel({
                                         </div>
                                       </div>
                                     )}
+
+                                    {switchingPortExitBindingId === leg.id &&
+                                      poolProxyExits.length > 0 && (
+                                        <div className="dash-traffic-leg-drawer">
+                                          <div className="dash-traffic-inline-row">
+                                            <select
+                                              className="dash-traffic-exit-select"
+                                              value={switchPortTargetExitId}
+                                              onChange={(e) =>
+                                                setSwitchPortTargetExitId(
+                                                  Number(e.target.value),
+                                                )
+                                              }
+                                            >
+                                              {poolProxyExits.map((ex) => {
+                                                const allowed =
+                                                  ex.isAssignable ||
+                                                  ex.activePrimaryAccounts.some(
+                                                    (a) =>
+                                                      a.accountId === acct.id,
+                                                  );
+                                                return (
+                                                  <option
+                                                    key={ex.id}
+                                                    value={ex.id}
+                                                    disabled={!allowed}
+                                                  >
+                                                    {`${ex.region ? `[${ex.region}] ` : ""}${ex.label} (${ex.egressIp ?? ex.connectHost}:${ex.connectPort})${
+                                                      !allowed &&
+                                                      ex.unassignableReason
+                                                        ? ` — ${ex.unassignableReason}`
+                                                        : ""
+                                                    }`}
+                                                  </option>
+                                                );
+                                              })}
+                                            </select>
+                                            <button
+                                              type="button"
+                                              className="dash-traffic-mini-btn"
+                                              disabled={
+                                                isBusy ||
+                                                switchPortTargetExitId <= 0
+                                              }
+                                              onClick={() =>
+                                                void handleSwitchNon443PortExit(
+                                                  acct.id,
+                                                  leg.id,
+                                                  switchPortTargetExitId,
+                                                )
+                                              }
+                                            >
+                                              {
+                                                copy.accountCard
+                                                  .switchExitApplyBtn
+                                              }
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="dash-traffic-mini-btn"
+                                              onClick={() =>
+                                                setSwitchingPortExitBindingId(
+                                                  null,
+                                                )
+                                              }
+                                            >
+                                              {copy.accountCard.cancelAction}
+                                            </button>
+                                          </div>
+                                        </div>
+                                      )}
 
                                     {isEditingLegComment && (
                                       <div className="dash-traffic-leg-drawer">
@@ -7277,6 +8014,1432 @@ export function AdminTrafficPanel({
                         )}
                           </div>
                         )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {subview === "residentialPool" && (
+            <div>
+              <div className="dash-traffic-nodes-topbar">
+                <p className="dash-usvc-lead">{copy.residentialPool.lead}</p>
+                <div className="dash-traffic-inline-row">
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    disabled={resPoolExtracting || csrfToken === null}
+                    onClick={() => void handleExtractResidentialPool()}
+                  >
+                    {resPoolExtracting
+                      ? copy.residentialPool.extracting
+                      : copy.residentialPool.extractBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    disabled={
+                      resPoolProbing ||
+                      csrfToken === null ||
+                      poolProxyExits.length === 0
+                    }
+                    onClick={() => void handleProbeResidentialPool()}
+                  >
+                    {resPoolProbing
+                      ? copy.residentialPool.probingAll
+                      : copy.residentialPool.probeAllBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    onClick={() => {
+                      setShowResInitDrawer((v) => !v);
+                      setShowResImportDrawer(false);
+                    }}
+                  >
+                    {showResInitDrawer
+                      ? copy.residentialPool.closeInitScriptBtn
+                      : copy.residentialPool.openInitScriptBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      showResImportDrawer
+                        ? "dash-traffic-btn-secondary"
+                        : "dash-primary-link"
+                    }
+                    onClick={() => {
+                      setShowResImportDrawer((v) => !v);
+                      setShowResInitDrawer(false);
+                    }}
+                  >
+                    {showResImportDrawer
+                      ? copy.residentialPool.closeImportDrawerBtn
+                      : copy.residentialPool.openImportDrawerBtn}
+                  </button>
+                </div>
+              </div>
+
+              <div className="dash-stat-grid dash-traffic-kpis">
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    resPoolStateFilter === "all" ? "is-active" : ""
+                  }`}
+                  onClick={() => {
+                    setResPoolStateFilter("all");
+                    setResPoolRegionFilter("all");
+                    setResPoolSearch("");
+                  }}
+                >
+                  <span>{copy.residentialPool.kpiTotalExits}</span>
+                  <strong>{resPoolStats.totalExits}</strong>
+                  <small>
+                    <i />
+                    {copy.residentialPool.kpiTotalHostsHint(
+                      resPoolStats.totalHosts,
+                    )}
+                  </small>
+                </button>
+                <button
+                  type="button"
+                  className="dash-stat dash-traffic-kpi-btn"
+                  onClick={() => setResPoolStateFilter("all")}
+                >
+                  <span>{copy.residentialPool.kpiHealthyExits}</span>
+                  <strong>{resPoolStats.healthyCount}</strong>
+                  <small>
+                    <i />
+                    {copy.residentialPool.kpiHealthyHint(
+                      resPoolStats.untestedCount,
+                    )}
+                  </small>
+                </button>
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    resPoolStateFilter === "idle" ? "is-active" : ""
+                  }`}
+                  onClick={() =>
+                    setResPoolStateFilter((prev) =>
+                      prev === "idle" ? "all" : "idle",
+                    )
+                  }
+                >
+                  <span>{copy.residentialPool.kpiAssignableIdle}</span>
+                  <strong>{resPoolStats.assignableIdleCount}</strong>
+                  <small>
+                    <i />
+                    {copy.residentialPool.kpiAssignableHint(
+                      resPoolStats.exclusiveCount,
+                    )}
+                  </small>
+                </button>
+                <button
+                  type="button"
+                  className={`dash-stat dash-traffic-kpi-btn ${
+                    resPoolStateFilter === "alert" ? "is-active" : ""
+                  }`}
+                  onClick={() =>
+                    setResPoolStateFilter((prev) =>
+                      prev === "alert" ? "all" : "alert",
+                    )
+                  }
+                >
+                  <span>{copy.residentialPool.kpiAlertsCount}</span>
+                  <strong>{resPoolStats.alertTotal}</strong>
+                  <small>
+                    <i />
+                    {copy.residentialPool.kpiAlertsHint}
+                  </small>
+                </button>
+              </div>
+
+              {residentialPool.driftWarnings.length > 0 && (
+                <div className="dash-respool-alerts" role="alert">
+                  <strong>
+                    {copy.residentialPool.driftHeading(
+                      residentialPool.driftWarnings.length,
+                    )}
+                  </strong>
+                  <ul>
+                    {residentialPool.driftWarnings.map((w, idx) => (
+                      <li key={`${w.kind}:${w.nodeId}:${w.bindingId ?? idx}`}>
+                        <span>{w.message}</span>
+                        {w.bindingId !== undefined &&
+                          w.accountId !== undefined && (
+                            <button
+                              type="button"
+                              className="dash-traffic-mini-btn"
+                              onClick={() => {
+                                setSubview("accounts");
+                                setExpandedAcctIds((prev) => ({
+                                  ...prev,
+                                  [w.accountId!]: true,
+                                }));
+                                const firstTw = poolProxyExits.find(
+                                  (ex) => ex.isAssignable,
+                                );
+                                setSwitchingPortExitBindingId(w.bindingId!);
+                                if (firstTw) {
+                                  setSwitchPortTargetExitId(firstTw.id);
+                                }
+                              }}
+                            >
+                              {copy.residentialPool.driftFixPortBtn}
+                            </button>
+                          )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {showResInitDrawer && (
+                <form
+                  className="dash-traffic-form-card"
+                  onSubmit={(e) => void handleGenerateInitScript(e)}
+                >
+                  <div className="dash-traffic-form-head">
+                    <h3>{copy.residentialPool.initScriptTitle}</h3>
+                  </div>
+                  <p className="dash-usvc-meta" style={{ marginBottom: 12 }}>
+                    {copy.residentialPool.initScriptHint}
+                  </p>
+                  <div className="dash-traffic-grid-12">
+                    <label className="dash-traffic-field dash-traffic-span-4">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.initPrefixLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={initPrefix}
+                        placeholder={copy.residentialPool.initPrefixPlaceholder}
+                        onChange={(e) => setInitPrefix(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.initRegionLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={initRegion}
+                        placeholder={copy.residentialPool.initRegionPlaceholder}
+                        onChange={(e) => setInitRegion(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.initIspLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={initIsp}
+                        placeholder={copy.residentialPool.initIspPlaceholder}
+                        onChange={(e) => setInitIsp(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-1">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.initStartPortLabel}
+                      </span>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65000}
+                        value={initStartPort}
+                        onChange={(e) => setInitStartPort(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-1">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.initEndPortLabel}
+                      </span>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={initEndPort}
+                        onChange={(e) => setInitEndPort(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="dash-usvc-foot">
+                    <button
+                      type="submit"
+                      className="dash-primary-link"
+                      disabled={generatingInitScript}
+                    >
+                      {generatingInitScript
+                        ? copy.residentialPool.generatingScript
+                        : copy.residentialPool.generateScriptBtn}
+                    </button>
+                    {generatedInitScript !== null && (
+                      <button
+                        type="button"
+                        className="dash-traffic-btn-secondary"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(
+                            generatedInitScript,
+                          );
+                          setCopiedInitScript(true);
+                        }}
+                      >
+                        {copiedInitScript
+                          ? copy.accountCard.copied
+                          : copy.residentialPool.copyScriptBtn}
+                      </button>
+                    )}
+                  </div>
+                  {generatedInitScript !== null && (
+                    <pre className="dash-respool-script-pre">
+                      {generatedInitScript}
+                    </pre>
+                  )}
+                </form>
+              )}
+
+              {showResImportDrawer && (
+                <form
+                  className="dash-traffic-form-card"
+                  onSubmit={(e) => void handleImportResidentialPool(e)}
+                >
+                  <div className="dash-traffic-form-head">
+                    <h3>{copy.residentialPool.importTitle}</h3>
+                  </div>
+                  <div className="dash-traffic-grid-12">
+                    <label className="dash-traffic-field dash-traffic-span-12">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importRawLabel}
+                      </span>
+                      <textarea
+                        className="dash-respool-textarea"
+                        value={importRawText}
+                        placeholder={copy.residentialPool.importRawPlaceholder}
+                        onChange={(e) => setImportRawText(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importRegionLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={importRegion}
+                        placeholder={copy.residentialPool.initRegionPlaceholder}
+                        onChange={(e) => setImportRegion(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importIspLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={importIsp}
+                        placeholder={copy.residentialPool.initIspPlaceholder}
+                        onChange={(e) => setImportIsp(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-4">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importAllocLabel}
+                      </span>
+                      <select
+                        value={importAllocMode}
+                        onChange={(e) =>
+                          setImportAllocMode(
+                            e.target.value as AdminResidentialAllocationMode,
+                          )
+                        }
+                      >
+                        <option value="exclusive">
+                          {copy.residentialPool.allocExclusive}
+                        </option>
+                        <option value="shared">
+                          {copy.residentialPool.allocShared}
+                        </option>
+                      </select>
+                    </label>
+                    {importAllocMode === "shared" && (
+                      <label className="dash-traffic-field dash-traffic-span-2">
+                        <span className="dash-traffic-field-label">
+                          {copy.residentialPool.importMaxAcctsLabel}
+                        </span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={500}
+                          value={importMaxAccts}
+                          onChange={(e) => setImportMaxAccts(e.target.value)}
+                        />
+                      </label>
+                    )}
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importVendorLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={importVendor}
+                        placeholder={
+                          copy.residentialPool.importVendorPlaceholder
+                        }
+                        onChange={(e) => setImportVendor(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importCostLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={importCostNote}
+                        placeholder={copy.residentialPool.importCostPlaceholder}
+                        onChange={(e) => setImportCostNote(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importCapGiBLabel}
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={importCapGiB}
+                        onChange={(e) => setImportCapGiB(e.target.value)}
+                      />
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-3">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.importExpiresLabel}
+                      </span>
+                      <input
+                        type="date"
+                        value={importExpiresAt}
+                        onChange={(e) => setImportExpiresAt(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="dash-usvc-foot">
+                    <button
+                      type="submit"
+                      className="dash-primary-link"
+                      disabled={resPoolBusy || importRawText.trim() === ""}
+                    >
+                      {resPoolBusy
+                        ? copy.residentialPool.submittingImport
+                        : copy.residentialPool.submitImportBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-usvc-ghost"
+                      onClick={() => setShowResImportDrawer(false)}
+                    >
+                      {copy.accountCard.cancelAction}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="dash-traffic-toolbar">
+                <div className="dash-traffic-toolbar-top">
+                  <input
+                    type="text"
+                    value={resPoolSearch}
+                    placeholder={copy.residentialPool.searchPlaceholder}
+                    aria-label={copy.residentialPool.searchPlaceholder}
+                    onChange={(e) => setResPoolSearch(e.target.value)}
+                  />
+                </div>
+                <div className="dash-traffic-toolbar-filters">
+                  <select
+                    value={resPoolRegionFilter}
+                    aria-label={copy.residentialPool.filterAllRegions}
+                    onChange={(e) => setResPoolRegionFilter(e.target.value)}
+                  >
+                    <option value="all">
+                      {copy.residentialPool.filterAllRegions}
+                    </option>
+                    {resPoolRegions.map((reg) => (
+                      <option key={reg} value={reg}>
+                        {reg}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={resPoolStateFilter}
+                    aria-label={copy.residentialPool.filterAllStates}
+                    onChange={(e) => setResPoolStateFilter(e.target.value)}
+                  >
+                    <option value="all">
+                      {copy.residentialPool.filterAllStates}
+                    </option>
+                    <option value="idle">
+                      {copy.residentialPool.filterIdleOnly}
+                    </option>
+                    <option value="exclusive">
+                      {copy.residentialPool.filterExclusiveOnly}
+                    </option>
+                    <option value="alert">
+                      {copy.residentialPool.filterAlertOnly}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              {filteredPoolHosts.length === 0 ? (
+                <p className="dash-plan-empty">
+                  {copy.residentialPool.emptyPool}
+                </p>
+              ) : (
+                <div className="dash-respool-host-list">
+                  {filteredPoolHosts.map(({ host, exits: hostExits }) => {
+                    const isEditingHost = editingHostId === host.id;
+                    const capRatio =
+                      host.monthlyCapBytes > 0
+                        ? Math.min(
+                            1,
+                            host.monthlyUsed2xBytes / host.monthlyCapBytes,
+                          )
+                        : null;
+                    const sourceBadge =
+                      host.sourceType === "managed_host"
+                        ? copy.residentialPool.hostSourceManaged
+                        : host.sourceType === "external_proxy"
+                          ? copy.residentialPool.hostSourceExternal
+                          : copy.residentialPool.hostSourceLegacy;
+                    return (
+                      <article
+                        key={host.id}
+                        className={`dash-respool-host-card ${
+                          host.isExpiringSoonWithActiveUsers
+                            ? "is-expiring"
+                            : ""
+                        }`}
+                      >
+                        <div className="dash-respool-host-head">
+                          <div>
+                            <div className="dash-respool-host-title">
+                              <strong>{host.label}</strong>
+                              {host.region && (
+                                <span className="dash-respool-pill is-blue">
+                                  {host.region}
+                                </span>
+                              )}
+                              <span className="dash-respool-pill">
+                                {sourceBadge}
+                              </span>
+                              {host.vendorName && (
+                                <span className="dash-respool-pill">
+                                  {host.vendorName}
+                                  {host.monthlyCostNote
+                                    ? ` · ${host.monthlyCostNote}`
+                                    : ""}
+                                </span>
+                              )}
+                              {host.isExpiringSoonWithActiveUsers &&
+                              host.daysUntilExpiry !== null ? (
+                                <span className="dash-respool-pill is-danger">
+                                  {copy.residentialPool.hostExpiryUrgentBadge(
+                                    host.daysUntilExpiry,
+                                  )}
+                                </span>
+                              ) : (
+                                host.upstreamExpiresAt && (
+                                  <span className="dash-respool-pill">
+                                    {copy.residentialPool.hostExpiryNormalBadge(
+                                      formatShortDate(
+                                        host.upstreamExpiresAt,
+                                        dateLocale,
+                                      ),
+                                    )}
+                                  </span>
+                                )
+                              )}
+                              {host.isIdleCandidate && (
+                                <span className="dash-respool-pill is-warn">
+                                  {copy.residentialPool.hostIdleRetireBadge}
+                                </span>
+                              )}
+                            </div>
+                            <div className="dash-respool-host-meta">
+                              <span>
+                                {copy.residentialPool.hostMonthlyTraffic(
+                                  formatBytesGiB(host.monthlyUsed2xBytes),
+                                  formatBytesGiB(host.monthlyUsedRawBytes),
+                                  formatBytesGiB(host.monthlyCapBytes),
+                                )}
+                              </span>
+                              {capRatio !== null && (
+                                <div
+                                  className={`dash-respool-host-cap-bar ${
+                                    capRatio >= 0.95
+                                      ? "is-danger"
+                                      : capRatio >= 0.8
+                                        ? "is-warn"
+                                        : ""
+                                  }`}
+                                >
+                                  <span
+                                    style={{
+                                      width: `${Math.round(capRatio * 100)}%`,
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="dash-traffic-mini-btn"
+                            onClick={() =>
+                              isEditingHost
+                                ? setEditingHostId(null)
+                                : openHostEditor(host)
+                            }
+                          >
+                            {isEditingHost
+                              ? copy.residentialPool.closeEditHostBtn
+                              : copy.residentialPool.editHostBtn}
+                          </button>
+                        </div>
+
+                        {isEditingHost && (
+                          <form
+                            className="dash-traffic-leg-drawer"
+                            onSubmit={(e) =>
+                              void handleSaveResidentialHost(e, host.id)
+                            }
+                          >
+                            <div className="dash-traffic-grid-12">
+                              <label className="dash-traffic-field dash-traffic-span-4">
+                                <span className="dash-traffic-field-label">
+                                  {copy.nodes.label}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={hostLabelDraft}
+                                  onChange={(e) =>
+                                    setHostLabelDraft(e.target.value)
+                                  }
+                                />
+                              </label>
+                              <label className="dash-traffic-field dash-traffic-span-2">
+                                <span className="dash-traffic-field-label">
+                                  {copy.residentialPool.importRegionLabel}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={hostRegionDraft}
+                                  onChange={(e) =>
+                                    setHostRegionDraft(e.target.value)
+                                  }
+                                />
+                              </label>
+                              <label className="dash-traffic-field dash-traffic-span-2">
+                                <span className="dash-traffic-field-label">
+                                  {copy.residentialPool.importVendorLabel}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={hostVendorDraft}
+                                  onChange={(e) =>
+                                    setHostVendorDraft(e.target.value)
+                                  }
+                                />
+                              </label>
+                              <label className="dash-traffic-field dash-traffic-span-2">
+                                <span className="dash-traffic-field-label">
+                                  {copy.residentialPool.importCostLabel}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={hostCostDraft}
+                                  onChange={(e) =>
+                                    setHostCostDraft(e.target.value)
+                                  }
+                                />
+                              </label>
+                              <label className="dash-traffic-field dash-traffic-span-2">
+                                <span className="dash-traffic-field-label">
+                                  {copy.residentialPool.importCapGiBLabel}
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="any"
+                                  value={hostCapGiBDraft}
+                                  onChange={(e) =>
+                                    setHostCapGiBDraft(e.target.value)
+                                  }
+                                />
+                              </label>
+                              <label className="dash-traffic-field dash-traffic-span-3">
+                                <span className="dash-traffic-field-label">
+                                  {copy.residentialPool.importExpiresLabel}
+                                </span>
+                                <input
+                                  type="date"
+                                  value={hostExpiresDraft}
+                                  onChange={(e) =>
+                                    setHostExpiresDraft(e.target.value)
+                                  }
+                                />
+                              </label>
+                            </div>
+                            <div
+                              className="dash-traffic-inline-row"
+                              style={{ marginTop: 10 }}
+                            >
+                              <button
+                                type="submit"
+                                className="dash-traffic-mini-btn"
+                                disabled={resPoolBusy}
+                              >
+                                {copy.residentialPool.saveHostBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="dash-traffic-mini-btn"
+                                onClick={() => setEditingHostId(null)}
+                              >
+                                {copy.accountCard.cancelAction}
+                              </button>
+                            </div>
+                          </form>
+                        )}
+
+                        <div className="dash-respool-exit-grid">
+                          {hostExits.map((ex) => {
+                            const protoLabel =
+                              ex.exitClass === "wg_carrier"
+                                ? copy.residentialPool.protoWgCarrier
+                                : ex.protocol === "shadowsocks"
+                                  ? copy.residentialPool.protoSs2022
+                                  : ex.protocol === "vless"
+                                    ? copy.residentialPool.protoVless
+                                    : copy.residentialPool.protoSocks;
+                            const healthTone =
+                              ex.healthStatus === "ok"
+                                ? "is-ok"
+                                : ex.healthStatus === "degraded"
+                                  ? "is-warn"
+                                  : ex.healthStatus === "down"
+                                    ? "is-danger"
+                                    : "";
+                            const healthText =
+                              ex.healthStatus === "ok"
+                                ? copy.residentialPool.healthOk(
+                                    ex.lastLatencyMs,
+                                    ex.lastProbeNodeCode,
+                                  )
+                                : ex.healthStatus === "degraded"
+                                  ? copy.residentialPool.healthDegraded(
+                                      ex.consecutiveFailures,
+                                    )
+                                  : ex.healthStatus === "down"
+                                    ? copy.residentialPool.healthDown
+                                    : copy.residentialPool.healthUntested;
+                            const drawerKind =
+                              activeExitDrawer?.exitId === ex.id
+                                ? activeExitDrawer.kind
+                                : null;
+
+                            return (
+                              <div
+                                key={ex.id}
+                                className={`dash-respool-exit-card ${
+                                  ex.healthStatus === "down" ? "is-down" : ""
+                                } ${
+                                  ex.purityStatus === "polluted_disabled"
+                                    ? "is-polluted"
+                                    : ""
+                                } ${
+                                  ex.isAssignable &&
+                                  ex.activePrimaryAccounts.length === 0
+                                    ? "is-idle"
+                                    : ""
+                                }`}
+                              >
+                                <div>
+                                  <div className="dash-respool-exit-top">
+                                    <strong>{ex.label}</strong>
+                                    <span className="dash-traffic-speed">
+                                      {`2X ${formatBytesGiB(ex.monthlyUsed2xBytes)}`}
+                                    </span>
+                                  </div>
+
+                                  <div
+                                    className="dash-respool-badges"
+                                    style={{ marginTop: 6 }}
+                                  >
+                                    <span className="dash-respool-pill is-blue">
+                                      {protoLabel}
+                                    </span>
+                                    {ex.exitClass === "proxy" && (
+                                      <span
+                                        className={`dash-respool-pill ${healthTone}`}
+                                        title={ex.lastProbeError ?? undefined}
+                                      >
+                                        {healthText}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`dash-respool-pill ${
+                                        ex.allocationMode === "exclusive"
+                                          ? "is-warn"
+                                          : ""
+                                      }`}
+                                    >
+                                      {ex.allocationMode === "exclusive"
+                                        ? copy.residentialPool.badgeExclusive
+                                        : copy.residentialPool.badgeShared(
+                                            ex.activePrimaryAccounts.length,
+                                            ex.maxAccounts,
+                                          )}
+                                    </span>
+                                    {ex.purityStatus === "polluted_disabled" ? (
+                                      <span className="dash-respool-pill is-danger">
+                                        {copy.residentialPool.purityPolluted}
+                                      </span>
+                                    ) : ex.purityStatus === "standby" ? (
+                                      <span className="dash-respool-pill">
+                                        {copy.residentialPool.purityStandby}
+                                      </span>
+                                    ) : (
+                                      <span className="dash-respool-pill is-ok">
+                                        {copy.residentialPool.purityClean}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <dl
+                                    className="dash-respool-kv"
+                                    style={{ marginTop: 9 }}
+                                  >
+                                    <dt>
+                                      {copy.residentialPool.connectAddrLabel}
+                                    </dt>
+                                    <dd>
+                                      <code>{`${ex.connectHost}:${ex.connectPort}`}</code>
+                                    </dd>
+                                    <dt>
+                                      {copy.residentialPool.egressIpLabel}
+                                    </dt>
+                                    <dd>
+                                      <code>
+                                        {ex.egressIp
+                                          ? ex.egressIp === ex.connectHost
+                                            ? `${ex.egressIp} (${copy.residentialPool.egressSameAsConnect})`
+                                            : ex.egressIp
+                                          : copy.residentialPool
+                                              .egressUnverified}
+                                      </code>
+                                    </dd>
+                                    <dt>
+                                      {copy.residentialPool.mountedRelaysLabel}
+                                    </dt>
+                                    <dd>
+                                      {ex.nodeMounts.length === 0 ? (
+                                        <span>
+                                          {copy.residentialPool.noMountedRelays}
+                                        </span>
+                                      ) : (
+                                        <span className="dash-respool-chip-list">
+                                          {ex.nodeMounts.map((m) => (
+                                            <span
+                                              key={m.id}
+                                              className={`dash-respool-pill ${
+                                                m.syncStatus ===
+                                                "pending_idle_sync"
+                                                  ? "is-warn"
+                                                  : ""
+                                              }`}
+                                              title={m.outboundTag}
+                                            >
+                                              {`${m.nodeCode} (${m.outboundTag})`}
+                                              {m.syncStatus ===
+                                                "pending_idle_sync" &&
+                                                ` · ${copy.residentialPool.mountPendingIdleTag}`}
+                                            </span>
+                                          ))}
+                                        </span>
+                                      )}
+                                    </dd>
+                                    <dt>
+                                      {
+                                        copy.residentialPool
+                                          .mountedCustomersLabel
+                                      }
+                                    </dt>
+                                    <dd>
+                                      {ex.activePrimaryAccounts.length === 0 &&
+                                      ex.activeBackupAccounts.length === 0 ? (
+                                        <span style={{ color: "#10b981" }}>
+                                          {
+                                            copy.residentialPool
+                                              .noMountedCustomers
+                                          }
+                                        </span>
+                                      ) : (
+                                        <span className="dash-respool-chip-list">
+                                          {ex.activePrimaryAccounts.map((a) => (
+                                            <button
+                                              key={`p-${a.accountId}`}
+                                              type="button"
+                                              className={`dash-respool-cust-btn ${
+                                                a.isCurrentlyStreaming
+                                                  ? "is-live"
+                                                  : ""
+                                              }`}
+                                              onClick={() => {
+                                                setSubview("accounts");
+                                                setSearchQuery(a.accountKey);
+                                                setExpandedAcctIds((prev) => ({
+                                                  ...prev,
+                                                  [a.accountId]: true,
+                                                }));
+                                              }}
+                                            >
+                                              {a.displayName}
+                                            </button>
+                                          ))}
+                                          {ex.activeBackupAccounts.map((a) => (
+                                            <button
+                                              key={`b-${a.accountId}`}
+                                              type="button"
+                                              className="dash-respool-cust-btn"
+                                              onClick={() => {
+                                                setSubview("accounts");
+                                                setSearchQuery(a.accountKey);
+                                                setExpandedAcctIds((prev) => ({
+                                                  ...prev,
+                                                  [a.accountId]: true,
+                                                }));
+                                              }}
+                                            >
+                                              {`${copy.residentialPool.backupCustomersPrefix}${a.displayName}`}
+                                            </button>
+                                          ))}
+                                        </span>
+                                      )}
+                                    </dd>
+                                  </dl>
+                                  {ex.purityNote && (
+                                    <p
+                                      className="dash-usvc-meta"
+                                      style={{ marginTop: 6 }}
+                                    >
+                                      {ex.purityNote}
+                                    </p>
+                                  )}
+                                </div>
+
+                                <div>
+                                  <div className="dash-traffic-leg-actions">
+                                    {ex.exitClass === "proxy" && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn"
+                                          disabled={resPoolProbing || resPoolBusy}
+                                          onClick={() =>
+                                            void handleProbeResidentialPool([
+                                              ex.id,
+                                            ])
+                                          }
+                                        >
+                                          {copy.residentialPool.probeOneBtn}
+                                        </button>
+                                        {ex.protocol === "socks" && (
+                                          <button
+                                            type="button"
+                                            className="dash-traffic-mini-btn"
+                                            disabled={resPoolBusy}
+                                            onClick={() =>
+                                              void handleDetectExitEgressIp(
+                                                ex.id,
+                                              )
+                                            }
+                                          >
+                                            {copy.residentialPool.detectIpBtn}
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className={`dash-traffic-mini-btn ${
+                                            drawerKind === "sync"
+                                              ? "is-active"
+                                              : ""
+                                          }`}
+                                          disabled={resPoolBusy}
+                                          onClick={() =>
+                                            openExitDrawer(ex, "sync")
+                                          }
+                                        >
+                                          {copy.residentialPool.syncNodesBtn}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={`dash-traffic-mini-btn ${
+                                            drawerKind === "replace"
+                                              ? "is-active"
+                                              : ""
+                                          }`}
+                                          disabled={resPoolBusy}
+                                          onClick={() =>
+                                            openExitDrawer(ex, "replace")
+                                          }
+                                        >
+                                          {copy.residentialPool.replaceExitBtn}
+                                        </button>
+                                      </>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className={`dash-traffic-mini-btn ${
+                                        drawerKind === "edit" ? "is-active" : ""
+                                      }`}
+                                      disabled={resPoolBusy}
+                                      onClick={() => openExitDrawer(ex, "edit")}
+                                    >
+                                      {copy.residentialPool.editExitBtn}
+                                    </button>
+                                    {ex.activePrimaryAccounts.length === 0 &&
+                                      ex.activeBackupAccounts.length === 0 && (
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn is-danger"
+                                          disabled={resPoolBusy}
+                                          onClick={() =>
+                                            openExitDrawer(ex, "delete")
+                                          }
+                                        >
+                                          {copy.residentialPool.deleteExitBtn}
+                                        </button>
+                                      )}
+                                  </div>
+
+                                  {drawerKind === "sync" && (
+                                    <div className="dash-traffic-leg-drawer">
+                                      <p>
+                                        {copy.residentialPool.syncNodesTitle}
+                                      </p>
+                                      <div className="dash-respool-node-check-grid">
+                                        {(overview?.nodes ?? []).map((n) => {
+                                          const checked =
+                                            syncSelectedNodeIds.includes(n.id);
+                                          return (
+                                            <label
+                                              key={n.id}
+                                              className="dash-traffic-check-row"
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={checked}
+                                                onChange={(e) =>
+                                                  setSyncSelectedNodeIds(
+                                                    (prev) =>
+                                                      e.target.checked
+                                                        ? [...prev, n.id]
+                                                        : prev.filter(
+                                                            (id) => id !== n.id,
+                                                          ),
+                                                  )
+                                                }
+                                              />
+                                              <span>
+                                                {`${n.code} (${n.region ?? n.label})`}
+                                              </span>
+                                            </label>
+                                          );
+                                        })}
+                                      </div>
+                                      <div className="dash-traffic-inline-row">
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn"
+                                          disabled={
+                                            resPoolBusy ||
+                                            syncSelectedNodeIds.length === 0
+                                          }
+                                          onClick={() =>
+                                            void handleSyncExitNodes(ex.id)
+                                          }
+                                        >
+                                          {
+                                            copy.residentialPool
+                                              .confirmSyncNodesBtn
+                                          }
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn"
+                                          onClick={() =>
+                                            setActiveExitDrawer(null)
+                                          }
+                                        >
+                                          {copy.accountCard.cancelAction}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {drawerKind === "replace" && (
+                                    <form
+                                      className="dash-traffic-leg-drawer"
+                                      onSubmit={(e) =>
+                                        void handleReplaceExitEndpoint(
+                                          e,
+                                          ex.id,
+                                        )
+                                      }
+                                    >
+                                      <p>{copy.residentialPool.replaceTitle}</p>
+                                      <div className="dash-traffic-grid-12">
+                                        <label className="dash-traffic-field dash-traffic-span-4">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .replaceProtoLabel
+                                            }
+                                          </span>
+                                          <select
+                                            value={replaceProto}
+                                            onChange={(e) =>
+                                              setReplaceProto(
+                                                e.target.value as
+                                                  | "socks"
+                                                  | "shadowsocks",
+                                              )
+                                            }
+                                          >
+                                            <option value="shadowsocks">
+                                              {copy.residentialPool.protoSs2022}
+                                            </option>
+                                            <option value="socks">
+                                              {copy.residentialPool.protoSocks}
+                                            </option>
+                                          </select>
+                                        </label>
+                                        <label className="dash-traffic-field dash-traffic-span-5">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .replaceHostLabel
+                                            }
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={replaceHost}
+                                            onChange={(e) =>
+                                              setReplaceHost(e.target.value)
+                                            }
+                                          />
+                                        </label>
+                                        <label className="dash-traffic-field dash-traffic-span-3">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .replacePortLabel
+                                            }
+                                          </span>
+                                          <input
+                                            type="number"
+                                            min={1}
+                                            max={65535}
+                                            value={replacePort}
+                                            onChange={(e) =>
+                                              setReplacePort(e.target.value)
+                                            }
+                                          />
+                                        </label>
+                                        {replaceProto === "socks" && (
+                                          <label className="dash-traffic-field dash-traffic-span-5">
+                                            <span className="dash-traffic-field-label">
+                                              {
+                                                copy.residentialPool
+                                                  .replaceUserLabel
+                                              }
+                                            </span>
+                                            <input
+                                              type="text"
+                                              autoComplete="off"
+                                              value={replaceUsername}
+                                              onChange={(e) =>
+                                                setReplaceUsername(
+                                                  e.target.value,
+                                                )
+                                              }
+                                            />
+                                          </label>
+                                        )}
+                                        <label className="dash-traffic-field dash-traffic-span-7">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .replacePassLabel
+                                            }
+                                          </span>
+                                          <input
+                                            type="text"
+                                            autoComplete="off"
+                                            className="dash-traffic-masked-secret"
+                                            value={replaceSecret}
+                                            onChange={(e) =>
+                                              setReplaceSecret(e.target.value)
+                                            }
+                                          />
+                                        </label>
+                                      </div>
+                                      <div
+                                        className="dash-traffic-inline-row"
+                                        style={{ marginTop: 10 }}
+                                      >
+                                        <button
+                                          type="submit"
+                                          className="dash-traffic-mini-btn"
+                                          disabled={resPoolBusy}
+                                        >
+                                          {
+                                            copy.residentialPool
+                                              .confirmReplaceBtn
+                                          }
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn"
+                                          onClick={() =>
+                                            setActiveExitDrawer(null)
+                                          }
+                                        >
+                                          {copy.accountCard.cancelAction}
+                                        </button>
+                                      </div>
+                                    </form>
+                                  )}
+
+                                  {drawerKind === "edit" && (
+                                    <form
+                                      className="dash-traffic-leg-drawer"
+                                      onSubmit={(e) =>
+                                        void handleSaveExitMeta(e, ex.id)
+                                      }
+                                    >
+                                      <div className="dash-traffic-grid-12">
+                                        <label className="dash-traffic-field dash-traffic-span-5">
+                                          <span className="dash-traffic-field-label">
+                                            {copy.nodes.label}
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={editExitLabel}
+                                            onChange={(e) =>
+                                              setEditExitLabel(e.target.value)
+                                            }
+                                          />
+                                        </label>
+                                        <label className="dash-traffic-field dash-traffic-span-3">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .importRegionLabel
+                                            }
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={editExitRegion}
+                                            onChange={(e) =>
+                                              setEditExitRegion(e.target.value)
+                                            }
+                                          />
+                                        </label>
+                                        <label className="dash-traffic-field dash-traffic-span-4">
+                                          <span className="dash-traffic-field-label">
+                                            {copy.residentialPool.egressIpLabel}
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={editExitEgressIp}
+                                            onChange={(e) =>
+                                              setEditExitEgressIp(
+                                                e.target.value,
+                                              )
+                                            }
+                                          />
+                                        </label>
+                                        <label className="dash-traffic-field dash-traffic-span-5">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .importAllocLabel
+                                            }
+                                          </span>
+                                          <select
+                                            value={editExitAlloc}
+                                            onChange={(e) =>
+                                              setEditExitAlloc(
+                                                e.target
+                                                  .value as AdminResidentialAllocationMode,
+                                              )
+                                            }
+                                          >
+                                            <option value="exclusive">
+                                              {
+                                                copy.residentialPool
+                                                  .allocExclusive
+                                              }
+                                            </option>
+                                            <option value="shared">
+                                              {copy.residentialPool.allocShared}
+                                            </option>
+                                          </select>
+                                        </label>
+                                        {editExitAlloc === "shared" && (
+                                          <label className="dash-traffic-field dash-traffic-span-2">
+                                            <span className="dash-traffic-field-label">
+                                              {
+                                                copy.residentialPool
+                                                  .importMaxAcctsLabel
+                                              }
+                                            </span>
+                                            <input
+                                              type="number"
+                                              min={2}
+                                              max={500}
+                                              value={editExitMaxAccts}
+                                              onChange={(e) =>
+                                                setEditExitMaxAccts(
+                                                  e.target.value,
+                                                )
+                                              }
+                                            />
+                                          </label>
+                                        )}
+                                        <label className="dash-traffic-field dash-traffic-span-5">
+                                          <span className="dash-traffic-field-label">
+                                            {copy.residentialPool.purityClean}
+                                          </span>
+                                          <select
+                                            value={editExitPurity}
+                                            onChange={(e) =>
+                                              setEditExitPurity(
+                                                e.target
+                                                  .value as AdminResidentialPurityStatus,
+                                              )
+                                            }
+                                          >
+                                            <option value="clean">
+                                              {copy.residentialPool.purityClean}
+                                            </option>
+                                            <option value="polluted_disabled">
+                                              {
+                                                copy.residentialPool
+                                                  .purityPolluted
+                                              }
+                                            </option>
+                                            <option value="standby">
+                                              {
+                                                copy.residentialPool
+                                                  .purityStandby
+                                              }
+                                            </option>
+                                          </select>
+                                        </label>
+                                        <label className="dash-traffic-field dash-traffic-span-12">
+                                          <span className="dash-traffic-field-label">
+                                            {
+                                              copy.residentialPool
+                                                .purityNoteLabel
+                                            }
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={editExitPurityNote}
+                                            placeholder={
+                                              copy.residentialPool
+                                                .purityNotePlaceholder
+                                            }
+                                            onChange={(e) =>
+                                              setEditExitPurityNote(
+                                                e.target.value,
+                                              )
+                                            }
+                                          />
+                                        </label>
+                                      </div>
+                                      <div
+                                        className="dash-traffic-inline-row"
+                                        style={{ marginTop: 10 }}
+                                      >
+                                        <button
+                                          type="submit"
+                                          className="dash-traffic-mini-btn"
+                                          disabled={resPoolBusy}
+                                        >
+                                          {
+                                            copy.residentialPool
+                                              .saveExitMetaBtn
+                                          }
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn"
+                                          onClick={() =>
+                                            setActiveExitDrawer(null)
+                                          }
+                                        >
+                                          {copy.accountCard.cancelAction}
+                                        </button>
+                                      </div>
+                                    </form>
+                                  )}
+
+                                  {drawerKind === "delete" && (
+                                    <div className="dash-traffic-leg-drawer">
+                                      <p>
+                                        {
+                                          copy.residentialPool
+                                            .confirmDeleteExitPrompt
+                                        }
+                                      </p>
+                                      <div className="dash-traffic-inline-row">
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn is-danger"
+                                          disabled={resPoolBusy}
+                                          onClick={() =>
+                                            void handleDeleteExit(ex.id)
+                                          }
+                                        >
+                                          {
+                                            copy.residentialPool
+                                              .confirmDeleteExitBtn
+                                          }
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="dash-traffic-mini-btn"
+                                          onClick={() =>
+                                            setActiveExitDrawer(null)
+                                          }
+                                        >
+                                          {copy.accountCard.cancelAction}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </article>
                     );
                   })}

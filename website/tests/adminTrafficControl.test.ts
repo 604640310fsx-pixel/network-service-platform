@@ -5,18 +5,29 @@ import test from "node:test";
 import {
   applyAdminNodePendingRoutesNow,
   bytesToGiBString,
+  deleteAdminResidentialExit,
   deliverAdminTrafficAccountToBuyer,
+  detectAdminResidentialExitEgressIp,
+  extractAdminResidentialExits,
   formatBytesGiB,
+  generateAdminResidentialInitScript,
   generateAdminTrafficSubToken,
   GIB_BYTES,
   gibToBytes,
   groupSelectedCandidatesForImport,
+  importAdminResidentialExits,
+  patchAdminResidentialExitHost,
+  patchAdminResidentialExitMeta,
   patchAdminTrafficBinding,
   PENDING_SERVICE_PREFILL_STORAGE_KEY,
+  probeAdminResidentialExits,
   putAdminResidentialExitNote,
+  replaceAdminResidentialExitEndpoint,
   rollbackAdminNodeRoutingSnapshot,
   searchAdminTrafficClientsAcrossNodes,
   suggestClientEmail,
+  switchAdminNon443BindingPortExit,
+  syncAdminResidentialExitToNodes,
   topupAdminTrafficAccount,
   type AdminScanCandidate,
   type CandidateDraftEdit,
@@ -405,4 +416,88 @@ test("progressive-disclosure layout defaults to collapsed exit overview and acco
   }
 
   assertNoCjkInTree(en.adminTraffic, zh.adminTraffic, "adminTraffic");
+});
+
+test("centralized residential exit pool API helpers send exact CSRF-protected payloads", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body: string | null }> = [];
+  globalThis.fetch = (async (url, init) => {
+    requests.push({
+      url: String(url),
+      method: String(init?.method ?? "GET"),
+      body: typeof init?.body === "string" ? init.body : null,
+    });
+    return new Response(
+      JSON.stringify({
+        extractedExits: 4,
+        extractedHosts: 2,
+        updatedMounts: 5,
+        invalidOutboundWarnings: [],
+        script: "#!/usr/bin/env bash",
+        summary: "demo",
+        importedCount: 1,
+        probedCount: 3,
+        okCount: 3,
+        failedCount: 0,
+        syncedNodes: ["relay-01"],
+        queuedIdleNodes: [],
+        egressIp: "203.0.113.88",
+        loc: "TW",
+        appliedImmediately: true,
+        deleted: true,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    await extractAdminResidentialExits("csrf-res");
+    await generateAdminResidentialInitScript("csrf-res", {
+      labelPrefix: "Demo Home",
+      region: "TW",
+      startPort: 26001,
+      endPort: 26010,
+    });
+    await importAdminResidentialExits("csrf-res", {
+      rawText: "203.0.113.88:1080:u:p:Demo",
+      allocationMode: "exclusive",
+    });
+    await probeAdminResidentialExits("csrf-res", [11]);
+    await patchAdminResidentialExitHost("csrf-res", 3, {
+      monthlyCapBytes: 2000 * GIB_BYTES,
+    });
+    await patchAdminResidentialExitMeta("csrf-res", 11, {
+      allocationMode: "exclusive",
+      purityStatus: "clean",
+    });
+    await syncAdminResidentialExitToNodes("csrf-res", 11, [1, 2]);
+    await replaceAdminResidentialExitEndpoint("csrf-res", 11, {
+      protocol: "shadowsocks",
+      connectHost: "203.0.113.88",
+      connectPort: 26001,
+      password: "AAAAAAAAAAAAAAAAAAAAAA==",
+    });
+    await detectAdminResidentialExitEgressIp("csrf-res", 11);
+    await switchAdminNon443BindingPortExit("csrf-res", 19, 11);
+    await deleteAdminResidentialExit("csrf-res", 11);
+
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      [
+        "POST /api/admin/traffic/residential-pool/extract",
+        "POST /api/admin/traffic/residential-pool/init-script",
+        "POST /api/admin/traffic/residential-pool/import",
+        "POST /api/admin/traffic/residential-pool/probe",
+        "PATCH /api/admin/traffic/residential-pool/hosts/3",
+        "PATCH /api/admin/traffic/residential-pool/exits/11",
+        "POST /api/admin/traffic/residential-pool/exits/11/sync-nodes",
+        "POST /api/admin/traffic/residential-pool/exits/11/replace",
+        "POST /api/admin/traffic/residential-pool/exits/11/detect-egress-ip",
+        "POST /api/admin/traffic/bindings/19/switch-port-exit",
+        "DELETE /api/admin/traffic/residential-pool/exits/11",
+      ],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
