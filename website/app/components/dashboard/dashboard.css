@@ -617,6 +617,9 @@ label.dash-traffic-check-row span { flex: 1 1 auto; min-width: 0; color: var(--c
 .dash-traffic-leg-chip { flex: 0 0 auto; padding: 1px 6px; border: 1px solid var(--cc-line); border-radius: 5px; background: var(--cc-card); color: var(--cc-text-3); font-size: 11px; white-space: nowrap; }
 .dash-traffic-leg-chip.is-sub { border-color: rgba(16, 185, 129, 0.36); color: #10b981; }
 .dash-traffic-leg-chip.is-muted { border-style: dashed; color: var(--cc-text-4); }
+.dash-traffic-subid-chip { flex: 0 0 auto; height: 21px; padding: 0 7px; border: 1px solid var(--cc-line); border-radius: 5px; background: var(--cc-card); color: var(--cc-text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.dash-traffic-subid-chip:hover,
+.dash-traffic-subid-chip.is-copied { border-color: var(--cc-accent-line); background: var(--cc-accent-tint); color: var(--cc-text); }
 .dash-traffic-leg-remark { min-width: 0; max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--cc-text-4); font-size: 11.5px; }
 .dash-traffic-leg-right { flex: 0 0 auto; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 .dash-traffic-leg-controls { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; }

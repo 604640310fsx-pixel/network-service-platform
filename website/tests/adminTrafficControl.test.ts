@@ -378,6 +378,7 @@ test("progressive-disclosure layout defaults to collapsed exit overview and acco
   assert.match(panelSource, /function isUnexpectedDirectLeak\(/);
   assert.match(panelSource, /dash-traffic-kpi-btn/);
   assert.match(panelSource, /dash-traffic-quick-rename/);
+  assert.match(panelSource, /dash-traffic-subid-chip/);
   assert.match(panelSource, /editNodeRotateAuth/);
   assert.doesNotMatch(panelSource, /type="password"/);
 

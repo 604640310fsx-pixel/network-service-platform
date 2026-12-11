@@ -1925,7 +1925,7 @@ export const zh = {
       disabledHint: "含流量耗尽、到期或手动热停机",
     },
     filters: {
-      searchPlaceholder: "搜索买家邮箱、账户名、备注、中转、住宅出口 IP 或 client email…",
+      searchPlaceholder: "搜索客户名、备注、3x-ui 订阅 ID、中转、住宅出口 IP 或邮箱…",
       allStatuses: "全部状态",
       quickStreaming: "仅看直播推流中",
       quickNearing: "即将超额 (>=85%) 或 3 天内临期",
@@ -2142,6 +2142,9 @@ export const zh = {
       compactExpiringHours: (hours: number, date: string) => `剩 ${hours} 小时 · ${date}`,
       compactExpiringDays: (days: number, date: string) => `剩 ${days} 天 · ${date}`,
       accountKeyPrefix: (key: string) => `标识: ${key}`,
+      subIdTag: (subId: string) => `订阅ID: ${subId}`,
+      subIdCopiedTag: (subId: string) => `已复制ID: ${subId}`,
+      subIdCopyHint: (subId: string) => `点击复制 3x-ui 订阅 ID: ${subId}`,
     },
     provision: {
       headingCreateAccount: "新建流量账户",

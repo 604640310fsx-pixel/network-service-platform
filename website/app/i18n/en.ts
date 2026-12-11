@@ -1925,7 +1925,7 @@ export const en: Messages = {
       disabledHint: "Quota exhausted, expired, or manually hot-disabled",
     },
     filters: {
-      searchPlaceholder: "Search buyer email, account, note, relay, exit IP, or client email…",
+      searchPlaceholder: "Search account, remark, 3x-ui Sub ID, relay, exit IP, or email…",
       allStatuses: "All statuses",
       quickStreaming: "Actively Streaming Only",
       quickNearing: "Nearing Quota (>=85%) or Expiring (<=3d)",
@@ -2142,6 +2142,9 @@ export const en: Messages = {
       compactExpiringHours: (hours: number, date: string) => `${hours}h left · ${date}`,
       compactExpiringDays: (days: number, date: string) => `${days}d left · ${date}`,
       accountKeyPrefix: (key: string) => `ID: ${key}`,
+      subIdTag: (subId: string) => `Sub ID: ${subId}`,
+      subIdCopiedTag: (subId: string) => `Copied: ${subId}`,
+      subIdCopyHint: (subId: string) => `Click to copy 3x-ui Sub ID: ${subId}`,
     },
     provision: {
       headingCreateAccount: "Create Traffic Account",

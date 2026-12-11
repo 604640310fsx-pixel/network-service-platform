@@ -667,6 +667,7 @@ export function AdminTrafficPanel({
   // Per-leg actions: share link view, 3x-ui remark editor, and leg removal confirmation
   const [legLinksByBinding, setLegLinksByBinding] = useState<Record<number, readonly string[]>>({});
   const [copiedBindingId, setCopiedBindingId] = useState<number | null>(null);
+  const [copiedSubIdBindingId, setCopiedSubIdBindingId] = useState<number | null>(null);
   const [editingCommentBindingId, setEditingCommentBindingId] = useState<number | null>(null);
   const [legCommentDraft, setLegCommentDraft] = useState("");
   const [confirmRemoveBindingId, setConfirmRemoveBindingId] = useState<number | null>(null);
@@ -2570,12 +2571,22 @@ export function AdminTrafficPanel({
         a.linkedReferenceLabel ?? "",
         ...a.bindings.map(
           (b) =>
-            `${b.nodeCode} ${b.nodeLabel} ${b.nodeRegion ?? ""} ${b.nodeDomain ?? ""} ${b.nodeIp ?? ""} ${b.clientEmail} ${b.inboundRemark} ${b.clientComment} ${b.exitGroupKey ?? ""} ${b.exitLabel ?? ""} ${b.exitRegion ?? ""} ${b.exitDomain ?? ""} ${b.exitIp ?? ""} ${b.outboundTag ?? ""}`,
+            `${b.nodeCode} ${b.nodeLabel} ${b.nodeRegion ?? ""} ${b.nodeDomain ?? ""} ${b.nodeIp ?? ""} ${b.clientEmail} ${b.subId} ${b.clientUuid} ${b.inboundRemark} ${b.clientComment} ${b.exitGroupKey ?? ""} ${b.exitLabel ?? ""} ${b.exitRegion ?? ""} ${b.exitDomain ?? ""} ${b.exitIp ?? ""} ${b.outboundTag ?? ""}`,
         ),
       ]
         .join(" ")
         .toLowerCase();
-      return haystack.includes(q);
+      return (
+        haystack.includes(q) ||
+        a.bindings.some((b) => {
+          const sid = b.subId.trim().toLowerCase();
+          const uid = b.clientUuid.trim().toLowerCase();
+          return (
+            (sid.length >= 4 && q.includes(sid)) ||
+            (uid.length >= 8 && q.includes(uid))
+          );
+        })
+      );
     });
 
     const sorted = [...list];
@@ -4582,10 +4593,22 @@ export function AdminTrafficPanel({
                           : legRemarks.length > 1
                             ? `${legRemarks[0]!} (+${legRemarks.length - 1})`
                             : null;
+                    const uniqueSubIds = Array.from(
+                      new Set(
+                        acct.bindings
+                          .map((b) => b.subId.trim())
+                          .filter((s) => s !== ""),
+                      ),
+                    );
+                    const singleSubIdPreview =
+                      uniqueSubIds.length === 1
+                        ? copy.accountCard.subIdTag(uniqueSubIds[0]!)
+                        : null;
                     const sublineParts = [
                       acct.linkedOwnerEmail,
                       acct.linkedReferenceLabel,
                       remarkPreview,
+                      singleSubIdPreview,
                     ].filter((x): x is string => Boolean(x));
 
                     const isQuickRenaming = quickRenameAcctId === acct.id;
@@ -5197,6 +5220,40 @@ export function AdminTrafficPanel({
                                                     .subExcludedWgTag
                                                 : copy.accountCard.subIncludedTag}
                                             </span>
+                                            {leg.subId.trim() !== "" && (
+                                              <button
+                                                type="button"
+                                                className={`dash-traffic-subid-chip ${
+                                                  copiedSubIdBindingId ===
+                                                  leg.id
+                                                    ? "is-copied"
+                                                    : ""
+                                                }`}
+                                                title={copy.accountCard.subIdCopyHint(
+                                                  leg.subId.trim(),
+                                                )}
+                                                onClick={() => {
+                                                  void navigator.clipboard
+                                                    ?.writeText(
+                                                      leg.subId.trim(),
+                                                    )
+                                                    .then(() =>
+                                                      setCopiedSubIdBindingId(
+                                                        leg.id,
+                                                      ),
+                                                    )
+                                                    .catch(() => undefined);
+                                                }}
+                                              >
+                                                {copiedSubIdBindingId === leg.id
+                                                  ? copy.accountCard.subIdCopiedTag(
+                                                      leg.subId.trim(),
+                                                    )
+                                                  : copy.accountCard.subIdTag(
+                                                      leg.subId.trim(),
+                                                    )}
+                                              </button>
+                                            )}
                                             {leg.clientComment !== "" &&
                                               leg.clientComment.trim() !==
                                                 acct.displayName.trim() && (
@@ -7997,6 +8054,13 @@ export function AdminTrafficPanel({
                                         )}
                                       </span>
                                     )}
+                                  {cand.subId.trim() !== "" && (
+                                    <span className="dash-tag">
+                                      {copy.accountCard.subIdTag(
+                                        cand.subId.trim(),
+                                      )}
+                                    </span>
+                                  )}
                                   <span className="dash-tag">
                                     2X: {formatBytesGiB(cand.currentUsed2xBytes)}
                                   </span>
