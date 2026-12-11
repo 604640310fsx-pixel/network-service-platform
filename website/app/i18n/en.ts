@@ -2145,6 +2145,21 @@ export const en: Messages = {
       subIdTag: (subId: string) => `Sub ID: ${subId}`,
       subIdCopiedTag: (subId: string) => `Copied: ${subId}`,
       subIdCopyHint: (subId: string) => `Click to copy 3x-ui Sub ID: ${subId}`,
+      extendResetCycleToggle:
+        "Also reset current cycle usage to 0 (check when starting a new paid cycle)",
+      extendDoneNotice: (
+        days: number,
+        newDate: string,
+        pendingSync: boolean,
+        didReset: boolean,
+      ) =>
+        `Extended +${days}d to ${newDate}${didReset ? " and reset cycle usage" : ""}${
+          pendingSync ? " (queued for idle 3x-ui sync)" : " (synced to 3x-ui)"
+        }`,
+      topupDoneNotice: (gibText: string, pendingSync: boolean) =>
+        `Added +${gibText} GiB top-up quota${
+          pendingSync ? " (queued for idle 3x-ui sync)" : " (synced to 3x-ui)"
+        }`,
     },
     provision: {
       headingCreateAccount: "Create Traffic Account",
@@ -2356,6 +2371,7 @@ export const en: Messages = {
       port443ConfirmRequired: "Port :443 inbound requires selecting a target residential exit (or checking manual routing confirmation).",
       port443StreamMissingCatchall: "Anti-Leak Block: an active stream is running on this relay and :443 lacks a trailing -> blocked catch-all rule; wait for an idle window or add a blocked catch-all before creating :443 clients.",
       nodeStreamActiveGuard: "Live Stream Guard: an active broadcast (or 10m off-air grace) is running on this relay node; wait for an idle window before restarting Xray.",
+      resetBlockedStreaming: "Live Stream Guard: this account is actively streaming; wait until off-air to reset usage (or uncheck reset to extend expiry only).",
       routingSnapshotNotFound: "No previous routing snapshot available to roll back on this node.",
       invalidExitGroup: "Selected target residential exit was not found in this node's Xray outbounds.",
       invalidMonitorTarget: "Select an active 3002 monitor VPS target (or check allow-unbound when 3002 is offline).",

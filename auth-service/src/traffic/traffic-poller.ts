@@ -559,17 +559,28 @@ export async function runTrafficPollTick(
           acct.id,
         );
 
-      await __trafficInternal.reconcileAccountRemoteCaps(options, acct.id, {
-        resetTraffic: true,
-        setEnabled: shouldReenable ? true : undefined,
-        forceSingleLegCapSync: acct.is_live_protected === 0,
-      });
+      const canAutoMutateRemoteOnCycleReset =
+        acct.is_live_protected === 0 ||
+        (settings.enforce_mode === "auto_enforce" &&
+          settings.circuit_breaker_tripped_at === null &&
+          acct.auto_enforce === 1);
+      if (canAutoMutateRemoteOnCycleReset) {
+        await __trafficInternal.reconcileAccountRemoteCaps(options, acct.id, {
+          resetTraffic: true,
+          setEnabled: shouldReenable ? true : undefined,
+          forceSingleLegCapSync: acct.is_live_protected === 0,
+        });
+      }
 
       recordTrafficEvent(options.database, {
         accountId: acct.id,
         eventType: "cycle_auto_reset",
         summary: `Auto-reset ${acct.cycle_days}-day quota cycle for ${acct.account_key}`,
-        details: { restoredActive: shouldReenable, nextResetAt: currentCycleResetAt },
+        details: {
+          restoredActive: shouldReenable,
+          nextResetAt: currentCycleResetAt,
+          remoteResetExecuted: canAutoMutateRemoteOnCycleReset,
+        },
         createdAt: nowIso,
       });
     }

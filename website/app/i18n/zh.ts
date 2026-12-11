@@ -2145,6 +2145,20 @@ export const zh = {
       subIdTag: (subId: string) => `订阅ID: ${subId}`,
       subIdCopiedTag: (subId: string) => `已复制ID: ${subId}`,
       subIdCopyHint: (subId: string) => `点击复制 3x-ui 订阅 ID: ${subId}`,
+      extendResetCycleToggle: "同时清零本周期已用流量（客户续费新周期时勾选）",
+      extendDoneNotice: (
+        days: number,
+        newDate: string,
+        pendingSync: boolean,
+        didReset: boolean,
+      ) =>
+        `已延期 +${days} 天至 ${newDate}${didReset ? "，已清零本周期流量" : ""}${
+          pendingSync ? "（待空闲自动同步至 3x-ui）" : "（已同步至 3x-ui）"
+        }`,
+      topupDoneNotice: (gibText: string, pendingSync: boolean) =>
+        `已增加 +${gibText} GiB 加油包流量${
+          pendingSync ? "（待空闲自动同步至 3x-ui）" : "（已同步至 3x-ui）"
+        }`,
     },
     provision: {
       headingCreateAccount: "新建流量账户",
@@ -2356,6 +2370,7 @@ export const zh = {
       port443ConfirmRequired: "目标入站为 :443 多租户路由端口，请选择目标住宅出口（或切为手动模式后勾选路由确认框）。",
       port443StreamMissingCatchall: "防漏拦截：该中转机当前有人在播且 :443 模板未检出末尾 -> blocked 防漏黑洞兜底，为防排队期间新号跌落机房直出 IP，请等下播空窗期或补齐 blocked 兜底后再建号。",
       nodeStreamActiveGuard: "在播保护拦截：检测到该中转机上仍有客户正在直播推流（或处于 10 分钟下播缓冲期），为防重启 Xray 造成断播，请等待空窗期自动生效！",
+      resetBlockedStreaming: "在播保护拦截：该账户正在直播推流中，请等下播后再勾选清零流量（或先取消勾选仅执行延期）。",
       routingSnapshotNotFound: "该节点暂无可回退的历史路由快照。",
       invalidExitGroup: "所选目标住宅出口在该中转节点的 Xray 出站配置中不存在，请刷新后重选。",
       invalidMonitorTarget: "请选择有效的 3002 监控 VPS 目标（或当 3002 离线时勾选暂不绑定 VPS）。",

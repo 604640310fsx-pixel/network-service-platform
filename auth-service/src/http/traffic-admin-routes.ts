@@ -1014,8 +1014,9 @@ export function registerTrafficAdminHttpRoutes(
       if (
         accountId === null ||
         body === null ||
-        Object.keys(body).some((k) => k !== "addDays") ||
-        typeof body.addDays !== "number"
+        Object.keys(body).some((k) => k !== "addDays" && k !== "resetCycle") ||
+        typeof body.addDays !== "number" ||
+        (body.resetCycle !== undefined && typeof body.resetCycle !== "boolean")
       ) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
@@ -1025,6 +1026,7 @@ export function registerTrafficAdminHttpRoutes(
           accountId,
           body.addDays,
           auth.admin.userId,
+          { resetCycle: body.resetCycle === true },
         );
         return reply.code(200).send({ account });
       } catch (error) {

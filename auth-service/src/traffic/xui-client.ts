@@ -5,7 +5,7 @@ import { isIP } from "node:net";
 
 import { isBlockedAddress } from "../subscription/userinfo.js";
 
-export const XUI_REQUEST_TIMEOUT_MS = 8_000;
+export const XUI_REQUEST_TIMEOUT_MS = 15_000;
 export const XUI_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export interface XuiNodeAuth {
@@ -62,6 +62,13 @@ export interface XuiUpdateClientCommentInput {
   readonly comment: string;
 }
 
+export interface XuiQuotaSync2xHint {
+  readonly unlimited: boolean;
+  readonly rawUsedBytes: number;
+  readonly remaining2xBytes: number;
+  readonly nodeMultiplier: 1 | 2;
+}
+
 export interface XuiUpdateInboundClientInput {
   readonly inboundId: number;
   readonly clientUuid: string;
@@ -70,6 +77,7 @@ export interface XuiUpdateInboundClientInput {
     readonly comment?: string;
     readonly subId?: string;
     readonly totalBytes?: number;
+    readonly quotaSync2x?: XuiQuotaSync2xHint;
     readonly expiryTimeMs?: number;
     readonly enable?: boolean;
   };
@@ -134,6 +142,10 @@ export interface XuiParsedResidentialTopology {
 export interface XuiClient {
   testConnection(auth: XuiNodeAuth): Promise<XuiConnectionTestResult>;
   listInbounds(auth: XuiNodeAuth): Promise<readonly XuiInboundSummary[]>;
+  getPanelBillingFactor?(
+    auth: XuiNodeAuth,
+    probeClientEmail?: string,
+  ): Promise<number>;
   getXrayTemplate?(auth: XuiNodeAuth): Promise<XuiXrayTemplateSnapshot | null>;
   updateXrayTemplate?(
     auth: XuiNodeAuth,
@@ -1678,10 +1690,88 @@ function synthesizeClientShareLinksFromRawInbounds(
 export class HttpXuiClient implements XuiClient {
   private readonly allowLocalLoopback: boolean;
   private readonly timeoutMs: number;
+  private readonly panelBillingFactorCache = new Map<
+    string,
+    { readonly factor: number; readonly expiresAtMs: number }
+  >();
 
   constructor(options: HttpXuiClientOptions = {}) {
     this.allowLocalLoopback = options.allowLocalLoopback === true;
     this.timeoutMs = options.timeoutMs ?? XUI_REQUEST_TIMEOUT_MS;
+  }
+
+  async getPanelBillingFactor(
+    auth: XuiNodeAuth,
+    probeClientEmail?: string,
+  ): Promise<number> {
+    const base = normalizeXuiBaseUrl(auth.baseUrl, this.allowLocalLoopback);
+    const cacheKey = base.toString();
+    const cached = this.panelBillingFactorCache.get(cacheKey);
+    if (cached !== undefined && cached.expiresAtMs > Date.now()) {
+      return cached.factor;
+    }
+    let email = (probeClientEmail ?? "").trim();
+    if (email.length === 0) {
+      try {
+        const inbounds = await this.listInbounds(auth);
+        for (const inb of inbounds) {
+          if (inb.clients[0]?.clientEmail) {
+            email = inb.clients[0].clientEmail;
+            break;
+          }
+        }
+      } catch {
+        return 1;
+      }
+    }
+    if (email.length === 0) {
+      return 1;
+    }
+    try {
+      const res = await sendJsonRequest(
+        buildEndpointUrl(
+          base,
+          `/panel/api/clients/get/${encodeURIComponent(email)}`,
+        ),
+        {
+          method: "GET",
+          apiToken: auth.apiToken,
+          allowLocalLoopback: this.allowLocalLoopback,
+          timeoutMs: this.timeoutMs,
+        },
+      );
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        res.json.success === true &&
+        typeof res.json.obj === "object" &&
+        res.json.obj !== null &&
+        !Array.isArray(res.json.obj)
+      ) {
+        const obj = res.json.obj as Record<string, unknown>;
+        const billing =
+          typeof obj.billing === "object" &&
+          obj.billing !== null &&
+          !Array.isArray(obj.billing)
+            ? (obj.billing as Record<string, unknown>)
+            : null;
+        const factor =
+          billing !== null &&
+          typeof billing.factor === "number" &&
+          Number.isFinite(billing.factor) &&
+          billing.factor >= 1
+            ? billing.factor
+            : 1;
+        this.panelBillingFactorCache.set(cacheKey, {
+          factor,
+          expiresAtMs: Date.now() + 5 * 60_000,
+        });
+        return factor;
+      }
+    } catch {
+      // Older 3x-ui without /panel/api/clients/get/:email uses 1X raw client caps
+    }
+    return 1;
   }
 
   async listInbounds(auth: XuiNodeAuth): Promise<readonly XuiInboundSummary[]> {
@@ -1868,6 +1958,7 @@ export class HttpXuiClient implements XuiClient {
 
     // Try 3x-ui v3.4.1+ (/panel/api/clients/add) first
     const v3Client: Record<string, unknown> = {
+      id: usesPassword ? "" : input.clientUuid,
       email: input.clientEmail,
       subId: input.subId,
       uuid: usesPassword ? "" : input.clientUuid,
@@ -1977,6 +2068,26 @@ export class HttpXuiClient implements XuiClient {
       !Array.isArray(v3GetRes.json.obj)
     ) {
       const hydrated = v3GetRes.json.obj as Record<string, unknown>;
+      const billingObj =
+        typeof hydrated.billing === "object" &&
+        hydrated.billing !== null &&
+        !Array.isArray(hydrated.billing)
+          ? (hydrated.billing as Record<string, unknown>)
+          : null;
+      const remoteFactor =
+        billingObj !== null &&
+        typeof billingObj.factor === "number" &&
+        Number.isFinite(billingObj.factor) &&
+        billingObj.factor >= 1
+          ? billingObj.factor
+          : 1;
+      if (billingObj !== null) {
+        this.panelBillingFactorCache.set(base.toString(), {
+          factor: remoteFactor,
+          expiresAtMs: Date.now() + 5 * 60_000,
+        });
+      }
+
       const hasWrappedClient =
         typeof hydrated.client === "object" &&
         hydrated.client !== null &&
@@ -1985,14 +2096,69 @@ export class HttpXuiClient implements XuiClient {
         ? { ...(hydrated.client as Record<string, unknown>) }
         : { ...hydrated };
 
+      // Convert 3x-ui ClientRecord (numeric primary key `id` + string `uuid`) into model.Client (`id` = string UUID)
+      if (typeof baseClient.id === "number") {
+        if (typeof baseClient.uuid === "string" && baseClient.uuid.trim().length > 0) {
+          baseClient.id = baseClient.uuid.trim();
+        } else if (input.clientUuid.trim().length > 0) {
+          baseClient.id = input.clientUuid.trim();
+        } else {
+          delete baseClient.id;
+        }
+      }
+      delete baseClient.uuid;
+      delete baseClient.createdAt;
+      delete baseClient.updatedAt;
+      if (baseClient.reverse === null) {
+        delete baseClient.reverse;
+      }
+      // Omit `flow` when not patching flow on partial-update 3x-ui builds so per-inbound flow_override (xtls-rprx-vision) is preserved
+      if (billingObj !== null || baseClient.flow === "") {
+        delete baseClient.flow;
+      }
+      if (
+        typeof baseClient.email !== "string" ||
+        baseClient.email.trim().length === 0
+      ) {
+        baseClient.email = input.clientEmail;
+      }
+
+      const resolvedTotalBytes =
+        input.patch.quotaSync2x !== undefined
+          ? input.patch.quotaSync2x.unlimited
+            ? 0
+            : Math.round(
+                input.patch.quotaSync2x.rawUsedBytes * remoteFactor +
+                  Math.ceil(
+                    (input.patch.quotaSync2x.remaining2xBytes /
+                      input.patch.quotaSync2x.nodeMultiplier) *
+                      remoteFactor,
+                  ),
+              )
+          : input.patch.totalBytes;
+
+      const noMetadataPatch =
+        input.patch.comment === undefined &&
+        input.patch.subId === undefined &&
+        input.patch.enable === undefined;
+      const totalAlreadyAligned =
+        resolvedTotalBytes === undefined ||
+        baseClient.totalGB === resolvedTotalBytes;
+      const expiryAlreadyAligned =
+        input.patch.expiryTimeMs === undefined ||
+        baseClient.expiryTime === input.patch.expiryTimeMs;
+      if (noMetadataPatch && totalAlreadyAligned && expiryAlreadyAligned) {
+        return;
+      }
+
       if (input.patch.comment !== undefined) {
         baseClient.comment = input.patch.comment;
       }
       if (input.patch.subId !== undefined) {
         baseClient.subId = input.patch.subId;
       }
-      if (input.patch.totalBytes !== undefined) {
-        baseClient.totalGB = input.patch.totalBytes;
+      if (resolvedTotalBytes !== undefined) {
+        baseClient.totalGB = resolvedTotalBytes;
       }
       if (input.patch.expiryTimeMs !== undefined) {
         baseClient.expiryTime = input.patch.expiryTimeMs;
@@ -2005,30 +2171,13 @@ export class HttpXuiClient implements XuiClient {
         base,
         `/panel/api/clients/update/${encodeURIComponent(input.clientEmail)}`,
       );
-      let v3UpdateRes = await sendJsonRequest(updateUrl, {
+      const v3UpdateRes = await sendJsonRequest(updateUrl, {
         method: "POST",
         apiToken: auth.apiToken,
         body: baseClient,
         allowLocalLoopback: this.allowLocalLoopback,
         timeoutMs: this.timeoutMs,
       });
-      if (
-        (v3UpdateRes.status < 200 ||
-          v3UpdateRes.status >= 300 ||
-          v3UpdateRes.json.success !== true) &&
-        hasWrappedClient
-      ) {
-        v3UpdateRes = await sendJsonRequest(updateUrl, {
-          method: "POST",
-          apiToken: auth.apiToken,
-          body: {
-            ...hydrated,
-            client: baseClient,
-          },
-          allowLocalLoopback: this.allowLocalLoopback,
-          timeoutMs: this.timeoutMs,
-        });
-      }
       if (
         v3UpdateRes.status >= 200 &&
         v3UpdateRes.status < 300 &&

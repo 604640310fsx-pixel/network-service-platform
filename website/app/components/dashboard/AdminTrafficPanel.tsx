@@ -621,6 +621,7 @@ export function AdminTrafficPanel({
   >({});
   const [customTopupGiB, setCustomTopupGiB] = useState("100");
   const [customExtendDays, setCustomExtendDays] = useState("30");
+  const [extendAlsoResetCycle, setExtendAlsoResetCycle] = useState(false);
   const [cardDeliverTargetKey, setCardDeliverTargetKey] = useState("none");
   const [cardDirectPlanId, setCardDirectPlanId] = useState("");
   const [cardDirectMonths, setCardDirectMonths] = useState("1");
@@ -733,6 +734,8 @@ export function AdminTrafficPanel({
           return copy.errors.port443StreamMissingCatchall;
         case "node_stream_active_cannot_restart_xray":
           return copy.errors.nodeStreamActiveGuard;
+        case "reset_blocked_while_streaming":
+          return copy.errors.resetBlockedStreaming;
         case "routing_snapshot_not_found":
           return copy.errors.routingSnapshotNotFound;
         case "invalid_exit_group":
@@ -1367,6 +1370,9 @@ export function AdminTrafficPanel({
   }
 
   function setAccountActionDrawer(accountId: number, next: AccountActionDrawer) {
+    if (next === "extend") {
+      setExtendAlsoResetCycle(false);
+    }
     setActiveActionByAcct((prev) => ({
       ...prev,
       [accountId]: prev[accountId] === next ? null : next,
@@ -2175,6 +2181,7 @@ export function AdminTrafficPanel({
   async function handleAccountQuickAction(
     accountId: number,
     op: () => Promise<{ readonly account: AdminTrafficAccount }>,
+    buildSuccessNotice?: (updated: AdminTrafficAccount) => string,
   ) {
     if (csrfToken === null) {
       setError(copy.errors.csrfNotReady);
@@ -2187,6 +2194,9 @@ export function AdminTrafficPanel({
       const res = await op();
       updateSingleAccountInState(res.account);
       setActiveActionByAcct((prev) => ({ ...prev, [accountId]: null }));
+      if (buildSuccessNotice !== undefined) {
+        setNotice(buildSuccessNotice(res.account));
+      }
     } catch (err) {
       setError(translateError(err));
     } finally {
@@ -6470,12 +6480,19 @@ export function AdminTrafficPanel({
                                   className="dash-traffic-mini-btn"
                                   disabled={isBusy}
                                   onClick={() =>
-                                    void handleAccountQuickAction(acct.id, () =>
-                                      topupAdminTrafficAccount(
-                                        csrfToken!,
-                                        acct.id,
-                                        gibToBytes(gib),
-                                      ),
+                                    void handleAccountQuickAction(
+                                      acct.id,
+                                      () =>
+                                        topupAdminTrafficAccount(
+                                          csrfToken!,
+                                          acct.id,
+                                          gibToBytes(gib),
+                                        ),
+                                      (updated) =>
+                                        copy.accountCard.topupDoneNotice(
+                                          String(gib),
+                                          updated.pendingRemoteQuotaSync,
+                                        ),
                                     )
                                   }
                                 >
@@ -6504,12 +6521,19 @@ export function AdminTrafficPanel({
                                     setError(copy.errors.invalidInput);
                                     return;
                                   }
-                                  void handleAccountQuickAction(acct.id, () =>
-                                    topupAdminTrafficAccount(
-                                      csrfToken!,
-                                      acct.id,
-                                      gibToBytes(n),
-                                    ),
+                                  void handleAccountQuickAction(
+                                    acct.id,
+                                    () =>
+                                      topupAdminTrafficAccount(
+                                        csrfToken!,
+                                        acct.id,
+                                        gibToBytes(n),
+                                      ),
+                                    (updated) =>
+                                      copy.accountCard.topupDoneNotice(
+                                        String(n),
+                                        updated.pendingRemoteQuotaSync,
+                                      ),
                                   );
                                 }}
                               >
@@ -6528,6 +6552,21 @@ export function AdminTrafficPanel({
 
                         {activeDrawer === "extend" && (
                           <div className="dash-traffic-leg-drawer">
+                            <label
+                              className="dash-traffic-check-row"
+                              style={{ marginBottom: 8 }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={extendAlsoResetCycle}
+                                onChange={(e) =>
+                                  setExtendAlsoResetCycle(e.target.checked)
+                                }
+                              />
+                              <span>
+                                {copy.accountCard.extendResetCycleToggle}
+                              </span>
+                            </label>
                             <div className="dash-traffic-inline-row">
                               {[30, 90, 365].map((days) => (
                                 <button
@@ -6535,15 +6574,31 @@ export function AdminTrafficPanel({
                                   type="button"
                                   className="dash-traffic-mini-btn"
                                   disabled={isBusy}
-                                  onClick={() =>
-                                    void handleAccountQuickAction(acct.id, () =>
-                                      extendAdminTrafficAccountExpiry(
-                                        csrfToken!,
-                                        acct.id,
-                                        days,
-                                      ),
-                                    )
-                                  }
+                                  onClick={() => {
+                                    const alsoReset = extendAlsoResetCycle;
+                                    void handleAccountQuickAction(
+                                      acct.id,
+                                      () =>
+                                        extendAdminTrafficAccountExpiry(
+                                          csrfToken!,
+                                          acct.id,
+                                          days,
+                                          { resetCycle: alsoReset },
+                                        ),
+                                      (updated) =>
+                                        copy.accountCard.extendDoneNotice(
+                                          days,
+                                          updated.effectiveEndsAt
+                                            ? formatShortDate(
+                                                updated.effectiveEndsAt,
+                                                dateLocale,
+                                              )
+                                            : "—",
+                                          updated.pendingRemoteQuotaSync,
+                                          alsoReset,
+                                        ),
+                                    );
+                                  }}
                                 >
                                   {days === 30
                                     ? copy.accountCard.extend30d
@@ -6570,12 +6625,28 @@ export function AdminTrafficPanel({
                                     setError(copy.errors.invalidInput);
                                     return;
                                   }
-                                  void handleAccountQuickAction(acct.id, () =>
-                                    extendAdminTrafficAccountExpiry(
-                                      csrfToken!,
-                                      acct.id,
-                                      d,
-                                    ),
+                                  const alsoReset = extendAlsoResetCycle;
+                                  void handleAccountQuickAction(
+                                    acct.id,
+                                    () =>
+                                      extendAdminTrafficAccountExpiry(
+                                        csrfToken!,
+                                        acct.id,
+                                        d,
+                                        { resetCycle: alsoReset },
+                                      ),
+                                    (updated) =>
+                                      copy.accountCard.extendDoneNotice(
+                                        d,
+                                        updated.effectiveEndsAt
+                                          ? formatShortDate(
+                                              updated.effectiveEndsAt,
+                                              dateLocale,
+                                            )
+                                          : "—",
+                                        updated.pendingRemoteQuotaSync,
+                                        alsoReset,
+                                      ),
                                   );
                                 }}
                               >

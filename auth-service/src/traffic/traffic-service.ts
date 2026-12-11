@@ -310,6 +310,7 @@ export interface ScanImportCandidate {
   readonly rawDown: number;
   readonly currentUsed2xBytes: number;
   readonly suggestedQuota2xBytes: number;
+  readonly suggestedCycleDays: number;
   readonly suggestedEndsAt: string | null;
   readonly suggestedAccountKey: string;
   readonly suggestedDisplayName: string;
@@ -1957,6 +1958,7 @@ export async function scanNodesForImport(
   }
   const notesMap = readExitNotesMap(options.database);
   const topologyByNodeId = new Map<number, XuiParsedResidentialTopology>();
+  const remoteFactorByNodeId = new Map<number, number>();
   const drafts: DraftCandidate[] = [];
 
   for (const node of targetNodes) {
@@ -1964,6 +1966,21 @@ export async function scanNodesForImport(
     try {
       const auth = decryptNodeAuth(node, options.encKeyring);
       inbounds = await options.xuiClient.listInbounds(auth);
+      if (options.xuiClient.getPanelBillingFactor !== undefined) {
+        const probeEmail = inbounds
+          .flatMap((i) => i.clients)
+          .find((c) => c.clientEmail.trim().length > 0)?.clientEmail;
+        if (probeEmail !== undefined) {
+          try {
+            remoteFactorByNodeId.set(
+              node.id,
+              await options.xuiClient.getPanelBillingFactor(auth, probeEmail),
+            );
+          } catch {
+            remoteFactorByNodeId.set(node.id, 1);
+          }
+        }
+      }
       if (options.xuiClient.getXrayTemplate !== undefined) {
         try {
           const snap = await options.xuiClient.getXrayTemplate(auth);
@@ -2067,8 +2084,12 @@ export async function scanNodesForImport(
     }
 
     const mult = d.node.billing_multiplier;
+    const remoteFactor = remoteFactorByNodeId.get(d.node.id) ?? 1;
     const currentUsed2xBytes = (d.client.rawUp + d.client.rawDown) * mult;
-    const suggestedQuota2xBytes = d.client.totalBytes * mult;
+    const suggestedQuota2xBytes = Math.round(
+      (d.client.totalBytes / remoteFactor) * mult,
+    );
+    const suggestedCycleDays = Math.min(366, Math.max(0, d.client.resetDays));
     const suggestedEndsAt =
       d.client.expiryTimeMs > 0
         ? new Date(d.client.expiryTimeMs).toISOString()
@@ -2117,6 +2138,7 @@ export async function scanNodesForImport(
       rawDown: d.client.rawDown,
       currentUsed2xBytes,
       suggestedQuota2xBytes,
+      suggestedCycleDays,
       suggestedEndsAt,
       suggestedAccountKey: d.accountKey,
       suggestedDisplayName: d.displayName,
@@ -2954,6 +2976,23 @@ export function listLinkableServicesAndGrants(
  *   current cycle remaining quota + effectiveEndsAt (if !is_live_protected or if remote already had a cap),
  *   preventing stale expiryTime kills on early renewals and removing prior-month top-ups on Day-30 rollover.
  */
+const LEGACY_IMPORTED_EXPIRY_TITLE_RE = /^(.*\s·\s)\d{1,2}-\d{1,2}到期$/;
+
+function refreshLegacyExpiryDisplayName(
+  currentDisplayName: string,
+  newEndsAtIso: string | null,
+): string {
+  if (newEndsAtIso === null) return currentDisplayName;
+  const match = LEGACY_IMPORTED_EXPIRY_TITLE_RE.exec(currentDisplayName.trim());
+  if (match === null) return currentDisplayName;
+  const ms = Date.parse(newEndsAtIso);
+  if (!Number.isFinite(ms)) return currentDisplayName;
+  const shanghaiDate = new Date(ms + 8 * 60 * 60 * 1_000);
+  const mm = String(shanghaiDate.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(shanghaiDate.getUTCDate()).padStart(2, "0");
+  return `${match[1]!}${mm}-${dd}到期`;
+}
+
 async function reconcileAccountRemoteCaps(
   options: Pick<
     TrafficServiceRuntimeOptions,
@@ -3035,10 +3074,14 @@ async function reconcileAccountRemoteCaps(
 
     let remoteByUuid = new Map<string, XuiRemoteClient>();
     let remoteByEmail = new Map<string, XuiRemoteClient>();
+    let probeEmailForFactor: string | undefined;
     try {
       const inbounds = await options.xuiClient.listInbounds(auth);
       for (const inb of inbounds) {
         for (const c of inb.clients) {
+          if (probeEmailForFactor === undefined && c.clientEmail.trim().length > 0) {
+            probeEmailForFactor = c.clientEmail;
+          }
           remoteByEmail.set(c.clientEmail.toLowerCase(), c);
           remoteByUuid.set(`${inb.id}:${c.clientUuid.toLowerCase()}`, c);
         }
@@ -3048,6 +3091,18 @@ async function reconcileAccountRemoteCaps(
         `${node.code}: ${err instanceof Error ? err.message.slice(0, 120) : "listInbounds failed"}`,
       );
       continue;
+    }
+
+    let remoteFactor = 1;
+    if (options.xuiClient.getPanelBillingFactor !== undefined) {
+      try {
+        remoteFactor = await options.xuiClient.getPanelBillingFactor(
+          auth,
+          nodeBindings[0]?.client_email ?? probeEmailForFactor,
+        );
+      } catch {
+        remoteFactor = 1;
+      }
     }
 
     for (const b of nodeBindings) {
@@ -3077,39 +3132,54 @@ async function reconcileAccountRemoteCaps(
         // Exact remote cap/expiry sync (never execute updateInboundClient while streaming >= 300 kbps)
         if (liveRemote !== undefined) {
           let desiredTotalBytes: number | undefined;
+          let desiredQuotaSync2x:
+            | {
+                readonly unlimited: boolean;
+                readonly rawUsedBytes: number;
+                readonly remaining2xBytes: number;
+                readonly nodeMultiplier: 1 | 2;
+              }
+            | undefined;
           let desiredExpiryMs: number | undefined;
 
           if (bindings.length >= 2 || row.is_live_protected === 1) {
-            // Multi-leg shared pool or live-protected account: single leg must not carry unilateral cap
-            // (prevents 3x-ui 10s CheckDepletedClients from cutting off active live stream before 10m off-air grace)
+            // Multi-leg shared pool or live-protected account:
+            // single leg must not carry unilateral cap (prevents 3x-ui 10s CheckDepletedClients from cutting off active live stream before 10m off-air grace)
             if (liveRemote.totalBytes > 0 || liveRemote.expiryTimeMs > 0) {
               desiredTotalBytes = 0;
               desiredExpiryMs = 0;
             }
           } else {
-            // Single-leg account
+            // Single-leg ordinary account (row.is_live_protected === 0)
             const shouldManageTotal =
               liveRemote.totalBytes > 0 ||
-              (row.is_live_protected === 0 &&
-                action.forceSingleLegCapSync === true &&
-                totalQuota2x > 0);
+              (action.forceSingleLegCapSync === true && totalQuota2x > 0);
             const shouldManageExpiry =
               liveRemote.expiryTimeMs > 0 ||
-              (row.is_live_protected === 0 &&
-                action.forceSingleLegCapSync === true &&
-                effectiveEndsMs > 0);
+              (action.forceSingleLegCapSync === true && effectiveEndsMs > 0);
 
             if (shouldManageTotal) {
+              const remaining2x = Math.max(
+                0,
+                totalQuota2x - row.cycle_used_2x_bytes,
+              );
               const targetTotal =
                 totalQuota2x === 0
                   ? 0
-                  : rawUsedOnLeg +
-                    Math.ceil(
-                      Math.max(0, totalQuota2x - row.cycle_used_2x_bytes) /
-                        node.billing_multiplier,
+                  : Math.round(
+                      rawUsedOnLeg * remoteFactor +
+                        Math.ceil(
+                          (remaining2x / node.billing_multiplier) * remoteFactor,
+                        ),
                     );
               if (targetTotal !== liveRemote.totalBytes) {
                 desiredTotalBytes = targetTotal;
+                desiredQuotaSync2x = {
+                  unlimited: totalQuota2x === 0,
+                  rawUsedBytes: rawUsedOnLeg,
+                  remaining2xBytes: remaining2x,
+                  nodeMultiplier: node.billing_multiplier,
+                };
               }
             }
             if (shouldManageExpiry) {
@@ -3130,6 +3200,9 @@ async function reconcileAccountRemoteCaps(
                 patch: {
                   ...(desiredTotalBytes !== undefined
                     ? { totalBytes: desiredTotalBytes }
+                    : {}),
+                  ...(desiredQuotaSync2x !== undefined
+                    ? { quotaSync2x: desiredQuotaSync2x }
                     : {}),
                   ...(desiredExpiryMs !== undefined
                     ? { expiryTimeMs: desiredExpiryMs }
@@ -3636,12 +3709,21 @@ export async function updateTrafficAccount(
   const note =
     patch.note === undefined ? row.note : patch.note?.trim() || null;
 
+  const userManuallyRenamed =
+    patch.displayName !== undefined &&
+    patch.displayName.trim() !== row.display_name.trim();
+  const finalDisplayName =
+    !userManuallyRenamed && standaloneEndsAt !== row.standalone_ends_at
+      ? refreshLegacyExpiryDisplayName(displayName, standaloneEndsAt)
+      : displayName;
+
   const quotaOrExpiryChanged =
     monthlyQuotaBytes !== row.monthly_quota_bytes ||
     standaloneEndsAt !== row.standalone_ends_at ||
     serviceId !== row.service_id ||
     grantId !== row.grant_id ||
-    isLiveProtected !== row.is_live_protected;
+    isLiveProtected !== row.is_live_protected ||
+    autoEnforce !== row.auto_enforce;
 
   const tx = options.database.transaction(() => {
     options.database
@@ -3661,7 +3743,7 @@ export async function updateTrafficAccount(
          WHERE id = ?`,
       )
       .run(
-        displayName,
+        finalDisplayName,
         serviceId,
         grantId,
         monthlyQuotaBytes,
@@ -3821,15 +3903,27 @@ export async function extendTrafficAccountExpiry(
   accountId: number,
   addDays: number,
   adminUserId: number,
+  extendOptions: { readonly resetCycle?: boolean } = {},
 ): Promise<TrafficAccountView> {
   if (!Number.isSafeInteger(addDays) || addDays < 1 || addDays > 1095) {
     throw new TrafficControlDomainError(400, "invalid_extend_days");
   }
-  const { row } = getTrafficAccountOrThrow(
+  const { row, bindings } = getTrafficAccountOrThrow(
     options.database,
     accountId,
     options.now,
   );
+  const resetCycle = extendOptions.resetCycle === true;
+  if (
+    resetCycle &&
+    bindings.some((b) => b.current_up_kbps >= LIVE_ACTIVE_UP_KBPS)
+  ) {
+    throw new TrafficControlDomainError(
+      409,
+      "reset_blocked_while_streaming",
+      "Account is actively live-streaming; uncheck traffic reset or wait until off-air",
+    );
+  }
   const now = resolveNow(options.now);
   const nowMs = now.getTime();
   const nowIso = now.toISOString();
@@ -3841,14 +3935,27 @@ export async function extendTrafficAccountExpiry(
       : nowMs;
   const newEndsAtMs = currentBaseMs + addDays * DAY_MS;
   const newEndsAtIso = new Date(newEndsAtMs).toISOString();
+  const nextDisplayName = refreshLegacyExpiryDisplayName(
+    row.display_name,
+    newEndsAtIso,
+  );
 
-  const totalQuota = row.monthly_quota_bytes + row.extra_quota_bytes;
-  const underQuota = totalQuota === 0 || row.cycle_used_2x_bytes < totalQuota;
+  const effectiveExtra = resetCycle ? 0 : row.extra_quota_bytes;
+  const effectiveUsed = resetCycle ? 0 : row.cycle_used_2x_bytes;
+  const totalQuota = row.monthly_quota_bytes + effectiveExtra;
+  const underQuota = totalQuota === 0 || effectiveUsed < totalQuota;
   const shouldRestoreActive =
     underQuota &&
     (row.status === "disabled_expired" ||
+      (resetCycle && row.status === "disabled_quota") ||
       (row.status === "pending_offair_disable" &&
-        row.pending_disable_reason === "expired"));
+        (row.pending_disable_reason === "expired" ||
+          (resetCycle && row.pending_disable_reason === "quota"))));
+
+  const nextCycleResetAt =
+    resetCycle && row.cycle_days > 0
+      ? new Date(nowMs + row.cycle_days * DAY_MS).toISOString()
+      : row.cycle_reset_at;
 
   const tx = options.database.transaction(() => {
     if (row.service_id !== null) {
@@ -3867,25 +3974,57 @@ export async function extendTrafficAccountExpiry(
         .run(newEndsAtIso, accountId);
     }
 
-    options.database
-      .prepare(
-        `UPDATE traffic_accounts
-         SET status = ?,
-             pending_disable_reason = ?,
-             alert_expiry_target = NULL,
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        shouldRestoreActive ? "active" : row.status,
-        shouldRestoreActive ? null : row.pending_disable_reason,
-        nowIso,
-        accountId,
-      );
+    if (resetCycle) {
+      options.database
+        .prepare(
+          `UPDATE traffic_accounts
+           SET display_name = ?,
+               cycle_used_2x_bytes = 0,
+               extra_quota_bytes = 0,
+               cycle_started_at = ?,
+               cycle_reset_at = ?,
+               alert_85_cycle = NULL,
+               alert_95_cycle = NULL,
+               alert_100_cycle = NULL,
+               alert_expiry_target = NULL,
+               status = ?,
+               pending_disable_reason = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextDisplayName,
+          nowIso,
+          nextCycleResetAt,
+          shouldRestoreActive ? "active" : row.status,
+          shouldRestoreActive ? null : row.pending_disable_reason,
+          nowIso,
+          accountId,
+        );
+    } else {
+      options.database
+        .prepare(
+          `UPDATE traffic_accounts
+           SET display_name = ?,
+               status = ?,
+               pending_disable_reason = ?,
+               alert_expiry_target = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextDisplayName,
+          shouldRestoreActive ? "active" : row.status,
+          shouldRestoreActive ? null : row.pending_disable_reason,
+          nowIso,
+          accountId,
+        );
+    }
   });
   tx();
 
   const syncResult = await reconcileAccountRemoteCaps(options, accountId, {
+    ...(resetCycle ? { resetTraffic: true } : {}),
     setEnabled: shouldRestoreActive ? true : undefined,
     forceSingleLegCapSync: row.is_live_protected === 0,
   });
@@ -3894,11 +4033,12 @@ export async function extendTrafficAccountExpiry(
     accountId,
     eventType: "expiry_extended",
     actorAdminId: adminUserId,
-    summary: `Extended ${row.account_key} expiry by +${addDays} days to ${newEndsAtIso.slice(0, 10)} (${expiry.expirySource})`,
+    summary: `Extended ${row.account_key} expiry by +${addDays} days to ${newEndsAtIso.slice(0, 10)} (${expiry.expirySource}${resetCycle ? ", cycle reset" : ""})`,
     details: {
       addDays,
       newEndsAt: newEndsAtIso,
       expirySource: expiry.expirySource,
+      resetCycle,
       restoredActive: shouldRestoreActive,
       syncedLegs: syncResult.syncedLegs,
       deferred: syncResult.deferred,
@@ -5069,13 +5209,31 @@ export async function addBindingToTrafficAccount(
     // multi-leg pooled or live-protected accounts set 0 on single node to prevent unilateral/10s premature cutoff!
     const willBeSingleOrdinaryLeg =
       existingBindings.length === 0 && acct.is_live_protected === 0;
+    let remoteFactor = 1;
+    if (
+      willBeSingleOrdinaryLeg &&
+      options.xuiClient.getPanelBillingFactor !== undefined
+    ) {
+      const probeEmail = remoteInbounds
+        .flatMap((i) => i.clients)
+        .find((c) => c.clientEmail.trim().length > 0)?.clientEmail;
+      try {
+        remoteFactor = await options.xuiClient.getPanelBillingFactor(
+          auth,
+          probeEmail,
+        );
+      } catch {
+        remoteFactor = 1;
+      }
+    }
     const expiry = computeEffectiveExpiry(acct);
     const totalQuota2x = acct.monthly_quota_bytes + acct.extra_quota_bytes;
     const initialRemoteTotalBytes =
       willBeSingleOrdinaryLeg && totalQuota2x > 0
         ? Math.ceil(
-            Math.max(0, totalQuota2x - acct.cycle_used_2x_bytes) /
-              node.billing_multiplier,
+            (Math.max(0, totalQuota2x - acct.cycle_used_2x_bytes) /
+              node.billing_multiplier) *
+              remoteFactor,
           )
         : 0;
     const initialRemoteExpiryMs =

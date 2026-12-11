@@ -3867,3 +3867,315 @@ test("3x-ui v3.4.1 json.RawMessage native object settings & streamSettings parse
     await new Promise<void>((resolve) => rawPanel.close(() => resolve()));
   }
 });
+
+test("3x-ui ClientRecord numeric id + billing.factor=2 panel syncs exact 2X single-leg cap/expiry in observe_only, refreshes legacy MM-DD display title, supports extend+resetCycle, and blocks observe_only auto remote reset", async () => {
+  let remoteUp = 10 * GiB;
+  let remoteDown = 20 * GiB;
+  let remoteTotalGB = 200 * GiB;
+  let remoteExpiryMs = Date.parse("2026-12-12T16:00:00.000Z"); // 2026-12-13 00:00 Asia/Shanghai
+  let remoteLimitIp = 3;
+  let remoteResetCount = 0;
+  const seenUpdates: Array<Record<string, unknown>> = [];
+
+  const strictPanel = createServer(async (req, res) => {
+    const readBody = async (): Promise<string> => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.from(ch as Uint8Array));
+      return Buffer.concat(chunks).toString("utf8");
+    };
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const p = url.pathname;
+    const send = (code: number, obj: unknown) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (req.method === "GET" && p === "/panel/api/inbounds/list") {
+      send(200, {
+        success: true,
+        obj: [
+          {
+            id: 11,
+            port: 10006,
+            protocol: "vless",
+            remark: "演示单线 · 非报价",
+            enable: true,
+            settings: JSON.stringify({
+              clients: [
+                {
+                  id: "11111111-2222-4333-8444-555555555555",
+                  email: "12-13到期",
+                  flow: "xtls-rprx-vision",
+                  subId: "demosub10006",
+                  comment: "演示月付 · 非报价",
+                  limitIp: remoteLimitIp,
+                  totalGB: remoteTotalGB,
+                  expiryTime: remoteExpiryMs,
+                  enable: true,
+                  reset: 0,
+                },
+              ],
+            }),
+            streamSettings: JSON.stringify({ network: "tcp", security: "none" }),
+            clientStats: [
+              {
+                id: 11,
+                inboundId: 11,
+                enable: true,
+                email: "12-13到期",
+                up: remoteUp,
+                down: remoteDown,
+                total: remoteTotalGB,
+                expiryTime: remoteExpiryMs,
+                reset: 0,
+              },
+            ],
+          },
+        ],
+      });
+      return;
+    }
+
+    if (req.method === "GET" && p.startsWith("/panel/api/clients/get/")) {
+      send(200, {
+        success: true,
+        obj: {
+          billing: {
+            factor: 2,
+            up: remoteUp * 2,
+            down: remoteDown * 2,
+            used: (remoteUp + remoteDown) * 2,
+            remaining: Math.max(0, remoteTotalGB - (remoteUp + remoteDown) * 2),
+          },
+          client: {
+            id: 11, // Numeric SQLite row ID in ClientRecord (would fail Go model.Client string unmarshal if echoed as number!)
+            email: "12-13到期",
+            subId: "demosub10006",
+            uuid: "11111111-2222-4333-8444-555555555555",
+            password: "",
+            auth: "",
+            flow: "xtls-rprx-vision",
+            security: "auto",
+            limitIp: remoteLimitIp,
+            totalGB: remoteTotalGB,
+            expiryTime: remoteExpiryMs,
+            enable: true,
+            tgId: 0,
+            group: "",
+            comment: "演示月付 · 非报价",
+            reset: 0,
+            createdAt: 1780000000000,
+            updatedAt: 1790000000000,
+            reverse: null,
+          },
+          inboundIds: [11],
+          usedTraffic: remoteUp + remoteDown,
+        },
+      });
+      return;
+    }
+
+    if (req.method === "POST" && p.startsWith("/panel/api/clients/update/")) {
+      const body = JSON.parse(await readBody()) as Record<string, unknown>;
+      // Mimic Go's strict `ShouldBindJSON(&model.Client)` + `UpdateByEmailJSON`
+      if (typeof body.id === "number") {
+        send(200, {
+          success: false,
+          msg: "Something went wrong (json: cannot unmarshal number into Go struct field Client.id of type string)",
+        });
+        return;
+      }
+      if (typeof body.email !== "string" || body.email.trim() === "") {
+        send(200, {
+          success: false,
+          msg: "Something went wrong (client email is required\n)",
+        });
+        return;
+      }
+      seenUpdates.push(body);
+      if (typeof body.totalGB === "number") remoteTotalGB = body.totalGB;
+      if (typeof body.expiryTime === "number") remoteExpiryMs = body.expiryTime;
+      if (typeof body.limitIp === "number") remoteLimitIp = body.limitIp;
+      send(200, { success: true });
+      return;
+    }
+
+    if (
+      req.method === "POST" &&
+      (p.startsWith("/panel/api/clients/resetTraffic/") ||
+        p === "/panel/api/clients/bulkResetTraffic")
+    ) {
+      remoteResetCount += 1;
+      remoteUp = 0;
+      remoteDown = 0;
+      send(200, { success: true });
+      return;
+    }
+
+    send(404, { success: false });
+  });
+
+  await new Promise<void>((resolve) => strictPanel.listen(0, "127.0.0.1", () => resolve()));
+  const port = (strictPanel.address() as AddressInfo).port;
+  let nowMs = Date.parse("2026-12-11T00:00:00.000Z");
+
+  try {
+    await withAuthenticationDatabase(async (database) => {
+      const adminId = insertAuthenticationUser(database, {
+        email: "admin-bf2@demo.local",
+        passwordHash: "synthetic",
+        role: "admin",
+        status: "active",
+      });
+      const adminSession = insertWebSession(database, adminId);
+      database
+        .prepare(
+          "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = '2027-12-31T00:00:00.000Z'",
+        )
+        .run(new Date(nowMs).toISOString(), new Date(nowMs).toISOString());
+
+      const xuiClient = new HttpXuiClient({ allowLocalLoopback: true });
+      const app = buildApp({
+        trafficAdmin: {
+          database,
+          tokenHmacKeyring: TOKEN_KEYRING,
+          encKeyring: DELIVERY_KEYRING,
+          csrfSigningKey: CSRF_KEY,
+          xuiClient,
+          publicWebOrigin: "https://console.demo.invalid",
+          allowLocalLoopback: true,
+          now: () => new Date(nowMs),
+        },
+      });
+      const headers = {
+        cookie: adminSession.cookie,
+        "x-csrf-token": adminSession.csrfToken,
+      };
+
+      const nodeRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/nodes",
+        headers,
+        payload: {
+          code: "relay-bf",
+          label: "演示 2X 面板 · 非报价",
+          baseUrl: `http://127.0.0.1:${port}`,
+          apiToken: "tok_bf2_demo",
+          billingMultiplier: 2,
+        },
+      });
+      assert.equal(nodeRes.statusCode, 201);
+      const nodeId = (nodeRes.json() as { node: { id: number } }).node.id;
+
+      // 1. Scan recognizes panel billing.factor=2 (200 GiB stays 200 GiB, not 400 GiB) and reset=0 -> suggestedCycleDays=0
+      const scanRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/scan-import",
+        headers,
+      });
+      assert.equal(scanRes.statusCode, 200);
+      const cand = (
+        scanRes.json() as {
+          candidates: Array<{
+            suggestedQuota2xBytes: number;
+            suggestedCycleDays: number;
+          }>;
+        }
+      ).candidates[0]!;
+      assert.equal(cand.suggestedQuota2xBytes, 200 * GiB);
+      assert.equal(cand.suggestedCycleDays, 0);
+
+      // 2. Import single-leg ordinary account (isLiveProtected=false, matching scan suggestion for primary role) with legacy `· 12-13到期` title
+      const importRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/import",
+        headers,
+        payload: {
+          groups: [
+            {
+              accountKey: "relay-bf-10006-12-13exp",
+              displayName: "relay-bf:10006 · 12-13到期",
+              monthlyQuotaBytes: 200 * GiB,
+              cycleDays: 0,
+              standaloneEndsAt: "2026-12-12T16:00:00.000Z",
+              isLiveProtected: false,
+              importCurrentUsage: true,
+              bindings: [{ nodeId, clientEmail: "12-13到期", role: "primary" }],
+            },
+          ],
+        },
+      });
+      assert.equal(importRes.statusCode, 201);
+      const acctId = (
+        importRes.json() as { accounts: Array<{ id: number }> }
+      ).accounts[0]!.id;
+
+      // 3. Extend +30d WITHOUT resetCycle: syncs new expiry to 3x-ui, keeps totalGB=200 GiB & limitIp=3, omits flow, updates title to 01-12到期
+      const extRes = await app.inject({
+        method: "POST",
+        url: `/api/admin/traffic/accounts/${acctId}/extend-expiry`,
+        headers,
+        payload: { addDays: 30 },
+      });
+      assert.equal(extRes.statusCode, 200);
+      const extAcct = (
+        extRes.json() as {
+          account: {
+            displayName: string;
+            pendingRemoteQuotaSync: boolean;
+            cycleUsed2xBytes: number;
+          };
+        }
+      ).account;
+      assert.equal(extAcct.displayName, "relay-bf:10006 · 01-12到期");
+      assert.equal(extAcct.pendingRemoteQuotaSync, false);
+      assert.equal(extAcct.cycleUsed2xBytes, 60 * GiB);
+      assert.equal(seenUpdates.length, 1);
+      assert.equal(seenUpdates[0]!.id, "11111111-2222-4333-8444-555555555555");
+      assert.equal("flow" in seenUpdates[0]!, false);
+      assert.equal(remoteLimitIp, 3);
+      assert.equal(remoteTotalGB, 200 * GiB);
+      assert.equal(remoteExpiryMs, Date.parse("2027-01-11T16:00:00.000Z"));
+      assert.equal(remoteResetCount, 0);
+
+      // 4. With cycleDays=0 (matching 3x-ui reset=0), 31-day poller tick MUST NOT wipe local or remote 3x-ui traffic
+      nowMs += 31 * 24 * 60 * 60 * 1_000;
+      database
+        .prepare("UPDATE sessions SET last_seen_at = ?")
+        .run(new Date(nowMs).toISOString());
+      const pollRes = await app.inject({
+        method: "POST",
+        url: "/api/admin/traffic/poll-now",
+        headers,
+      });
+      assert.equal(pollRes.statusCode, 200);
+      assert.equal(remoteResetCount, 0);
+      assert.equal(remoteUp, 10 * GiB);
+
+      // 5. Explicit admin extend-expiry WITH resetCycle=true zeroes both local and remote 3x-ui traffic
+      const extResetRes = await app.inject({
+        method: "POST",
+        url: `/api/admin/traffic/accounts/${acctId}/extend-expiry`,
+        headers,
+        payload: { addDays: 30, resetCycle: true },
+      });
+      assert.equal(extResetRes.statusCode, 200);
+      const resetAcct = (
+        extResetRes.json() as {
+          account: {
+            displayName: string;
+            cycleUsed2xBytes: number;
+            pendingRemoteQuotaSync: boolean;
+          };
+        }
+      ).account;
+      assert.equal(resetAcct.cycleUsed2xBytes, 0);
+      assert.equal(resetAcct.pendingRemoteQuotaSync, false);
+      assert.equal(remoteResetCount, 1);
+      assert.equal(remoteUp, 0);
+      assert.equal(remoteTotalGB, 200 * GiB);
+    });
+  } finally {
+    await new Promise<void>((resolve) => strictPanel.close(() => resolve()));
+  }
+});

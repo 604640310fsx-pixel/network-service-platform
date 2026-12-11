@@ -260,6 +260,7 @@ export interface AdminScanCandidate {
   readonly rawDown: number;
   readonly currentUsed2xBytes: number;
   readonly suggestedQuota2xBytes: number;
+  readonly suggestedCycleDays?: number;
   readonly suggestedEndsAt: string | null;
   readonly suggestedAccountKey: string;
   readonly suggestedDisplayName: string;
@@ -404,6 +405,7 @@ export function groupSelectedCandidatesForImport(
       accountKey: string;
       displayName: string;
       monthlyQuotaBytes: number;
+      cycleDays: number;
       standaloneEndsAt: string | null;
       isLiveProtected: boolean;
       bindings: Array<{
@@ -424,6 +426,13 @@ export function groupSelectedCandidatesForImport(
       Number.isFinite(quotaGiBNum) && quotaGiBNum > 0
         ? gibToBytes(quotaGiBNum)
         : 0;
+    const candCycleDays =
+      cand.suggestedCycleDays !== undefined &&
+      Number.isSafeInteger(cand.suggestedCycleDays) &&
+      cand.suggestedCycleDays >= 0 &&
+      cand.suggestedCycleDays <= 366
+        ? cand.suggestedCycleDays
+        : 30;
 
     const existing = byKey.get(normalizedKey);
     if (existing === undefined) {
@@ -431,6 +440,7 @@ export function groupSelectedCandidatesForImport(
         accountKey: normalizedKey,
         displayName: draft.displayName.trim() || normalizedKey,
         monthlyQuotaBytes: quotaBytes,
+        cycleDays: candCycleDays,
         standaloneEndsAt: cand.suggestedEndsAt,
         isLiveProtected: draft.isLiveProtected,
         bindings: [
@@ -446,6 +456,9 @@ export function groupSelectedCandidatesForImport(
         existing.monthlyQuotaBytes,
         quotaBytes,
       );
+      if (candCycleDays > 0 && existing.cycleDays === 0) {
+        existing.cycleDays = candCycleDays;
+      }
       if (cand.suggestedEndsAt !== null) {
         if (
           existing.standaloneEndsAt === null ||
@@ -469,7 +482,7 @@ export function groupSelectedCandidatesForImport(
     accountKey: g.accountKey,
     displayName: g.displayName,
     monthlyQuotaBytes: g.monthlyQuotaBytes,
-    cycleDays: 30,
+    cycleDays: g.cycleDays,
     standaloneEndsAt: g.standaloneEndsAt,
     isLiveProtected: g.isLiveProtected,
     importCurrentUsage,
@@ -761,11 +774,14 @@ export async function extendAdminTrafficAccountExpiry(
   csrfToken: string,
   accountId: number,
   addDays: number,
+  options?: { readonly resetCycle?: boolean },
 ): Promise<{ readonly account: AdminTrafficAccount }> {
+  const payload =
+    options?.resetCycle === true ? { addDays, resetCycle: true } : { addDays };
   return requestJson(`/api/admin/traffic/accounts/${accountId}/extend-expiry`, {
     method: "POST",
     headers: csrfHeaders(csrfToken),
-    body: JSON.stringify({ addDays }),
+    body: JSON.stringify(payload),
   });
 }
 
