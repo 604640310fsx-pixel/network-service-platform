@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -327,52 +328,96 @@ function buildEndpointUrl(base: URL, relativePath: string): URL {
 interface RawHttpJsonResult {
   readonly status: number;
   readonly json: Record<string, unknown>;
+  readonly setCookies?: readonly string[];
 }
 
-async function sendJsonRequest(
+const XUI_COOKIE_SESSION_TTL_MS = 20 * 60 * 1000;
+const xuiCookieSessionCache = new Map<
+  string,
+  { readonly cookie: string; readonly expiresAtMs: number }
+>();
+
+function parseCookieLoginCredentials(
+  apiToken: string | undefined,
+): { readonly username: string; readonly password: string } | null {
+  if (apiToken === undefined) return null;
+  const trimmed = apiToken.trim();
+  const body = trimmed.toLowerCase().startsWith("cookie-login:")
+    ? trimmed.slice("cookie-login:".length)
+    : trimmed.includes(":")
+      ? trimmed
+      : "";
+  if (body.length === 0) return null;
+  const colonIdx = body.indexOf(":");
+  if (colonIdx <= 0 || colonIdx >= body.length - 1) return null;
+  const username = body.slice(0, colonIdx).trim();
+  const password = body.slice(colonIdx + 1).trim();
+  if (username.length === 0 || password.length === 0) return null;
+  return { username, password };
+}
+
+function derivePanelLoginUrl(targetUrl: URL): URL {
+  const loginUrl = new URL(targetUrl.toString());
+  const panelIdx = loginUrl.pathname.indexOf("/panel/");
+  const basePath =
+    panelIdx >= 0
+      ? loginUrl.pathname.slice(0, panelIdx)
+      : loginUrl.pathname.replace(/\/+$/, "");
+  loginUrl.pathname = `${basePath}/login`;
+  loginUrl.search = "";
+  loginUrl.hash = "";
+  return loginUrl;
+}
+
+function encodeRequestPayload(
+  body: unknown,
+  mode: "json" | "form",
+): Buffer | null {
+  if (body === undefined) return null;
+  if (
+    mode === "form" &&
+    typeof body === "object" &&
+    body !== null &&
+    !Array.isArray(body)
+  ) {
+    const formParams = new URLSearchParams();
+    for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
+      if (v !== undefined && v !== null) {
+        formParams.set(k, typeof v === "string" ? v : JSON.stringify(v));
+      }
+    }
+    return Buffer.from(formParams.toString(), "utf8");
+  }
+  return Buffer.from(JSON.stringify(body), "utf8");
+}
+
+function executeSingleHttpJsonRequest(
   url: URL,
   options: {
     readonly method: "GET" | "POST";
-    readonly apiToken?: string;
-    readonly body?: unknown;
-    readonly contentType?: "json" | "form";
+    readonly authHeader?: {
+      readonly name: "Authorization" | "Cookie";
+      readonly value: string;
+    };
+    readonly payload: Buffer | null;
+    readonly mode: "json" | "form";
     readonly allowLocalLoopback: boolean;
     readonly timeoutMs: number;
   },
 ): Promise<RawHttpJsonResult> {
-  const mode = options.contentType ?? "json";
-  let payload: Buffer | null = null;
-  if (options.body !== undefined) {
-    if (
-      mode === "form" &&
-      typeof options.body === "object" &&
-      options.body !== null &&
-      !Array.isArray(options.body)
-    ) {
-      const formParams = new URLSearchParams();
-      for (const [k, v] of Object.entries(options.body as Record<string, unknown>)) {
-        if (v !== undefined && v !== null) {
-          formParams.set(k, typeof v === "string" ? v : JSON.stringify(v));
-        }
-      }
-      payload = Buffer.from(formParams.toString(), "utf8");
-    } else {
-      payload = Buffer.from(JSON.stringify(options.body), "utf8");
-    }
-  }
   const headers: Record<string, string> = {
     Accept: "application/json",
     "User-Agent": "nsp-traffic-controller/1.0",
   };
-  if (options.apiToken !== undefined) {
-    headers.Authorization = `Bearer ${options.apiToken}`;
+  if (options.authHeader !== undefined) {
+    headers[options.authHeader.name] = options.authHeader.value;
   }
-  if (payload !== null) {
+  if (options.payload !== null) {
     headers["Content-Type"] =
-      mode === "form"
+      options.mode === "form"
         ? "application/x-www-form-urlencoded; charset=UTF-8"
         : "application/json";
-    headers["Content-Length"] = String(payload.byteLength);
+    headers["Content-Length"] = String(options.payload.byteLength);
   }
 
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
@@ -389,6 +434,12 @@ async function sendJsonRequest(
 
     req.once("response", (res: IncomingMessage) => {
       const status = res.statusCode ?? 0;
+      const rawSetCookies = res.headers["set-cookie"];
+      const setCookies = Array.isArray(rawSetCookies)
+        ? rawSetCookies
+            .map((entry) => entry.split(";", 1)[0]?.trim() ?? "")
+            .filter((entry) => entry.length > 0 && entry.includes("="))
+        : [];
       if (status >= 300 && status < 400) {
         res.destroy();
         reject(
@@ -438,7 +489,11 @@ async function sendJsonRequest(
           );
           return;
         }
-        resolve({ status, json: parsed as Record<string, unknown> });
+        resolve({
+          status,
+          json: parsed as Record<string, unknown>,
+          setCookies,
+        });
       });
     });
 
@@ -450,11 +505,139 @@ async function sendJsonRequest(
       reject(new XuiClientError("network_error", err.message));
     });
 
-    if (payload !== null) {
-      req.write(payload);
+    if (options.payload !== null) {
+      req.write(options.payload);
     }
     req.end();
   });
+}
+
+async function acquirePanelSessionCookie(
+  targetUrl: URL,
+  creds: { readonly username: string; readonly password: string },
+  cacheKey: string,
+  allowLocalLoopback: boolean,
+  timeoutMs: number,
+): Promise<string> {
+  const loginUrl = derivePanelLoginUrl(targetUrl);
+  const loginPayload = encodeRequestPayload(
+    { username: creds.username, password: creds.password },
+    "form",
+  );
+  const loginRes = await executeSingleHttpJsonRequest(loginUrl, {
+    method: "POST",
+    payload: loginPayload,
+    mode: "form",
+    allowLocalLoopback,
+    timeoutMs,
+  });
+  const cookieStr = (loginRes.setCookies ?? []).join("; ");
+  if (
+    loginRes.status < 200 ||
+    loginRes.status >= 300 ||
+    loginRes.json.success === false ||
+    cookieStr.length === 0
+  ) {
+    throw new XuiClientError(
+      "unauthorized",
+      "3x-ui rejected panel login credentials",
+    );
+  }
+  if (xuiCookieSessionCache.size >= 256) {
+    xuiCookieSessionCache.clear();
+  }
+  xuiCookieSessionCache.set(cacheKey, {
+    cookie: cookieStr,
+    expiresAtMs: Date.now() + XUI_COOKIE_SESSION_TTL_MS,
+  });
+  return cookieStr;
+}
+
+async function sendJsonRequest(
+  url: URL,
+  options: {
+    readonly method: "GET" | "POST";
+    readonly apiToken?: string;
+    readonly body?: unknown;
+    readonly contentType?: "json" | "form";
+    readonly allowLocalLoopback: boolean;
+    readonly timeoutMs: number;
+  },
+): Promise<RawHttpJsonResult> {
+  const mode = options.contentType ?? "json";
+  const payload = encodeRequestPayload(options.body, mode);
+  const cookieCreds = parseCookieLoginCredentials(options.apiToken);
+
+  if (cookieCreds === null) {
+    return executeSingleHttpJsonRequest(url, {
+      method: options.method,
+      ...(options.apiToken !== undefined
+        ? {
+            authHeader: {
+              name: "Authorization",
+              value: `Bearer ${options.apiToken}`,
+            },
+          }
+        : {}),
+      payload,
+      mode,
+      allowLocalLoopback: options.allowLocalLoopback,
+      timeoutMs: options.timeoutMs,
+    });
+  }
+
+  const loginScopeUrl = derivePanelLoginUrl(url).toString();
+  const credDigest = createHash("sha256")
+    .update(options.apiToken ?? "")
+    .digest("hex");
+  const cacheKey = `${loginScopeUrl}|${credDigest}`;
+  const nowMs = Date.now();
+  const cached = xuiCookieSessionCache.get(cacheKey);
+  let sessionCookie =
+    cached !== undefined && cached.expiresAtMs > nowMs
+      ? cached.cookie
+      : await acquirePanelSessionCookie(
+          url,
+          cookieCreds,
+          cacheKey,
+          options.allowLocalLoopback,
+          options.timeoutMs,
+        );
+
+  try {
+    return await executeSingleHttpJsonRequest(url, {
+      method: options.method,
+      authHeader: { name: "Cookie", value: sessionCookie },
+      payload,
+      mode,
+      allowLocalLoopback: options.allowLocalLoopback,
+      timeoutMs: options.timeoutMs,
+    });
+  } catch (err) {
+    if (
+      cached !== undefined &&
+      err instanceof XuiClientError &&
+      (err.code === "unauthorized" || err.code === "upstream_error")
+    ) {
+      xuiCookieSessionCache.delete(cacheKey);
+      sessionCookie = await acquirePanelSessionCookie(
+        url,
+        cookieCreds,
+        cacheKey,
+        options.allowLocalLoopback,
+        options.timeoutMs,
+      );
+      return executeSingleHttpJsonRequest(url, {
+        method: options.method,
+        authHeader: { name: "Cookie", value: sessionCookie },
+        payload,
+        mode,
+        allowLocalLoopback: options.allowLocalLoopback,
+        timeoutMs: options.timeoutMs,
+      });
+    }
+    throw err;
+  }
 }
 
 function nonNegativeSafeInt(value: unknown): number {
@@ -695,7 +878,42 @@ function stripPortFromEndpoint(endpoint: string): string {
   return trimmed;
 }
 
-function extractOutboundTargetHost(outbound: Record<string, unknown>, tag: string): string {
+function extractProxyEndpointFromSettings(
+  settings: Record<string, unknown> | null,
+): { readonly address: string; readonly port: number | null } | null {
+  if (settings === null) return null;
+  for (const listKey of ["vnext", "servers"] as const) {
+    const arr = settings[listKey];
+    if (Array.isArray(arr) && arr.length > 0) {
+      const first = arr[0];
+      if (
+        typeof first === "object" &&
+        first !== null &&
+        typeof (first as Record<string, unknown>).address === "string"
+      ) {
+        const addr = ((first as Record<string, unknown>).address as string).trim();
+        if (addr.length > 0) {
+          const rawPort = (first as Record<string, unknown>).port;
+          const port =
+            typeof rawPort === "number" &&
+            Number.isSafeInteger(rawPort) &&
+            rawPort >= 1 &&
+            rawPort <= 65535
+              ? rawPort
+              : null;
+          return { address: addr, port };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractOutboundTargetHost(
+  outbound: Record<string, unknown>,
+  tag: string,
+  multiPortProxyAddrs?: ReadonlySet<string>,
+): string {
   const settings =
     typeof outbound.settings === "object" &&
     outbound.settings !== null &&
@@ -708,19 +926,16 @@ function extractOutboundTargetHost(outbound: Record<string, unknown>, tag: strin
       const host = stripPortFromEndpoint(settings.redirect);
       if (host.length > 0) return host;
     }
-    if (Array.isArray(settings.vnext) && settings.vnext.length > 0) {
-      const first = settings.vnext[0];
-      if (typeof first === "object" && first !== null && typeof (first as Record<string, unknown>).address === "string") {
-        const addr = ((first as Record<string, unknown>).address as string).trim();
-        if (addr.length > 0) return addr;
+    const proxyEp = extractProxyEndpointFromSettings(settings);
+    if (proxyEp !== null) {
+      if (
+        proxyEp.port !== null &&
+        multiPortProxyAddrs !== undefined &&
+        multiPortProxyAddrs.has(proxyEp.address.toLowerCase())
+      ) {
+        return `${proxyEp.address}:${proxyEp.port}`;
       }
-    }
-    if (Array.isArray(settings.servers) && settings.servers.length > 0) {
-      const first = settings.servers[0];
-      if (typeof first === "object" && first !== null && typeof (first as Record<string, unknown>).address === "string") {
-        const addr = ((first as Record<string, unknown>).address as string).trim();
-        if (addr.length > 0) return addr;
-      }
+      return proxyEp.address;
     }
     if (Array.isArray(settings.peers) && settings.peers.length > 0) {
       const first = settings.peers[0];
@@ -746,6 +961,32 @@ interface ClassifiedOutbounds {
 
 function classifyXrayOutbounds(outboundsRaw: unknown): ClassifiedOutbounds {
   const outbounds = Array.isArray(outboundsRaw) ? outboundsRaw : [];
+  const portsByProxyAddr = new Map<string, Set<number>>();
+  for (const entry of outbounds) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const ob = entry as Record<string, unknown>;
+    const settings =
+      typeof ob.settings === "object" && ob.settings !== null && !Array.isArray(ob.settings)
+        ? (ob.settings as Record<string, unknown>)
+        : null;
+    const proxyEp = extractProxyEndpointFromSettings(settings);
+    if (proxyEp !== null && proxyEp.port !== null) {
+      const key = proxyEp.address.toLowerCase();
+      let set = portsByProxyAddr.get(key);
+      if (set === undefined) {
+        set = new Set<number>();
+        portsByProxyAddr.set(key, set);
+      }
+      set.add(proxyEp.port);
+    }
+  }
+  const multiPortProxyAddrs = new Set<string>();
+  for (const [addrKey, portSet] of portsByProxyAddr.entries()) {
+    if (portSet.size >= 2) {
+      multiPortProxyAddrs.add(addrKey);
+    }
+  }
+
   const blackholeTagsLower = new Set<string>();
   const directTagsLower = new Set<string>();
   const exitKeyByTagLower = new Map<string, string>();
@@ -804,7 +1045,7 @@ function classifyXrayOutbounds(outboundsRaw: unknown): ClassifiedOutbounds {
       continue;
     }
 
-    const targetHost = extractOutboundTargetHost(ob, tag);
+    const targetHost = extractOutboundTargetHost(ob, tag, multiPortProxyAddrs);
     const exitKey = (targetHost.length > 0 ? targetHost : tag).toLowerCase();
     let group = mutableGroups.get(exitKey);
     if (group === undefined) {
@@ -1831,6 +2072,15 @@ export class HttpXuiClient implements XuiClient {
     if (response.status === 404 || response.status === 405) {
       response = await sendJsonRequest(url, {
         method: "GET",
+        apiToken: auth.apiToken,
+        allowLocalLoopback: this.allowLocalLoopback,
+        timeoutMs: this.timeoutMs,
+      });
+    }
+    if (response.status === 404) {
+      const legacyUrl = buildEndpointUrl(base, "/panel/xray/");
+      response = await sendJsonRequest(legacyUrl, {
+        method: "POST",
         apiToken: auth.apiToken,
         allowLocalLoopback: this.allowLocalLoopback,
         timeoutMs: this.timeoutMs,

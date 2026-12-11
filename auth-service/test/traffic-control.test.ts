@@ -9,6 +9,7 @@ import {
   calibrateDeadShareLinkHosts,
   HttpXuiClient,
   normalizeXuiBaseUrl,
+  parseXrayResidentialTopology,
 } from "../src/traffic/xui-client.js";
 import { insertAuthenticationUser, withAuthenticationDatabase } from "./auth/helpers.js";
 import {
@@ -4177,5 +4178,216 @@ test("3x-ui ClientRecord numeric id + billing.factor=2 panel syncs exact 2X sing
     });
   } finally {
     await new Promise<void>((resolve) => strictPanel.close(() => resolve()));
+  }
+});
+
+test("legacy x-ui v2.x session-cookie auth & multi-port Socks residential exit discrimination", async () => {
+  let activeSessionToken = "sess-v2-0001";
+  let loginCount = 0;
+
+  const legacyPanel = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const url = req.url ?? "";
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && url === "/legacy-base/login") {
+        loginCount += 1;
+        const params = new URLSearchParams(rawBody);
+        if (
+          params.get("username") === "demo_admin" &&
+          params.get("password") === "demo_pass_v2"
+        ) {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Set-Cookie": `3x-ui=${activeSessionToken}; Path=/; HttpOnly`,
+          });
+          res.end(JSON.stringify({ success: true, msg: "ok" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: false, msg: "invalid credentials" }));
+        return;
+      }
+
+      const cookieHdr = String(req.headers.cookie ?? "");
+      if (!cookieHdr.includes(`3x-ui=${activeSessionToken}`)) {
+        res.writeHead(302, { Location: "/legacy-base/login" });
+        res.end();
+        return;
+      }
+
+      if (req.method === "GET" && url === "/legacy-base/panel/api/inbounds/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            success: true,
+            obj: [
+              {
+                id: 7,
+                port: 10007,
+                protocol: "vless",
+                remark: "演示新加坡A · 非报价",
+                enable: true,
+                settings: JSON.stringify({
+                  clients: [
+                    {
+                      id: "22222222-2222-4222-8222-222222222221",
+                      email: "demo-sg-a",
+                      subId: "demosga01",
+                      enable: true,
+                      totalGB: 200 * GiB,
+                      expiryTime: 0,
+                    },
+                  ],
+                }),
+                clientStats: [
+                  {
+                    email: "demo-sg-a",
+                    enable: true,
+                    up: 1 * GiB,
+                    down: 2 * GiB,
+                    total: 200 * GiB,
+                    expiryTime: 0,
+                    reset: 0,
+                  },
+                ],
+              },
+              {
+                id: 11,
+                port: 10011,
+                protocol: "vless",
+                remark: "演示新加坡B · 非报价",
+                enable: true,
+                settings: JSON.stringify({
+                  clients: [
+                    {
+                      id: "22222222-2222-4222-8222-222222222222",
+                      email: "demo-sg-b",
+                      subId: "demosgb02",
+                      enable: true,
+                      totalGB: 0,
+                      expiryTime: 0,
+                    },
+                  ],
+                }),
+                clientStats: [
+                  {
+                    email: "demo-sg-b",
+                    enable: true,
+                    up: 3 * GiB,
+                    down: 4 * GiB,
+                    total: 0,
+                    expiryTime: 0,
+                    reset: 0,
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url === "/legacy-base/panel/xray/") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            success: true,
+            obj: JSON.stringify({
+              xraySetting: {
+                outbounds: [
+                  { tag: "direct", protocol: "freedom" },
+                  {
+                    tag: "residential-7",
+                    protocol: "socks",
+                    settings: { servers: [{ address: "203.0.113.10", port: 6001 }] },
+                  },
+                  {
+                    tag: "residential-11",
+                    protocol: "socks",
+                    settings: { servers: [{ address: "203.0.113.10", port: 6002 }] },
+                  },
+                  {
+                    tag: "residential-8",
+                    protocol: "socks",
+                    settings: { servers: [{ address: "198.51.100.55", port: 6001 }] },
+                  },
+                  { tag: "blocked", protocol: "blackhole" },
+                ],
+                routing: {
+                  rules: [
+                    {
+                      type: "field",
+                      inboundTag: ["inbound-10007"],
+                      outboundTag: "residential-7",
+                    },
+                    {
+                      type: "field",
+                      inboundTag: ["inbound-10011"],
+                      outboundTag: "residential-11",
+                    },
+                    {
+                      type: "field",
+                      inboundTag: ["inbound-10008"],
+                      outboundTag: "residential-8",
+                    },
+                  ],
+                },
+              },
+            }),
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: false, msg: "not found" }));
+    });
+  });
+
+  await new Promise<void>((resolve) =>
+    legacyPanel.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const panelPort = (legacyPanel.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${panelPort}/legacy-base`;
+
+  try {
+    const client = new HttpXuiClient({ allowLocalLoopback: true });
+    const auth = { baseUrl, apiToken: "demo_admin:demo_pass_v2" };
+
+    const inbounds1 = await client.listInbounds(auth);
+    assert.equal(inbounds1.length, 2);
+    assert.equal(loginCount, 1);
+
+    // Cached cookie reused without re-login
+    const tmpl = await client.getXrayTemplate!(auth);
+    assert.ok(tmpl !== null);
+    assert.equal(loginCount, 1);
+
+    // Multi-port Socks gateway keeps distinct :6001 vs :6002 exitKeys, while single-port stays bare IP
+    const topo = parseXrayResidentialTopology(tmpl.xraySettingJson);
+    const exitKeys = topo.exitGroups.map((g) => g.exitKey);
+    assert.deepEqual(exitKeys, [
+      "203.0.113.10:6001",
+      "203.0.113.10:6002",
+      "198.51.100.55",
+    ]);
+    assert.equal(
+      topo.resolveClient({ inboundPort: 10007, clientEmail: "demo-sg-a" }).exitGroupKey,
+      "203.0.113.10:6001",
+    );
+    assert.equal(
+      topo.resolveClient({ inboundPort: 10011, clientEmail: "demo-sg-b" }).exitGroupKey,
+      "203.0.113.10:6002",
+    );
+
+    // Server rotates session -> client automatically re-authenticates and succeeds
+    activeSessionToken = "sess-v2-0002";
+    const inbounds2 = await client.listInbounds(auth);
+    assert.equal(inbounds2.length, 2);
+    assert.equal(loginCount, 2);
+  } finally {
+    await new Promise<void>((resolve) => legacyPanel.close(() => resolve()));
   }
 });
