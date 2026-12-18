@@ -1274,7 +1274,7 @@ function renderSection57AlertFiles(
         "start_service() {",
         `    local secret_file="\${NSP_ALERT_SECRET_FILE:-${secretFile}}"`,
         '    local auth_file="${NSP_ALERT_AUTH_FILE:-/.nsp-standard-state/alert.authorized}"',
-        '    [ "${NSP_ALERT_ENABLED:-0}" = "1" ] || return 0',
+        '    [ "${NSP_ALERT_ENABLED:-1}" = "1" ] || return 0',
         '    [ -f "$auth_file" ] && [ ! -L "$auth_file" ] && [ "$(tr -d \'\\r\\n\' < "$auth_file" 2>/dev/null)" = "NSP_ALERT_AUTHORIZED=1" ] || return 0',
         '    [ -f "$secret_file" ] && [ ! -L "$secret_file" ] || return 0',
       ].join("\n"),
@@ -2039,7 +2039,7 @@ function renderSection510ObservabilityFiles(
     [
       "start_service() {",
       '    local auth_file="${NSP_RECORDER_AUTH_FILE:-/.nsp-standard-state/recorder.authorized}"',
-      '    [ "${NSP_LIVE_REC_ENABLED:-0}" = "1" ] || return 0',
+      '    [ "${NSP_LIVE_REC_ENABLED:-1}" = "1" ] || return 0',
       '    [ -f "$auth_file" ] && [ ! -L "$auth_file" ] && [ "$(tr -d \'\\r\\n\' < "$auth_file" 2>/dev/null)" = "NSP_RECORDER_AUTHORIZED=1" ] || return 0',
     ].join("\n"),
   );
