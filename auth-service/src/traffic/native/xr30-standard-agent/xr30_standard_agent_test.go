@@ -2831,7 +2831,7 @@ func TestTenantFeatureAuthorizationsRealScriptsReadbackAndRollback(t *testing.T)
 	if err != nil {
 		t.Fatalf("read xr30-live-rec-readonly.sh: %v", err)
 	}
-	if sha256Hex(idleSpeedBytes) != "f03293ee788902053f107a8ef225020b40834e3395cd226dc8030f4b9f99830e" ||
+	if sha256Hex(idleSpeedBytes) != "2d6677181e261ec673df64eab05d437c84e9f451726192dfcae6412b41781939" ||
 		sha256Hex(liveRecRoBytes) != "b0bf1ed90779ea1c56c796a2a92f06f8e2c3178c39e3ea8b24078a386d61a156" {
 		t.Fatalf("pinned 5.10 scripts SHA-256 mismatch")
 	}
@@ -3113,7 +3113,7 @@ func TestTenantFeatureAuthorizationsRealScriptsReadbackAndRollback(t *testing.T)
 		}
 	}
 	for rel, wantSha := range map[string]string{
-		"etc/nsp-speedtest/xr30-idle-speedtest.sh":    "f03293ee788902053f107a8ef225020b40834e3395cd226dc8030f4b9f99830e",
+		"etc/nsp-speedtest/xr30-idle-speedtest.sh":    "2d6677181e261ec673df64eab05d437c84e9f451726192dfcae6412b41781939",
 		"etc/nsp-speedtest/xr30-live-rec-readonly.sh": "b0bf1ed90779ea1c56c796a2a92f06f8e2c3178c39e3ea8b24078a386d61a156",
 	} {
 		raw, err := assertExecutableRegularFile(filepath.Join(targetRoot, rel))
