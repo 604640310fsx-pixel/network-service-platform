@@ -639,6 +639,7 @@ class IsolatedRelayController:
                                 "flow": c["flow"],
                                 "rawUp": c["rawUp"],
                                 "rawDown": c["rawDown"],
+                                "phase": "open" if c["lanePhase"] == "trial" else c["lanePhase"],
                                 "sessionsEnded": absent,
                             }
                             for c in self.clients.values()
