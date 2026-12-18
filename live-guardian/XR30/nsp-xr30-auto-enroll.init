@@ -1,0 +1,64 @@
+#!/bin/sh /etc/rc.common
+# Guarded Factory First-Boot Auto-Enroll Service for CMCC XR30 (V2.1 Zero-SSH Onboarding)
+# - Runs ONLY on fresh factory devices before `/.nsp-standard-state/active-generation.json` exists.
+# - Reads non-secret connection coordinates from 0600 `/etc/nsp-secrets/auto-enroll.env` and
+#   short-lived pairing token from 0600 `/etc/nsp-secrets/device_pairing.token`.
+# - Once `xr30-standard-agent -mode auto-enroll` succeeds, `S94nsp-xr30-standard` owns all future
+#   autonomous boots and this init script becomes a 0ms no-op.
+
+START=96
+STOP=10
+USE_PROCD=1
+
+STATE_ACTIVE="/.nsp-standard-state/active-generation.json"
+ENROLL_ENV="/etc/nsp-secrets/auto-enroll.env"
+AGENT_BIN="/usr/local/bin/xr30-standard-agent"
+
+start_service() {
+	[ -f "$STATE_ACTIVE" ] && return 0
+	[ -x "$AGENT_BIN" ] || return 0
+	[ -f "$ENROLL_ENV" ] && [ ! -L "$ENROLL_ENV" ] || return 0
+
+	# Shorten Kwrt PassWall2 default 60s boot delay on fresh factory units before sync-apply baselines UCI
+	if uci -q get passwall2.@global_delay[0] >/dev/null 2>&1; then
+		if [ "$(uci -q get passwall2.@global_delay[0].start_delay 2>/dev/null || echo 60)" = "60" ]; then
+			uci set passwall2.@global_delay[0].start_delay='10'
+			uci commit passwall2
+		fi
+	fi
+
+	procd_open_instance
+	procd_set_param command /bin/sh -c '
+		set -eu
+		. /etc/nsp-secrets/auto-enroll.env
+		ATTEMPT=0
+		while [ ! -f "/.nsp-standard-state/active-generation.json" ] && [ "$ATTEMPT" -lt 60 ]; do
+			ATTEMPT=$((ATTEMPT + 1))
+			if /usr/local/bin/xr30-standard-agent \
+				-mode auto-enroll \
+				-auth-url "${NSP_AUTH_URL}" \
+				${NSP_CONNECT_IP:+-connect-ip "${NSP_CONNECT_IP}"} \
+				-ca-cert "${NSP_CA_CERT:-/etc/nsp-speedtest/device-tls-ca.crt}" \
+				-leaf-pin "${NSP_LEAF_PIN}" \
+				-delivery-id "${NSP_DELIVERY_ID}" \
+				-device-id "${NSP_DEVICE_ID}" \
+				-generation "${NSP_GENERATION:-1}" \
+				-config-version "${NSP_CONFIG_VERSION}" \
+				-token-file "${NSP_TOKEN_FILE:-/etc/nsp-secrets/device_pairing.token}" \
+				-secrets-dir /etc/nsp-secrets \
+				-target-root / \
+				-allow-openwrt-root \
+				-execute-owned \
+				-authorize-wlan-enable \
+				-authorize-alert \
+				-authorize-passwall2 \
+				-authorize-recorder >/var/log/nsp-auto-enroll.log 2>&1; then
+				logger -t nsp-auto-enroll "auto-enroll completed on attempt ${ATTEMPT}"
+				exit 0
+			fi
+			sleep 15
+		done
+	'
+	procd_set_param respawn 3600 15 0
+	procd_close_instance
+}

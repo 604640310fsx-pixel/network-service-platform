@@ -236,11 +236,11 @@ export class RouterSlotError extends Error {
 
 // The remote may still finish after this deadline. Keep the existing durable
 // intent unresolved so a late completion cannot free a slot or write locally.
-export async function awaitRouterRuntime<T>(pending: Promise<T>): Promise<T> {
+export async function awaitRouterRuntime<T>(pending: Promise<T>, timeoutMs = 15_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([pending, new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new RouterSlotError("router_runtime_deadline")),15_000);
+      timer = setTimeout(() => reject(new RouterSlotError("router_runtime_deadline")), timeoutMs);
     })]);
   } finally {
     clearTimeout(timer);

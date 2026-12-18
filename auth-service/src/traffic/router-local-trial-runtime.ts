@@ -289,7 +289,11 @@ export function createLocalTrialRuntime(db: DatabaseConnection,xui: XuiClient,
       const activeOperation=operation ?? delivery?.operation;
       let observed: LocalIndependentTrialChecks | null=null;
       if (readIndependent) {
-        try {observed=await awaitRouterRuntime(readIndependent(scope));} catch {}
+        const readTimeoutMs =
+          activeOperation && (activeOperation.command === "activate" || activeOperation.command === "resume")
+            ? 45_000
+            : 15_000;
+        try {observed=await awaitRouterRuntime(readIndependent(scope), readTimeoutMs);} catch {}
         if (observed) {
           const latest=await observations(scope,group);
           if (latest.some((sample,index) => sample.managedInstance!==samples[index]?.managedInstance ||

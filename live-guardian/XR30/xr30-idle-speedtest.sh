@@ -179,7 +179,8 @@ else
 fi
 PER_STREAM_UP_BPS=$(( MAX_TOTAL_UP_KBPS * 1000 / 8 / PAR_STREAMS ))
 [ "$PER_STREAM_UP_BPS" -ge 16000 ] || exit 2
-UPLOAD_TX_ATTRIB_CEIL_KBPS=$(( MAX_TOTAL_UP_KBPS * 120 / 100 + 256 ))
+# Allow 1s TCP/WG framing burst headroom on high-speed fiber while br-live rx guard (<300 kbps) stays independent.
+UPLOAD_TX_ATTRIB_CEIL_KBPS=$(( MAX_TOTAL_UP_KBPS * 175 / 100 + 512 ))
 
 CF_DOWN_URL="${CF_DOWN_BASE}${DOWN_BYTES}"
 

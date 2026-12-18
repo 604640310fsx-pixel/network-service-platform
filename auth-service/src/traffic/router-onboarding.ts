@@ -2514,7 +2514,8 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
       if (!(clock().getTime() < time(operation.deadlineAt))) return routerDeliverySummary(db,accountId)!;
     }
     try {
-      await awaitRouterRuntime(runtime.apply(bound,operation,{trialBytes:TRIAL_BYTES,trialDeadline:entry.state.trial?.deadlineAt}));
+      const applyTimeoutMs = command === "activate" || command === "resume" ? 45_000 : 15_000;
+      await awaitRouterRuntime(runtime.apply(bound,operation,{trialBytes:TRIAL_BYTES,trialDeadline:entry.state.trial?.deadlineAt}), applyTimeoutMs);
       evidence = readEvidence(await awaitRouterRuntime(runtime.inspect(bound,operation)),bound,clock().getTime(),operation);
     } catch {
       return routerDeliverySummary(db,accountId)!;
