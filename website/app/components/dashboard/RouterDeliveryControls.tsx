@@ -613,7 +613,12 @@ export function RouterDeliveryControls({
           {s2.claimStatus === "awaiting_group_claim" && s2DeployConfirmed && effectiveClaimCmd && (
             <div data-testid={`stage2-claim-command-box-${accountId}`} style={{ marginTop: 8, padding: "8px 10px", background: "rgba(99, 102, 241, 0.08)", borderRadius: 6 }}>
               <p style={{ margin: "0 0 4px 0" }}>
-                <strong>{chinese ? "下一步：在客户飞书群发送以下一次性认领指令（仅展示一次，不落盘）" : "Next step: send this one-time command in the customer Feishu group"}:</strong>
+                <strong>{chinese ? "下一步：在客户飞书群（支持外部客户群）发送以下一次性认领指令（仅展示一次，不落盘）" : "Next step: send this one-time command in the customer Feishu group (external groups supported)"}:</strong>
+              </p>
+              <p className="dash-usvc-meta" style={{ margin: "0 0 6px 0" }}>
+                {chinese
+                  ? "注：外部群添加机器人需在飞书开放平台「应用能力 → 机器人」开启「对外共享」；认领后群内客户与工程师均可使用测速、复盘、AI 咨询与呼叫人工。"
+                  : "Note: enable Bot 'External Sharing' in Feishu Open Platform to add the bot to an external group; once claimed, both customer and engineer members can use speedtest, review, AI Q&A, and human support."}
               </p>
               <code data-testid={`stage2-claim-command-${accountId}`} style={{ display: "inline-block", marginRight: 8 }}>{effectiveClaimCmd}</code>
               <button

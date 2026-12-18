@@ -88,6 +88,113 @@ def ensure_wg_dns_vip(iface: str, dns_vip: str = "10.99.255.53") -> None:
         subprocess.run(["ip", "addr", "add", want, "dev", iface], capture_output=True, text=True, timeout=5)
 
 
+def _write_0600_if_changed(path: str, text: str) -> bool:
+    if os.path.islink(path):
+        return False
+    if os.path.isfile(path):
+        try:
+            if open(path, "r", encoding="utf-8").read() == text:
+                return False
+        except Exception:
+            pass
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    return True
+
+
+def ensure_registered_tenant_exit_recorders(iface: str, peers: dict[str, set[str]]) -> None:
+    """
+    Auto-provisions & starts `nsp-exit-rec-<cid>.service` for any registered 4-end tenant
+    in `/etc/nsp-outer-ro/tenants.d/<cid>.json` once its WireGuard business (+ probe on E1)
+    peer is active on `iface`. No-op in non-root/offline tests or if already active & unchanged.
+    """
+    if os.geteuid() != 0:
+        return
+    tenants_dir = "/etc/nsp-outer-ro/tenants.d"
+    rec_bin = "/opt/nsp-xr30-sample/bin/exit-rec.py"
+    if not (
+        os.path.isdir(tenants_dir)
+        and os.path.isfile(rec_bin)
+        and (os.path.isfile("/bin/systemctl") or os.path.isfile("/usr/bin/systemctl"))
+    ):
+        return
+    ip_to_pk: dict[str, str] = {}
+    for pk, ips in peers.items():
+        for ip_cidr in ips:
+            ip_to_pk[ip_cidr.split("/")[0]] = pk
+    os.makedirs("/etc/nsp-xr30-sample", mode=0o755, exist_ok=True)
+    for fn in sorted(os.listdir(tenants_dir)):
+        if not fn.endswith(".json"):
+            continue
+        try:
+            tdoc = read_0600_json(os.path.join(tenants_dir, fn))
+            if tdoc.get("kind") != "nsp_outer_exit_ro_idle_cfg_v1" or tdoc.get("expected_wg_if") != iface:
+                continue
+            cid = str(tdoc.get("client_id") or "").strip().lower()
+            role_up = str(tdoc.get("role") or "").strip().upper()
+            biz_ip = str(tdoc.get("exit_rec_client_wg_ip") or "").strip()
+            state_dir = str(tdoc.get("passive_recorder_state_dir") or f"/var/lib/nsp-exit-passive/{cid}").strip()
+            if not (re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}", cid) and cid not in ("xr30-fsx", "fsx") and role_up in ("E1", "E2")):
+                continue
+            octs = biz_ip.split(".")
+            if len(octs) != 4 or not all(o.isdigit() and 0 <= int(o) <= 255 for o in octs) or biz_ip not in ip_to_pk:
+                continue
+            role_low = role_up.lower()
+            peer_blocks = [f"[Peer]\nPublicKey = {ip_to_pk[biz_ip]}\nAllowedIPs = {biz_ip}/32\n"]
+            probe_args = ""
+            changed = _write_0600_if_changed(f"/etc/nsp-xr30-sample/{cid}-{role_low}-business-ip", f"{biz_ip}\n")
+            if role_up == "E1":
+                probe_last = (int(octs[3]) // 4) * 4 + 6
+                probe_ip = f"{octs[0]}.{octs[1]}.{octs[2]}.{probe_last}"
+                if probe_ip not in ip_to_pk:
+                    continue
+                peer_blocks.append(f"[Peer]\nPublicKey = {ip_to_pk[probe_ip]}\nAllowedIPs = {probe_ip}/32\n")
+                changed = _write_0600_if_changed(f"/etc/nsp-xr30-sample/{cid}-e1-probe-ip", f"{probe_ip}\n") or changed
+                probe_args = f"  --exclude-probe-ip-file /etc/nsp-xr30-sample/{cid}-e1-probe-ip \\\n  --require-exclude-probe \\\n"
+            changed = _write_0600_if_changed(f"/etc/nsp-xr30-sample/{cid}-peers.conf", "\n".join(peer_blocks)) or changed
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            os.chmod(state_dir, 0o700)
+            unit_name = f"nsp-exit-rec-{cid}.service"
+            unit_path = f"/etc/systemd/system/{unit_name}"
+            unit_txt = (
+                f"[Unit]\nDescription=NSP XR30 Managed Tenant {cid} {role_up} Continuous Passive Recorder\n"
+                f"After=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n"
+                f"[Service]\nType=simple\nExecStart=/usr/bin/python3 {rec_bin} \\\n"
+                f"  --profile xr30-sample \\\n  --passive-sample-continuous \\\n  --role-tag {role_low} \\\n"
+                f"  --client-ip-file /etc/nsp-xr30-sample/{cid}-{role_low}-business-ip \\\n"
+                f"{probe_args}"
+                f"  --peer-config /etc/nsp-xr30-sample/{cid}-peers.conf \\\n"
+                f"  --state-dir {state_dir} \\\n"
+                f"  --live-interval 1.0 \\\n  --idle-interval 10.0 \\\n  --keep-days 7 \\\n  --max-file-mb 16 \\\n  --max-total-mb 64\n"
+                f"Restart=on-failure\nRestartSec=5s\nRestartPreventExitStatus=2\nTimeoutStopSec=10s\nUMask=0077\n"
+                f"NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\n"
+                f"ReadOnlyPaths=/etc/nsp-xr30-sample /opt/nsp-xr30-sample\nReadWritePaths={state_dir}\n"
+                f"CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN\nOOMScoreAdjust=500\nStandardOutput=journal\nStandardError=journal\n\n"
+                f"[Install]\nWantedBy=multi-user.target\n"
+            )
+            unit_changed = False
+            if not os.path.isfile(unit_path):
+                open(unit_path, "w", encoding="utf-8").write(unit_txt)
+                os.chmod(unit_path, 0o644)
+                unit_changed = True
+            is_act = subprocess.run(["systemctl", "is-active", "--quiet", unit_name], timeout=5).returncode == 0
+            if unit_changed:
+                subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10)
+            if not is_act or changed or unit_changed:
+                subprocess.run(["systemctl", "enable", unit_name], capture_output=True, timeout=10)
+                subprocess.run(["systemctl", "restart" if is_act else "start", unit_name], capture_output=True, timeout=10)
+        except Exception:
+            continue
+
+
 def wg_dump_peers(iface: str) -> dict[str, set[str]]:
     """Returns {pubkey: set_of_allowed_ips} from real `wg show <iface> dump`."""
     pr = subprocess.run(["wg", "show", iface, "dump"], capture_output=True, text=True, timeout=5)
@@ -202,6 +309,7 @@ def make_handler(cfg: dict, peers_file: str = ""):
                         peers_after = wg_dump_peers(iface)
                         present = pubkey in peers_after and want_ip32 in peers_after[pubkey]
                         save_persisted_peers_0600(peers_file, peers_after)
+                        ensure_registered_tenant_exit_recorders(iface, peers_after)
                     else:  # remove
                         if pubkey in peers:
                             pr = subprocess.run(
@@ -247,6 +355,7 @@ def main() -> int:
     cur_peers = wg_dump_peers(iface)
     if cur_peers:
         save_persisted_peers_0600(peers_file, cur_peers)
+        ensure_registered_tenant_exit_recorders(iface, cur_peers)
     port = int(cfg.get("listenPort", 18451))
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg, peers_file))
     sys.stdout.write(json.dumps({"status": "listening", "bind": f"127.0.0.1:{port}", "wgInterface": cfg["wgInterface"]}) + "\n")

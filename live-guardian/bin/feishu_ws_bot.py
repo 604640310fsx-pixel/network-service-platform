@@ -633,7 +633,13 @@ def _validate_delegated_speedtest_worker_listener_config(cfg):
 
 
 def _sample_delegated_speedtest_authorized(
-    cfg, vcfg, cid, operator_open_id="", require_operator=False, allow_unbound_listener=False
+    cfg,
+    vcfg,
+    cid,
+    operator_open_id="",
+    require_operator=False,
+    allow_unbound_listener=False,
+    bound_group_member_allowed=False,
 ):
     """
     Fail-closed authorization gate for delegated XR30 idle speedtest on any single isolated guarded tenant:
@@ -721,7 +727,12 @@ def _sample_delegated_speedtest_authorized(
         if not op_id.startswith("ou_") or len(op_id) > 128:
             return False, "delegated_speedtest_operator_identity_required", None
         got_op_sha = hashlib.sha256(op_id.encode("utf-8")).hexdigest()
-        if not any(hmac.compare_digest(got_op_sha, allowed) for allowed in op_shas):
+        allow_any_bound_member = bool(
+            bound_group_member_allowed
+            and vcfg.get("restrict_speedtest_to_admins") is not True
+            and vcfg.get("restrict_callbacks_to_admins") is not True
+        )
+        if not allow_any_bound_member and not any(hmac.compare_digest(got_op_sha, allowed) for allowed in op_shas):
             return False, "delegated_speedtest_operator_not_authorized", None
         op_sha_matched = got_op_sha
 
@@ -1616,6 +1627,44 @@ def _verify_fsx_sole_human_operator(cfg, vcfg, cid, chat_id, event_open_id):
     return True, "ok", op_id
 
 
+def _resolve_bound_group_human_escalation_targets(cfg, vcfg, cid, chat_id, caller_open_id):
+    """
+    Authorizes `【人工客服】` / `转人工` from ANY real human member (`ou_*`) inside the verified bound
+    VIP group (including external customers in Feishu `外部群`), and resolves the tenant's human engineer
+    `open_id`(s) to `@`-mention in the group. Falls back to `_verify_fsx_sole_human_operator` for legacy
+    SHA-only `xr30-fsx` configs that have no plaintext `authorized_admin_open_ids`.
+    """
+    if not (_is_sample_guard(cfg, vcfg) and _is_valid_tenant_cid(cid) and isinstance(vcfg, dict)):
+        return False, "human_notify_scope_disabled", []
+    if RUNTIME_RAM_CREDS.get("require_identity_verified") and not RUNTIME_RAM_CREDS.get("identity_verified"):
+        return False, "human_notify_bot_identity_unverified", []
+    exp_chat_sha = str(vcfg.get("vip_chat_id_sha256") or "").strip().lower()
+    cid_str = str(chat_id or "").strip()
+    if not (
+        re.fullmatch(r"[0-9a-f]{64}", exp_chat_sha)
+        and cid_str
+        and hmac.compare_digest(hashlib.sha256(cid_str.encode("utf-8")).hexdigest(), exp_chat_sha)
+    ):
+        return False, "human_notify_chat_scope_mismatch", []
+    caller_id = str(caller_open_id or "").strip()
+    if not re.fullmatch(r"ou_[A-Za-z0-9_-]{4,120}", caller_id):
+        return False, "human_notify_event_operator_invalid", []
+    if vcfg.get("restrict_human_call_to_admins") is True or vcfg.get("restrict_callbacks_to_admins") is True:
+        ok_s, why_s, sole_oid = _verify_fsx_sole_human_operator(cfg, vcfg, cid, chat_id, caller_id)
+        return ok_s, why_s, ([sole_oid] if (ok_s and sole_oid) else [])
+
+    engineer_oids = []
+    for cand in list(_tenant_authorized_admins(cfg, vcfg)) + [str(vcfg.get("bound_by_admin_open_id") or "").strip()]:
+        c = str(cand or "").strip()
+        if re.fullmatch(r"ou_[A-Za-z0-9_-]{4,120}", c) and c not in engineer_oids:
+            engineer_oids.append(c)
+    if engineer_oids:
+        return True, "ok", sorted(engineer_oids)
+
+    ok_s, why_s, sole_oid = _verify_fsx_sole_human_operator(cfg, vcfg, cid, chat_id, caller_id)
+    return ok_s, why_s, ([sole_oid] if (ok_s and sole_oid) else [])
+
+
 async def _patch_speedtest_card_in_place(
     app_id, app_secret, chat_id, target_mid, card, is_terminal=False, allow_send_fallback=True
 ):
@@ -1760,8 +1809,19 @@ async def _run_delegated_sample_speedtest_flow(
         log(f"WARN: Direct fnOS prototype speedtest disabled for [{cid}] (allow_delegated_sample_speedtest / worker_api_enabled != true)")
         return
 
+    exp_chat_sha_flow = str((vcfg or {}).get("vip_chat_id_sha256") or "").strip().lower()
+    in_verified_bound_chat = bool(
+        re.fullmatch(r"[0-9a-f]{64}", exp_chat_sha_flow)
+        and chat_id
+        and hmac.compare_digest(hashlib.sha256(str(chat_id).encode("utf-8")).hexdigest(), exp_chat_sha_flow)
+    )
     ok_auth, auth_reason, auth_meta = _sample_delegated_speedtest_authorized(
-        cfg, vcfg, cid, operator_open_id=operator_open_id, require_operator=True
+        cfg,
+        vcfg,
+        cid,
+        operator_open_id=operator_open_id,
+        require_operator=True,
+        bound_group_member_allowed=in_verified_bound_chat,
     )
     if not ok_auth or not auth_meta:
         log(f"WARN: Delegated speedtest rejected for [{cid}] ({trigger_source}): {auth_reason}")
@@ -9917,8 +9977,10 @@ async def _run_and_send_ai_chat_turn(
         vcfg_esc = ((cfg or {}).get("vip_customers") or {}).get(cid)
         sample_guard = _is_sample_guard(cfg, vcfg_esc)
         if sample_guard:
-            op_ok, op_why, target_oid = _verify_fsx_sole_human_operator(cfg, vcfg_esc, cid, chat_id, operator_open_id)
-            if not op_ok or not target_oid:
+            op_ok, op_why, target_oids = _resolve_bound_group_human_escalation_targets(
+                cfg, vcfg_esc, cid, chat_id, operator_open_id
+            )
+            if not op_ok or not target_oids:
                 log(f"Human escalation skipped for [{cid}] chat_sha={_chat_sha_tag(chat_id)}: {op_why}")
                 deny_txt = (
                     "🔒 **暂未发送人工通知**：请联系群内专属技术负责人，您可以继续在群里提问。"
@@ -9932,8 +9994,9 @@ async def _run_and_send_ai_chat_turn(
                     pass
                 return False
 
+            at_tags = " ".join(f'<at user_id="{oid}">专属技术负责人</at>' for oid in target_oids[:3])
             notice_txt = (
-                f'<at user_id="{target_oid}">专属技术负责人</at> '
+                f"{at_tags} "
                 "【人工客服接单提醒】直播间群内已发起人工协助请求，请尽快进群跟进处理。"
                 "（处理完成后可在群内发送 /bot resume 或点击【问题咨询】恢复智能客服）"
             )
@@ -9947,7 +10010,7 @@ async def _run_and_send_ai_chat_turn(
                     notify_err = f"code_{nres.get('code')}" if isinstance(nres, dict) else "invalid_resp"
             except Exception as exc:
                 notify_err = type(exc).__name__
-            op_tag = hashlib.sha256(target_oid.encode("utf-8")).hexdigest()[:12]
+            op_tag = hashlib.sha256(target_oids[0].encode("utf-8")).hexdigest()[:12]
             if not notify_mid:
                 log(f"WARN: Human escalation @-notice failed for [{cid}] chat_sha={_chat_sha_tag(chat_id)} op_sha={op_tag}: {notify_err or 'missing_message_id'}")
                 fail_txt = (
@@ -10290,7 +10353,12 @@ def prepare_card_callback_toast_and_spawn(cfg, payload_obj):
         if not _sample_allows(cfg, vcfg, "allow_active_probes"):
             if cmd == "run_speedtest" and sample_guard and _is_fnos_proto_speedtest_enabled(cfg, vcfg):
                 ok_dsp, dsp_reason, dsp_meta = _sample_delegated_speedtest_authorized(
-                    cfg, vcfg, cid, operator_open_id=operator_open_id, require_operator=True
+                    cfg,
+                    vcfg,
+                    cid,
+                    operator_open_id=operator_open_id,
+                    require_operator=True,
+                    bound_group_member_allowed=True,
                 )
                 if not ok_dsp or not dsp_meta:
                     log(f"WARN: Delegated speedtest card callback rejected for [{cid}]: {dsp_reason}")
@@ -10326,7 +10394,7 @@ def prepare_card_callback_toast_and_spawn(cfg, payload_obj):
 
     if cmd == "call_human":
         if sample_guard:
-            op_ok_cb, _, _ = _verify_fsx_sole_human_operator(cfg, vcfg, cid, open_chat_id, operator_open_id)
+            op_ok_cb, _, _ = _resolve_bound_group_human_escalation_targets(cfg, vcfg, cid, open_chat_id, operator_open_id)
             if not op_ok_cb:
                 return {"toast": {"type": "warning", "content": "🔒 当前账号暂时无法呼叫专员，请联系群内技术负责人"}}
             if time.time() - HUMAN_CALL_TS.get(open_chat_id, 0) < 90:
@@ -10871,14 +10939,17 @@ def _fsx_menu_free_chat(cfg, cid, vcfg, chat_id):
             and _sample_allows(cfg, vcfg, "allow_local_opencode_subscription")
             and MUTE_UNTIL.get(chat_id, 0) <= time.time()):
         return False
-    operators = vcfg.get("authorized_speedtest_open_id_sha256s")
-    if not (isinstance(operators, list) and len(operators) == 1 and re.fullmatch(r"[a-f0-9]{64}", str(operators[0]))):
+    exp_chat_sha = str(vcfg.get("vip_chat_id_sha256") or "").strip().lower()
+    if not (len(exp_chat_sha) == 64 and hmac.compare_digest(hashlib.sha256(chat_id.encode()).hexdigest(), exp_chat_sha)):
         return False
-    if hashlib.sha256(chat_id.encode()).hexdigest() != vcfg.get("vip_chat_id_sha256"):
-        return False
-    existing = AI_SESSION_OWNER.get(chat_id)
-    return (not existing or AI_SESSION_UNTIL.get(chat_id, 0) <= time.time()
-            or hmac.compare_digest(hashlib.sha256(existing.encode()).hexdigest(), operators[0]))
+    if vcfg.get("restrict_callbacks_to_admins") is True:
+        operators = vcfg.get("authorized_speedtest_open_id_sha256s")
+        if not (isinstance(operators, list) and len(operators) == 1 and re.fullmatch(r"[a-f0-9]{64}", str(operators[0]))):
+            return False
+        existing = AI_SESSION_OWNER.get(chat_id)
+        return (not existing or AI_SESSION_UNTIL.get(chat_id, 0) <= time.time()
+                or hmac.compare_digest(hashlib.sha256(existing.encode()).hexdigest(), operators[0]))
+    return True
 
 
 def _accept_fsx_menu_reply(cfg, cid, vcfg, chat_id, sender_id, msg):
@@ -10892,9 +10963,14 @@ def _accept_fsx_menu_reply(cfg, cid, vcfg, chat_id, sender_id, msg):
     if now * 1000 - since_ms > AI_SESSION_DURATION_SEC * 1000:
         _FSX_GREETING_SENT.pop(chat_id, None)
         return False
-    ok, _, owner = _verify_fsx_sole_human_operator(cfg, vcfg, cid, chat_id, sender_id)
-    if not ok:
-        return False
+    if vcfg.get("restrict_callbacks_to_admins") is True:
+        ok, _, owner = _verify_fsx_sole_human_operator(cfg, vcfg, cid, chat_id, sender_id)
+        if not ok:
+            return False
+    else:
+        owner = str(sender_id or "").strip()
+        if not re.fullmatch(r"ou_[A-Za-z0-9_-]{4,120}", owner):
+            return False
     _FSX_GREETING_SENT.pop(chat_id, None)
     AI_SESSION_OWNER[chat_id] = owner
     AI_SESSION_UNTIL[chat_id] = now + AI_SESSION_DURATION_SEC
@@ -11335,6 +11411,7 @@ def attempt_transactional_group_claim(target_cid, chat_id, sender_open_id, raw_c
         vcfg["vip_chat_id"] = chat_id_s
         vcfg["vip_chat_id_sha256"] = chat_sha
         vcfg["group_claim_state"] = "active_bound"
+        vcfg["emitter_armed"] = True
         vcfg["bound_by_admin_open_id"] = open_id_s
         vcfg["claimed_by_open_id_sha256"] = admin_sha
         vcfg["claimed_at_cst"] = now_cst_s
@@ -11560,8 +11637,13 @@ async def handle_im_event(cfg, payload_obj):
         if not _verify_tenant_app_id(cfg, awaiting_vcfg, payload_obj):
             return
         exp_tkey = str(awaiting_vcfg.get("enterprise_tenant_key") or "").strip()
-        got_tkey = str(header.get("tenant_key") or "").strip()
-        if not exp_tkey or not got_tkey or not hmac.compare_digest(got_tkey, exp_tkey):
+        got_hdr_tkey = str(header.get("tenant_key") or "").strip()
+        got_snd_tkey = str(snd_c.get("tenant_key") or "").strip()
+        tkey_ok = bool(exp_tkey) and (
+            (bool(got_snd_tkey) and hmac.compare_digest(got_snd_tkey, exp_tkey))
+            or (bool(got_hdr_tkey) and hmac.compare_digest(got_hdr_tkey, exp_tkey))
+        )
+        if not tkey_ok:
             return
         if c_open_id not in _tenant_authorized_admins(cfg, awaiting_vcfg):
             return
@@ -11731,14 +11813,28 @@ async def handle_im_event(cfg, payload_obj):
         and not (bound_vcfg_cur.get("vip_chat_id") or "").strip()
     )
 
+    effective_chat_admins = (
+        _tenant_authorized_admins(cfg, bound_vcfg_cur)
+        if (sample_guard and bound_cid_cur)
+        else admins
+    )
     free_chat_ok = (not sample_guard) or _sample_group_free_chat_authorized(cfg, bound_vcfg_cur)
     sess_owner_cur = AI_SESSION_OWNER.get(chat_id, "")
+    bound_customer_free_reply_ok = bool(
+        bound_cid_cur
+        and isinstance(bound_vcfg_cur, dict)
+        and bound_vcfg_cur.get("restrict_callbacks_to_admins") is not True
+        and isinstance(open_id, str)
+        and open_id.startswith("ou_")
+        and open_id not in effective_chat_admins
+    )
     in_ai_session = (
         (time.time() < AI_SESSION_UNTIL.get(chat_id, 0))
         and free_chat_ok
         and (
             (not sample_guard)
             or bool(sess_owner_cur and open_id and hmac.compare_digest(open_id, sess_owner_cur))
+            or bound_customer_free_reply_ok
         )
     )
 
@@ -11795,11 +11891,6 @@ async def handle_im_event(cfg, payload_obj):
         return
 
     # Admin group commands (/bind <client_id>, /bot resume, /human)
-    effective_chat_admins = (
-        _tenant_authorized_admins(cfg, bound_vcfg_cur)
-        if (sample_guard and bound_cid_cur)
-        else admins
-    )
     if sample_guard and clean_q.startswith("/bind "):
         target_cid = clean_q.split(None, 1)[1].strip()
         full_cfg = load_json(CFG_PATH, {})
@@ -11855,7 +11946,9 @@ async def handle_im_event(cfg, payload_obj):
 
     if sample_guard and clean_q in ("/bot resume", "/human"):
         if clean_q == "/bot resume" and (not is_pending_auto_claim) and bound_cid_cur:
-            op_ok_res, _, _ = _verify_fsx_sole_human_operator(cfg, bound_vcfg_cur, bound_cid_cur, chat_id, open_id)
+            op_ok_res = bool(open_id and open_id in effective_chat_admins)
+            if not op_ok_res:
+                op_ok_res, _, _ = _verify_fsx_sole_human_operator(cfg, bound_vcfg_cur, bound_cid_cur, chat_id, open_id)
             if op_ok_res:
                 MUTE_UNTIL.pop(chat_id, None)
                 await asyncio.to_thread(reply_feishu_text, app_id, app_secret, msg_id, "✅ 智能专线管家已恢复自动值守。")
@@ -11955,7 +12048,7 @@ async def handle_im_event(cfg, payload_obj):
         _FSX_GREETING_SENT.pop(chat_id, None)
         MUTE_UNTIL.pop(chat_id, None)
         AI_SESSION_OWNER[chat_id] = open_id
-    elif (not sample_guard) and chat_type == "group" and chat_id and open_id and (open_id not in effective_chat_admins):
+    elif chat_type == "group" and chat_id and open_id and (open_id not in effective_chat_admins) and ((not sample_guard) or bound_customer_free_reply_ok):
         # Hand session ownership to the real customer automatically even if an admin tested '问题咨询' earlier,
         # so subsequent admin replies in the group trigger automatic human-takeover mute cleanly!
         AI_SESSION_OWNER[chat_id] = open_id
@@ -12103,7 +12196,12 @@ async def handle_im_event(cfg, payload_obj):
         ):
             return
         ok_dsp_at, dsp_why_at, dsp_meta_at = _sample_delegated_speedtest_authorized(
-            cfg, vcfg, cid, operator_open_id=open_id, require_operator=True
+            cfg,
+            vcfg,
+            cid,
+            operator_open_id=open_id,
+            require_operator=True,
+            bound_group_member_allowed=True,
         )
         if not ok_dsp_at or not dsp_meta_at:
             log(f"WARN: @-mention speedtest silently rejected for [{cid}]: {dsp_why_at}")

@@ -5209,6 +5209,11 @@ export function AdminTrafficPanel({
                                   </option>
                                 ))}
                             </select>
+                            <span className="dash-usvc-meta" style={{ display: "block", marginTop: 4 }}>
+                              {lang.startsWith("zh")
+                                ? "外部客户群提示：进外部群前须在飞书开放平台「应用能力 → 机器人」开启「对外共享」，事件与卡片回调均选「使用长连接」并发布。"
+                                : "External group note: enable Bot 'External Sharing' and WebSocket events + card callbacks in Feishu Open Platform before adding to an external customer group."}
+                            </span>
                           </label>
                           {pendingStage2Request && (
                             <p className="dash-usvc-meta dash-traffic-span-12" role="status" data-testid="stage2-pending-recovery-hint">
