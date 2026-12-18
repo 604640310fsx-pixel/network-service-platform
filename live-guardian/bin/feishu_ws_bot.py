@@ -13159,6 +13159,8 @@ async def pinned_dashboard_sync_loop():
             for cid, vcfg in (cfg.get("vip_customers") or {}).items():
                 if not vcfg.get("enabled", True):
                     continue
+                if _is_sample_guard(cfg) and not _sample_allows(cfg, vcfg, "allow_feishu_card_push"):
+                    continue
                 pmid = (vcfg.get("pinned_card_msg_id") or "").strip()
                 if not pmid:
                     continue
@@ -13272,7 +13274,7 @@ async def ws_daemon_loop():
     main_task = asyncio.current_task()
     init_cfg = _merge_ram_creds(load_json(CFG_PATH, {}))
     is_guarded = _is_sample_guard(init_cfg)
-    pin_sync_task = None if is_guarded else asyncio.create_task(pinned_dashboard_sync_loop())
+    pin_sync_task = asyncio.create_task(pinned_dashboard_sync_loop())
     emitter_task = asyncio.create_task(sample_archive_card_emitter_loop()) if is_guarded else None
     menu_http_srv = None
     menu_http_cfg = resolve_local_menu_http_config(init_cfg)
