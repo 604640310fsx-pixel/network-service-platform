@@ -1,10 +1,23 @@
+import { canonicalRouterIp, routerManagementTarget, RouterSlotError, type RouterLeasedRelay, type RouterLocalLifecycleCommand, type RouterLocalLifecycleEvidence, type RouterLocalLifecycleRequest, type RouterManagedMeterProof, type RouterMutationFence, type RouterPairedPeer, type RouterMutationTerminal, type RouterRetirementProof, type RouterSlotRuntime } from "./router-slot-leases.js";
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 
+import type { DatabaseConnection } from "../db.js";
 import { isBlockedAddress } from "../subscription/userinfo.js";
+import { createConfiguredRouterPathVerifier, type TrustedPathVerifierConfig } from "./router-independent-verifier.js";
+import type { LocalRouterSlotBinder } from "./router-local-slot-binding.js";
+import {
+  createManagedResidentialPeerHandlers,
+  findTrustedResidentialHost,
+  type HostManagementJumpWhitelistProof,
+  type LiveManagementJumpCheck,
+  type PinnedGlobalManagementJump,
+  type TrustedResidentialInventoryConfig,
+} from "./router-management-jump.js";
 
 export const XUI_REQUEST_TIMEOUT_MS = 15_000;
 export const XUI_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -28,6 +41,8 @@ export interface XuiRemoteClient {
   readonly enabled: boolean;
   readonly rawUp: number;
   readonly rawDown: number;
+  readonly rawCountersVerified?: boolean;
+  readonly panelBillingFactor?: 1 | 2;
   readonly totalBytes: number;
   readonly expiryTimeMs: number;
   readonly resetDays: number;
@@ -38,10 +53,39 @@ export interface XuiInboundSummary {
   readonly port: number;
   readonly protocol: string;
   readonly remark: string;
+  readonly tag?: string;
+  readonly security?: string;
   readonly enabled: boolean;
   readonly defaultFlow: string;
   readonly requiresRoutingConfirm: boolean;
   readonly clients: readonly XuiRemoteClient[];
+}
+
+export function hasVerifiedXuiCounters(client: XuiRemoteClient): boolean {
+  return client.rawCountersVerified !== false && [client.rawUp, client.rawDown].every(
+    (value) => Number.isSafeInteger(value) && value >= 0,
+  );
+}
+
+export function indexXuiClients(inbounds: readonly XuiInboundSummary[]) {
+  const emails = new Map<string, XuiRemoteClient | null>();
+  const uuids = new Map<string, XuiRemoteClient | null>();
+  for (const inbound of inbounds) {
+    if (!inbound.enabled) continue;
+    for (const client of inbound.clients) {
+      const identity = `${inbound.id}:${client.clientEmail.toLowerCase()}`;
+      const uuid = `${inbound.id}:${client.clientUuid.toLowerCase()}`;
+      emails.set(identity, emails.has(identity) ? null : client);
+      uuids.set(uuid, uuids.has(uuid) ? null : client);
+    }
+  }
+  return (inboundId: number, uuid: string, email: string): XuiRemoteClient | undefined => {
+    const emailKey = `${inboundId}:${email.toLowerCase()}`;
+    const uuidKey = `${inboundId}:${uuid.toLowerCase()}`;
+    const client = uuid === "" || uuidKey === emailKey ? emails.get(emailKey) : uuids.get(uuidKey);
+    if (!client || emails.get(`${inboundId}:${client.clientEmail.toLowerCase()}`) !== client) return undefined;
+    return client;
+  };
 }
 
 export interface XuiAddInboundClientInput {
@@ -54,6 +98,7 @@ export interface XuiAddInboundClientInput {
   readonly comment: string;
   readonly totalBytes?: number;
   readonly expiryTimeMs?: number;
+  readonly enable?: boolean;
 }
 
 export interface XuiUpdateClientCommentInput {
@@ -68,6 +113,16 @@ export interface XuiQuotaSync2xHint {
   readonly rawUsedBytes: number;
   readonly remaining2xBytes: number;
   readonly nodeMultiplier: 1 | 2;
+}
+
+function resolveBilledRemoteCap(hint: XuiQuotaSync2xHint, factor: number | null): number {
+  if (hint.unlimited) return 0;
+  if (factor !== 1 && factor !== 2) throw new XuiClientError("upstream_error", "Panel quota unit unverified");
+  const total = hint.rawUsedBytes * factor + Math.ceil(hint.remaining2xBytes * factor / hint.nodeMultiplier);
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    throw new XuiClientError("upstream_error", "Panel quota cannot be represented safely");
+  }
+  return total;
 }
 
 export interface XuiUpdateInboundClientInput {
@@ -103,6 +158,7 @@ export interface XuiBulkAdjustInput {
 }
 
 export interface XuiXrayTemplateSnapshot {
+  readonly sourceTemplateSha256?: string;
   readonly xraySettingJson: string;
   readonly outboundTestUrl?: string;
 }
@@ -149,14 +205,60 @@ export interface XuiParsedResidentialTopology {
   }) => XuiResolvedClientRoute;
 }
 
+export interface XuiRunningFixedRouteQuery {
+  readonly inboundTag: string;
+  readonly clientEmail: string;
+  readonly network: "tcp" | "udp";
+}
+
+/** A public key is already pinned by the isolated host manifest.
+ * This is not the production lease allocator, which runs before device pairing.
+ */
+export interface XuiLocalRouterPeerScope {
+  readonly generation: number;
+  readonly role: "e1_business" | "e1_probe" | "e2_business";
+  readonly cidr: string;
+  readonly serverAddress: string;
+  readonly clientAddress: string;
+  readonly publicKey: string;
+}
+export type XuiLocalRouterPeerAction = "read" | "add" | "remove";
+export type XuiLocalRouterPeerAuthority = (
+  generation: number, peer: RouterPairedPeer,
+) => Promise<XuiNodeAuth | null>;
+
 export interface XuiClient {
+  readonly routerSlotRuntime?: RouterSlotRuntime;
+  /** Redacted management jump/whitelist policy lookup for inert package export (never exposes tokens or raw URLs). */
+  readonly readResidentialManagementPackageContext?: (target: {
+    readonly hostId: number;
+    readonly carrierExitId: number;
+    readonly egressIp: string;
+  }) => {
+    readonly authoritativeRegion: string | null;
+    readonly approvedManagementJump: PinnedGlobalManagementJump | null;
+    readonly backupApprovedManagementJump?: PinnedGlobalManagementJump | null;
+    readonly managementWhitelist: HostManagementJumpWhitelistProof | null;
+    readonly backupManagementWhitelist?: HostManagementJumpWhitelistProof | null;
+    readonly allowLocalLoopback?: boolean;
+    readonly maxJumpVerificationAgeMs?: number;
+  } | null;
+  readonly requestLocalFixedPeer?: (
+    auth: XuiNodeAuth, scope: XuiLocalRouterPeerScope, action: XuiLocalRouterPeerAction,
+  ) => Promise<boolean>;
+  /** Exact-node proof or closure of new admission only. Never a retirement proof. */
+  readonly closeFixedRouterAdmission?: (
+    auth: XuiNodeAuth, fence: RouterMutationFence, relay: RouterLeasedRelay, inboundPort?: number,
+  ) => Promise<RouterMutationTerminal>;
   testConnection(auth: XuiNodeAuth): Promise<XuiConnectionTestResult>;
   listInbounds(auth: XuiNodeAuth): Promise<readonly XuiInboundSummary[]>;
   getPanelBillingFactor?(
     auth: XuiNodeAuth,
     probeClientEmail?: string,
-  ): Promise<number>;
+  ): Promise<number | null>;
   getXrayTemplate?(auth: XuiNodeAuth): Promise<XuiXrayTemplateSnapshot | null>;
+  // A routing decision from the running core, without dispatching traffic.
+  readRunningFixedRoute?(auth: XuiNodeAuth, query: XuiRunningFixedRouteQuery): Promise<string | null>;
   updateXrayTemplate?(
     auth: XuiNodeAuth,
     input: XuiXrayTemplateSnapshot,
@@ -169,6 +271,14 @@ export interface XuiClient {
       readonly mode: "tcp" | "http";
     },
   ): Promise<readonly XuiOutboundProbeResult[]>;
+  verifyRouterWireGuardPath?(
+    auth: XuiNodeAuth,
+    input: { readonly outbound: Readonly<Record<string, unknown>>; readonly expectedEgressIp: string },
+  ): Promise<{ readonly tag: string; readonly handshake: boolean; readonly observedEgressIp: string | null }>;
+  verifyRouterDailyPath?(
+    auth: XuiNodeAuth,
+    input: { readonly outbound: Readonly<Record<string, unknown>>; readonly expectedEgressIp: string },
+  ): Promise<{ readonly tag: string; readonly httpStatus: number; readonly observedEgressIp: string | null; readonly delayMs: number | null }>;
   addInboundClient(
     auth: XuiNodeAuth,
     input: XuiAddInboundClientInput,
@@ -208,6 +318,26 @@ export interface HttpXuiClientOptions {
   /** Only true in isolated automated tests / synthetic local rehearsal. */
   readonly allowLocalLoopback?: boolean;
   readonly timeoutMs?: number;
+  /** An in-process trusted executor, never supplied by a panel or a request. */
+  readonly routerSlotRuntime?: RouterSlotRuntime;
+  readonly nativeFixedAdmission?: boolean;
+  readonly nativeLocalManagedCore?: boolean;
+  readonly nativeLocalTrialLifecycle?: boolean;
+  readonly localPairedDeviceKeys?: RouterSlotRuntime["readPairedDeviceKeys"];
+  readonly nativeLocalFixedPeer?: boolean;
+  readonly localFixedPeerAuthority?: XuiLocalRouterPeerAuthority;
+  /** Opt-in normal-Auth configurable providers (all default OFF). */
+  readonly routerPathVerifier?: TrustedPathVerifierConfig;
+  readonly managedResidentialInventory?: TrustedResidentialInventoryConfig;
+  readonly managedResidentialDatabase?: DatabaseConnection;
+  readonly verifyManagementJumpLive?: LiveManagementJumpCheck;
+  readonly readAuthenticatedPairedKeys?: RouterSlotRuntime["readPairedDeviceKeys"];
+  /** Opt-in isolated local owner-configuration generation binder for loopback 3X manifests. */
+  readonly localSlotBinder?: Pick<RouterSlotRuntime, "bindLocalGenerationScope" | "releaseLocalGenerationScope"> & {
+    readonly assertLocalMaintenanceScope?: LocalRouterSlotBinder["assertLocalMaintenanceScope"];
+  };
+  /** Explicit opt-in for isolated operator-invoked local prepareRouterFixedGroup maintenance only. */
+  readonly nativeLocalFixedMaintenance?: boolean;
 }
 
 export class XuiClientError extends Error {
@@ -583,6 +713,9 @@ async function sendJsonRequest(
 ): Promise<RawHttpJsonResult> {
   const mode = options.contentType ?? "json";
   const payload = encodeRequestPayload(options.body, mode);
+  if (options.apiToken !== undefined && options.apiToken.trim().length === 0) {
+    throw new XuiClientError("unauthorized", "3x-ui node has no remote API credential");
+  }
   const cookieCreds = parseCookieLoginCredentials(options.apiToken);
 
   if (cookieCreds === null) {
@@ -711,7 +844,9 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
       readonly total: number;
       readonly expiryTime: number;
       readonly reset: number;
-    }
+      readonly rawCountersVerified: boolean;
+      readonly panelBillingFactor: 1 | 2 | null;
+    } | null
   >();
 
   if (Array.isArray(inbound.clientStats)) {
@@ -719,13 +854,28 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
       if (typeof statEntry !== "object" || statEntry === null) continue;
       const stat = statEntry as Record<string, unknown>;
       if (typeof stat.email !== "string" || stat.email.trim().length === 0) continue;
-      statsByEmail.set(stat.email.trim(), {
+      const email = stat.email.trim().toLowerCase();
+      if (statsByEmail.has(email)) {
+        statsByEmail.set(email, null);
+        continue;
+      }
+      const rawCountersVerified = [stat.up, stat.down].every((value) =>
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+      );
+      const billing = parseJsonObjectOrRecord(stat.billing);
+      const factor = billing?.factor;
+      const panelBillingFactor = rawCountersVerified && (factor === 1 || factor === 2) &&
+        billing?.up === Number(stat.up) * factor && billing?.down === Number(stat.down) * factor &&
+        billing?.used === (Number(stat.up) + Number(stat.down)) * factor ? factor : null;
+      statsByEmail.set(email, {
         enable: stat.enable !== false,
         up: nonNegativeSafeInt(stat.up),
         down: nonNegativeSafeInt(stat.down),
         total: nonNegativeSafeInt(stat.total),
         expiryTime: typeof stat.expiryTime === "number" && Number.isFinite(stat.expiryTime) ? Math.trunc(stat.expiryTime) : 0,
         reset: nonNegativeSafeInt(stat.reset),
+        rawCountersVerified,
+        panelBillingFactor,
       });
     }
   }
@@ -748,14 +898,14 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
           : typeof c.password === "string" && c.password.trim().length > 0
             ? c.password.trim()
             : email;
-      const stat = statsByEmail.get(email);
+      const stat = statsByEmail.get(email.toLowerCase());
       const settingsTotal = nonNegativeSafeInt(c.totalGB);
       const settingsExpiry =
         typeof c.expiryTime === "number" && Number.isFinite(c.expiryTime)
           ? Math.trunc(c.expiryTime)
           : 0;
       const clientEnabled =
-        c.enable !== false && (stat === undefined || stat.enable !== false);
+        c.enable !== false && stat?.enable !== false;
       clients.push({
         inboundId: id,
         inboundPort: port,
@@ -770,6 +920,8 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
         enabled: clientEnabled,
         rawUp: stat?.up ?? 0,
         rawDown: stat?.down ?? 0,
+        rawCountersVerified: stat?.rawCountersVerified === true,
+        ...(stat?.panelBillingFactor != null ? { panelBillingFactor: stat.panelBillingFactor } : {}),
         totalBytes:
           typeof c.totalGB === "number" && settingsTotal > 0
             ? settingsTotal
@@ -783,15 +935,21 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
     }
   }
 
+  const inboundTag =
+    typeof inbound.tag === "string" && inbound.tag.trim().length > 0
+      ? inbound.tag.trim()
+      : undefined;
+  const ss = parseJsonObjectOrRecord(inbound.streamSettings);
+  const security =
+    ss !== null && typeof ss.security === "string" && ss.security.trim().length > 0
+      ? ss.security.trim().toLowerCase()
+      : "none";
+
   let defaultFlow = detectedClientFlow ?? "";
-  if (defaultFlow === "" && protocol.toLowerCase() === "vless") {
-    const ss = parseJsonObjectOrRecord(inbound.streamSettings);
-    if (ss !== null) {
-      const net = typeof ss.network === "string" ? ss.network.toLowerCase() : "";
-      const sec = typeof ss.security === "string" ? ss.security.toLowerCase() : "";
-      if ((net === "tcp" || net === "raw") && (sec === "reality" || sec === "tls")) {
-        defaultFlow = "xtls-rprx-vision";
-      }
+  if (defaultFlow === "" && protocol.toLowerCase() === "vless" && ss !== null) {
+    const net = typeof ss.network === "string" ? ss.network.toLowerCase() : "";
+    if ((net === "tcp" || net === "raw") && (security === "reality" || security === "tls")) {
+      defaultFlow = "xtls-rprx-vision";
     }
   }
 
@@ -800,6 +958,8 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
     port,
     protocol,
     remark,
+    ...(inboundTag !== undefined ? { tag: inboundTag } : {}),
+    security,
     enabled,
     defaultFlow,
     requiresRoutingConfirm: port === 443,
@@ -870,6 +1030,10 @@ export interface XuiSurgicalPort443RouteInput {
   readonly exitKey: string;
   readonly role: "primary" | "live" | "app" | "backup";
   readonly channelMode?: XuiPort443ChannelMode;
+  readonly inboundPort?: number;
+  readonly inboundTag?: string | null;
+  readonly explicitOutboundTag?: string | null;
+  readonly blockQuicUdp?: boolean;
 }
 
 export interface XuiSurgicalPort443RouteResult {
@@ -1269,12 +1433,39 @@ export function parseXrayResidentialTopology(
   };
 }
 
-function stripPort443UserFromRules(
+function buildInboundCandidateTags(
+  inboundPort: number,
+  inboundTag?: string | null,
+): { readonly primaryTags: string[]; readonly matchSetLower: Set<string> } {
+  const primaryTags: string[] = [];
+  const pushUnique = (val: string | null | undefined): void => {
+    const trimmed = (val ?? "").trim();
+    if (trimmed.length === 0) return;
+    if (!primaryTags.some((t) => t.toLowerCase() === trimmed.toLowerCase())) {
+      primaryTags.push(trimmed);
+    }
+  };
+  if (inboundPort === 443) {
+    pushUnique("inbound-443");
+    pushUnique("in-443-tcp");
+    pushUnique(inboundTag);
+  } else {
+    pushUnique(inboundTag);
+    pushUnique(`inbound-${inboundPort}`);
+    pushUnique(`in-${inboundPort}-tcp`);
+  }
+  const matchSetLower = new Set<string>(primaryTags.map((t) => t.toLowerCase()));
+  matchSetLower.add(`in-${inboundPort}-udp`);
+  matchSetLower.add(`in-${inboundPort}`);
+  return { primaryTags, matchSetLower };
+}
+
+function stripClientUserFromRules(
   rules: readonly unknown[],
   clientEmail: string,
+  matchTagsLower?: ReadonlySet<string>,
 ): Array<Record<string, unknown>> {
   const emailLower = clientEmail.trim().toLowerCase();
-  const port443Tags = new Set(["inbound-443", "in-443-tcp", "in-443-udp", "in-443"]);
   const nextRules: Array<Record<string, unknown>> = [];
 
   for (const rawRule of rules) {
@@ -1283,13 +1474,14 @@ function stripPort443UserFromRules(
     }
     const rule = { ...(rawRule as Record<string, unknown>) };
     if (Array.isArray(rule.user) && rule.user.length > 0) {
-      const appliesTo443 =
+      const applies =
+        matchTagsLower === undefined ||
         !Array.isArray(rule.inboundTag) ||
         rule.inboundTag.length === 0 ||
         rule.inboundTag.some(
-          (t) => typeof t === "string" && port443Tags.has(t.trim().toLowerCase()),
+          (t) => typeof t === "string" && matchTagsLower.has(t.trim().toLowerCase()),
         );
-      if (appliesTo443) {
+      if (applies) {
         const remainingUsers = rule.user.filter(
           (u) => !(typeof u === "string" && u.trim().toLowerCase() === emailLower),
         );
@@ -1304,19 +1496,29 @@ function stripPort443UserFromRules(
   return nextRules;
 }
 
-function isPort443CatchAllBlackholeRule(
+function isApiSelfInboundRule(rule: Record<string, unknown>): boolean {
+  if (!Array.isArray(rule.inboundTag) || rule.inboundTag.length === 0) return false;
+  return rule.inboundTag.every(
+    (t) => typeof t === "string" && t.trim().toLowerCase() === "api",
+  );
+}
+
+function isPortWideShadowingRule(
   rule: Record<string, unknown>,
-  blackholeTagsLower: ReadonlySet<string>,
+  matchTagsLower: ReadonlySet<string>,
 ): boolean {
+  if (isApiSelfInboundRule(rule)) return false;
   if (isDestinationSpecificRule(rule)) return false;
   if (Array.isArray(rule.user) && rule.user.length > 0) return false;
-  const outTag = typeof rule.outboundTag === "string" ? rule.outboundTag.trim().toLowerCase() : "";
-  if (!blackholeTagsLower.has(outTag)) return false;
-  if (!Array.isArray(rule.inboundTag) || rule.inboundTag.length === 0) return false;
-  return rule.inboundTag.some((t) => {
-    const norm = typeof t === "string" ? t.trim().toLowerCase() : "";
-    return norm === "inbound-443" || norm === "in-443-tcp";
-  });
+  const outTag = typeof rule.outboundTag === "string" ? rule.outboundTag.trim() : "";
+  if (outTag.length === 0) return false;
+  // Global catch-all without inboundTag and without user also shadows any rule placed below it
+  if (!Array.isArray(rule.inboundTag) || rule.inboundTag.length === 0) {
+    return true;
+  }
+  return rule.inboundTag.some(
+    (t) => typeof t === "string" && matchTagsLower.has(t.trim().toLowerCase()),
+  );
 }
 
 function isPrivateIpDestinationBlockRule(
@@ -1333,7 +1535,11 @@ function isPrivateIpDestinationBlockRule(
   );
 }
 
-export function hasPort443CatchAllBlackhole(xraySettingJson: string): boolean {
+export function hasInboundCatchAllBlackhole(
+  xraySettingJson: string,
+  inboundPort: number,
+  inboundTag?: string | null,
+): boolean {
   try {
     const parsed = JSON.parse(xraySettingJson) as Record<string, unknown>;
     const classified = classifyXrayOutbounds(parsed.outbounds);
@@ -1343,16 +1549,23 @@ export function hasPort443CatchAllBlackhole(xraySettingJson: string): boolean {
         ? (parsed.routing as Record<string, unknown>)
         : null;
     const rules = Array.isArray(routingObj?.rules) ? routingObj.rules : [];
-    return rules.some(
-      (r) =>
-        typeof r === "object" &&
-        r !== null &&
-        !Array.isArray(r) &&
-        isPort443CatchAllBlackholeRule(r as Record<string, unknown>, classified.blackholeTagsLower),
-    );
+    const { matchSetLower } = buildInboundCandidateTags(inboundPort, inboundTag);
+    for (const rawRule of rules) {
+      if (typeof rawRule !== "object" || rawRule === null || Array.isArray(rawRule)) continue;
+      const rule = rawRule as Record<string, unknown>;
+      if (!isPortWideShadowingRule(rule, matchSetLower)) continue;
+      const outTag = typeof rule.outboundTag === "string" ? rule.outboundTag.trim().toLowerCase() : "";
+      // First port-wide or global catch-all rule determines unrouted client fallback!
+      return classified.blackholeTagsLower.has(outTag);
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+export function hasPort443CatchAllBlackhole(xraySettingJson: string): boolean {
+  return hasInboundCatchAllBlackhole(xraySettingJson, 443);
 }
 
 export function inferExistingPort443ChannelMode(params: {
@@ -1389,7 +1602,7 @@ export function removeSurgicalPort443ClientRoute(
       ? { ...(parsed.routing as Record<string, unknown>) }
       : { domainStrategy: "AsIs", rules: [] };
   const rawRules = Array.isArray(routingObj.rules) ? routingObj.rules : [];
-  routingObj.rules = stripPort443UserFromRules(rawRules, clientEmail);
+  routingObj.rules = stripClientUserFromRules(rawRules, clientEmail);
   return JSON.stringify({ ...parsed, routing: routingObj }, null, 2);
 }
 
@@ -1411,11 +1624,40 @@ export function applySurgicalPort443ClientRoute(
     );
   }
 
+  const port =
+    typeof input.inboundPort === "number" &&
+    Number.isSafeInteger(input.inboundPort) &&
+    input.inboundPort >= 1 &&
+    input.inboundPort <= 65535
+      ? input.inboundPort
+      : 443;
+
   const classified = classifyXrayOutbounds(parsed.outbounds);
   const desiredKeyLower = input.exitKey.trim().toLowerCase();
-  const targetGroup = classified.exitGroups.find(
-    (g) => g.exitKey.toLowerCase() === desiredKeyLower,
-  );
+  const explicitTagLower = (input.explicitOutboundTag ?? "").trim().toLowerCase();
+  const desiredHostOnly = desiredKeyLower.replace(/:\d+$/, "");
+
+  let targetGroup =
+    explicitTagLower.length > 0
+      ? classified.exitGroups.find((g) =>
+          g.allTags.some((t) => t.toLowerCase() === explicitTagLower),
+        )
+      : undefined;
+  if (targetGroup === undefined) {
+    targetGroup = classified.exitGroups.find(
+      (g) =>
+        g.exitKey.toLowerCase() === desiredKeyLower ||
+        g.allTags.some((t) => t.toLowerCase() === desiredKeyLower),
+    );
+  }
+  if (targetGroup === undefined && desiredHostOnly !== desiredKeyLower) {
+    const hostMatches = classified.exitGroups.filter(
+      (g) => g.exitKey.toLowerCase() === desiredHostOnly,
+    );
+    if (hostMatches.length === 1) {
+      targetGroup = hostMatches[0];
+    }
+  }
   if (targetGroup === undefined) {
     throw new XuiClientError(
       "upstream_error",
@@ -1431,9 +1673,16 @@ export function applySurgicalPort443ClientRoute(
 
   let useWgCarrierPair = false;
   let chosenOutboundTag: string | null = null;
+  const matchedExplicitTag =
+    explicitTagLower.length > 0
+      ? targetGroup.allTags.find((t) => t.toLowerCase() === explicitTagLower) ?? null
+      : null;
+
   if (wantsWgCarrier && targetGroup.liveTag !== null) {
     useWgCarrierPair = true;
     chosenOutboundTag = targetGroup.liveTag;
+  } else if (matchedExplicitTag !== null && matchedExplicitTag !== targetGroup.liveTag) {
+    chosenOutboundTag = matchedExplicitTag;
   } else if (wantsWgCarrier) {
     chosenOutboundTag = targetGroup.wgTag ?? targetGroup.appTag ?? targetGroup.allTags[0] ?? null;
   } else if (wantsWireguardFull) {
@@ -1467,16 +1716,21 @@ export function applySurgicalPort443ClientRoute(
     );
   }
 
+  const { primaryTags: inboundTags, matchSetLower } = buildInboundCandidateTags(
+    port,
+    input.inboundTag,
+  );
+
   const routingObj: Record<string, unknown> =
     typeof parsed.routing === "object" && parsed.routing !== null && !Array.isArray(parsed.routing)
       ? { ...(parsed.routing as Record<string, unknown>) }
       : { domainStrategy: "AsIs", rules: [] };
-  const cleanedRules = stripPort443UserFromRules(
+  const cleanedRules = stripClientUserFromRules(
     Array.isArray(routingObj.rules) ? routingObj.rules : [],
     input.clientEmail,
+    matchSetLower,
   );
 
-  const inboundTags = ["inbound-443", "in-443-tcp"];
   const trimmedEmail = input.clientEmail.trim();
   const newRules: Array<Record<string, unknown>> = useWgCarrierPair
     ? [
@@ -1496,6 +1750,18 @@ export function applySurgicalPort443ClientRoute(
         },
       ]
     : [
+        ...(input.blockQuicUdp === true && classified.blackholeTagsLower.size > 0
+          ? [
+              {
+                type: "field",
+                network: "udp",
+                port: "443",
+                user: [trimmedEmail],
+                inboundTag: inboundTags,
+                outboundTag: classified.primaryBlackholeTag,
+              },
+            ]
+          : []),
         {
           type: "field",
           network: "tcp,udp",
@@ -1505,28 +1771,41 @@ export function applySurgicalPort443ClientRoute(
         },
       ];
 
-  const catchAllIdx = cleanedRules.findIndex((r) =>
-    isPort443CatchAllBlackholeRule(r, classified.blackholeTagsLower),
-  );
+  // Must insert AFTER api self-rule and STRICTLY ABOVE any shadowing port-wide rule (e.g. in-10002-tcp -> residential-2 or inbound-443 -> blocked),
+  // global catch-all, or (for wg_carrier) private-IP block rule!
+  let minInsertIdx = 0;
+  while (
+    minInsertIdx < cleanedRules.length &&
+    isApiSelfInboundRule(cleanedRules[minInsertIdx]!)
+  ) {
+    minInsertIdx += 1;
+  }
 
-  if (useWgCarrierPair) {
-    // Soft-router WG carrier uses freedom redirect for local 127.0.0.1:51820 encapsulated packets,
-    // so place it above the 127.0.0.0/8 private-IP block rule (and always above :443 catch-all).
-    const privateBlockIdx = cleanedRules.findIndex((r) =>
-      isPrivateIpDestinationBlockRule(r, classified.blackholeTagsLower),
-    );
-    const insertIdx =
-      privateBlockIdx >= 0 && (catchAllIdx < 0 || privateBlockIdx < catchAllIdx)
-        ? privateBlockIdx
-        : catchAllIdx >= 0
-          ? catchAllIdx
-          : cleanedRules.length;
+  const shadowIdx = cleanedRules.findIndex(
+    (r, idx) => idx >= minInsertIdx && isPortWideShadowingRule(r, matchSetLower),
+  );
+  const privateBlockIdx = useWgCarrierPair
+    ? cleanedRules.findIndex(
+        (r, idx) =>
+          idx >= minInsertIdx &&
+          isPrivateIpDestinationBlockRule(r, classified.blackholeTagsLower),
+      )
+    : -1;
+
+  let insertIdx = -1;
+  if (shadowIdx >= 0 && privateBlockIdx >= 0) {
+    insertIdx = Math.min(shadowIdx, privateBlockIdx);
+  } else if (shadowIdx >= 0) {
+    insertIdx = shadowIdx;
+  } else if (privateBlockIdx >= 0) {
+    insertIdx = privateBlockIdx;
+  }
+
+  if (insertIdx >= 0) {
     cleanedRules.splice(insertIdx, 0, ...newRules);
-  } else if (catchAllIdx >= 0) {
-    cleanedRules.splice(catchAllIdx, 0, ...newRules);
   } else {
     cleanedRules.push(...newRules);
-    if (classified.blackholeTagsLower.size > 0) {
+    if (port === 443 && classified.blackholeTagsLower.size > 0) {
       cleanedRules.push({
         type: "field",
         network: "tcp,udp",
@@ -1547,7 +1826,20 @@ export function applySurgicalPort443ClientRoute(
   };
 }
 
-function unwrapXrayTemplateResponseObj(rawObj: unknown): XuiXrayTemplateSnapshot | null {
+function fixedTemplateSourceDigest(value: unknown): string {
+  function sorted(entry: unknown): unknown {
+    if (Array.isArray(entry)) return entry.map(sorted);
+    if (entry && typeof entry === "object") {
+      const record = entry as Record<string,unknown>;
+      return Object.fromEntries(Object.keys(record).sort().map((key) => [key,sorted(record[key])]));
+    }
+    return entry;
+  }
+  const canonical = JSON.stringify(sorted(value)).replace(/\u2028/g,"\\u2028").replace(/\u2029/g,"\\u2029");
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function unwrapXrayTemplateResponseObj(rawObj: unknown, hashSource = false): XuiXrayTemplateSnapshot | null {
   let candidate: unknown = rawObj;
   if (typeof candidate === "string") {
     const trimmed = candidate.trim();
@@ -1573,6 +1865,7 @@ function unwrapXrayTemplateResponseObj(rawObj: unknown): XuiXrayTemplateSnapshot
           return {
             xraySettingJson: JSON.stringify(validated, null, 2),
             outboundTestUrl,
+            ...(hashSource ? {sourceTemplateSha256:fixedTemplateSourceDigest(validated)} : {}),
           };
         }
       } catch {
@@ -1586,6 +1879,7 @@ function unwrapXrayTemplateResponseObj(rawObj: unknown): XuiXrayTemplateSnapshot
       return {
         xraySettingJson: JSON.stringify(record.xraySetting, null, 2),
         outboundTestUrl,
+        ...(hashSource ? {sourceTemplateSha256:fixedTemplateSourceDigest(record.xraySetting)} : {}),
       };
     }
   }
@@ -1946,7 +2240,19 @@ function synthesizeClientShareLinksFromRawInbounds(
 }
 
 export class HttpXuiClient implements XuiClient {
+  readonly routerSlotRuntime?: RouterSlotRuntime;
+  readonly readResidentialManagementPackageContext?: XuiClient["readResidentialManagementPackageContext"];
+  readonly closeFixedRouterAdmission?: XuiClient["closeFixedRouterAdmission"];
+  readonly requestLocalFixedPeer?: XuiClient["requestLocalFixedPeer"];
+  readonly verifyRouterDailyPath?: XuiClient["verifyRouterDailyPath"];
+  readonly verifyRouterWireGuardPath?: XuiClient["verifyRouterWireGuardPath"];
   private readonly allowLocalLoopback: boolean;
+  private readonly managedResidentialAllowLoopback: boolean;
+  private readonly nativeLocalManagedCore: boolean;
+  private readonly nativeLocalTrialLifecycle: boolean;
+  private readonly nativeLocalFixedMaintenance: boolean;
+  private readonly localSlotBinder?: HttpXuiClientOptions["localSlotBinder"];
+  private readonly managedResidentialDatabase?: DatabaseConnection;
   private readonly timeoutMs: number;
   private readonly panelBillingFactorCache = new Map<
     string,
@@ -1955,13 +2261,599 @@ export class HttpXuiClient implements XuiClient {
 
   constructor(options: HttpXuiClientOptions = {}) {
     this.allowLocalLoopback = options.allowLocalLoopback === true;
+    this.managedResidentialAllowLoopback = options.managedResidentialInventory?.allowLocalLoopback === true;
     this.timeoutMs = options.timeoutMs ?? XUI_REQUEST_TIMEOUT_MS;
+    this.nativeLocalManagedCore = this.allowLocalLoopback && options.nativeLocalManagedCore === true;
+    this.nativeLocalTrialLifecycle = this.nativeLocalManagedCore && options.nativeLocalTrialLifecycle === true;
+    this.localSlotBinder = this.nativeLocalManagedCore ? options.localSlotBinder : undefined;
+    this.managedResidentialDatabase = options.managedResidentialDatabase;
+    this.nativeLocalFixedMaintenance =
+      this.nativeLocalManagedCore &&
+      options.nativeLocalFixedMaintenance === true &&
+      typeof this.localSlotBinder?.assertLocalMaintenanceScope === "function";
+    if (options.nativeFixedAdmission === true || this.nativeLocalManagedCore) {
+      this.closeFixedRouterAdmission = this.requestFixedAdmissionClosure.bind(this);
+    }
+    if (this.allowLocalLoopback && options.nativeLocalFixedPeer === true) {
+      this.requestLocalFixedPeer = this.requestIsolatedLocalPeer.bind(this);
+    }
+    if (options.routerPathVerifier) {
+      const verifier = createConfiguredRouterPathVerifier(options.routerPathVerifier);
+      this.verifyRouterDailyPath = verifier.verifyRouterDailyPath;
+      this.verifyRouterWireGuardPath = verifier.verifyRouterWireGuardPath;
+    }
+    const baseRuntime = options.routerSlotRuntime;
+    const localAuthority = options.localFixedPeerAuthority;
+    const peerAuthority = this.requestLocalFixedPeer ? localAuthority : undefined;
+    const configuredRuntime = baseRuntime ?? (this.nativeLocalManagedCore ? this.localStageRuntime(options.localPairedDeviceKeys) : undefined);
+    const binder = this.nativeLocalManagedCore ? options.localSlotBinder : undefined;
+    const localWiredBase = configuredRuntime && (peerAuthority || this.nativeLocalManagedCore)
+      ? this.withLocalFixedRuntime(configuredRuntime,peerAuthority)
+      : configuredRuntime;
+    const localWired = localWiredBase && binder
+      ? {
+          ...localWiredBase,
+          bindLocalGenerationScope: binder.bindLocalGenerationScope,
+          releaseLocalGenerationScope: binder.releaseLocalGenerationScope,
+        }
+      : localWiredBase;
+
+    if (options.managedResidentialInventory) {
+      const trustedInventory = options.managedResidentialInventory;
+      this.readResidentialManagementPackageContext = (target) => {
+        const host = findTrustedResidentialHost(
+          trustedInventory,
+          target.hostId,
+          target.carrierExitId,
+          target.egressIp,
+        );
+        if (!host) return null;
+        return {
+          authoritativeRegion: host.authoritativeRegion,
+          approvedManagementJump: trustedInventory.approvedManagementJump ?? null,
+          backupApprovedManagementJump: trustedInventory.backupApprovedManagementJump ?? null,
+          managementWhitelist: host.managementWhitelist ?? null,
+          backupManagementWhitelist: host.backupManagementWhitelist ?? null,
+          allowLocalLoopback: trustedInventory.allowLocalLoopback === true,
+          ...(trustedInventory.maxJumpVerificationAgeMs !== undefined
+            ? { maxJumpVerificationAgeMs: trustedInventory.maxJumpVerificationAgeMs }
+            : {}),
+        };
+      };
+      const managedPeers = createManagedResidentialPeerHandlers(
+        options.managedResidentialInventory,
+        this.requestManagedRouterPeer.bind(this),
+        {
+          ...(options.managedResidentialDatabase !== undefined ? { database: options.managedResidentialDatabase } : {}),
+          ...(options.verifyManagementJumpLive !== undefined ? { verifyJumpLive: options.verifyManagementJumpLive } : {}),
+        },
+      );
+      const unavailable = async (): Promise<never> => {
+        throw new XuiClientError("upstream_error", "Router relay staging runtime unavailable");
+      };
+      const deferredPeerReject = async (): Promise<never> => {
+        throw new XuiClientError("upstream_error", "Managed residential peers require authenticated device pairing");
+      };
+      this.routerSlotRuntime = {
+        ...(localWired ? {
+          prepareFixedTopology: localWired.prepareFixedTopology?.bind(localWired),
+          readFixedTopology: localWired.readFixedTopology?.bind(localWired),
+          readFixedBaseline: localWired.readFixedBaseline?.bind(localWired),
+          writeRelay: localWired.writeRelay.bind(localWired),
+          readRelay: localWired.readRelay.bind(localWired),
+          readRetiredCounters: localWired.readRetiredCounters?.bind(localWired),
+          readManagedMeter: localWired.readManagedMeter?.bind(localWired),
+          runLocalLifecycle: localWired.runLocalLifecycle?.bind(localWired),
+          ...(localWired.bindLocalGenerationScope ? { bindLocalGenerationScope: localWired.bindLocalGenerationScope } : {}),
+          ...(localWired.releaseLocalGenerationScope ? { releaseLocalGenerationScope: localWired.releaseLocalGenerationScope } : {}),
+        } : {
+          writeRelay: unavailable,
+          readRelay: unavailable,
+        }),
+        readPeerSlots: managedPeers.readPeerSlots,
+        writePeer: deferredPeerReject,
+        readPeer: managedPeers.readPeer,
+        readPairedDeviceKeys: options.readAuthenticatedPairedKeys ?? localWired?.readPairedDeviceKeys?.bind(localWired),
+        readPairedPeer: managedPeers.readPairedPeer,
+        writePairedPeer: managedPeers.writePairedPeer,
+      };
+    } else if (localWired && options.readAuthenticatedPairedKeys) {
+      this.routerSlotRuntime = {
+        ...localWired,
+        readPairedDeviceKeys: options.readAuthenticatedPairedKeys,
+      };
+    } else {
+      this.routerSlotRuntime = localWired;
+    }
+  }
+
+  private withLocalFixedRuntime(runtime: RouterSlotRuntime, authority?: XuiLocalRouterPeerAuthority): RouterSlotRuntime {
+    const native = async (generation: number, peer: RouterPairedPeer, action: XuiLocalRouterPeerAction) => {
+      const auth = await authority?.(generation,peer);
+      if (!auth) throw new XuiClientError("upstream_error", "Isolated router peer authority unconfirmed");
+      const {role,cidr,serverAddress,clientAddress,devicePublicKey} = peer;
+      return this.requestIsolatedLocalPeer(auth,{generation,role,cidr,serverAddress,clientAddress,publicKey:devicePublicKey},action);
+    };
+    return {
+      prepareFixedTopology: this.nativeLocalFixedMaintenance
+        ? this.prepareLocalFixedTopology.bind(this)
+        : runtime.prepareFixedTopology?.bind(runtime),
+      readFixedTopology:this.nativeLocalManagedCore ? this.readNativeFixedTopology.bind(this) : runtime.readFixedTopology?.bind(runtime),
+      readFixedBaseline:this.nativeLocalManagedCore ? this.readNativeStageBaseline.bind(this)
+        : runtime.readFixedBaseline?.bind(runtime),
+      readPeerSlots:runtime.readPeerSlots.bind(runtime),
+      writePeer:runtime.writePeer.bind(runtime),
+      readPeer:runtime.readPeer.bind(runtime),
+      writeRelay:this.nativeLocalManagedCore ? this.writeNativeFixedStage.bind(this) : runtime.writeRelay.bind(runtime),
+      readRelay:this.nativeLocalManagedCore ? this.inspectNativeFixedStage.bind(this) : runtime.readRelay.bind(runtime),
+      readRetiredCounters:this.nativeLocalManagedCore ? this.readManagedFixedRetirement.bind(this)
+        : runtime.readRetiredCounters?.bind(runtime),
+      readManagedMeter:this.nativeLocalManagedCore ? this.readManagedMeter.bind(this)
+        : runtime.readManagedMeter?.bind(runtime),
+      runLocalLifecycle:this.nativeLocalTrialLifecycle ? this.runNativeLocalLifecycle.bind(this)
+        : runtime.runLocalLifecycle?.bind(runtime),
+      readPairedDeviceKeys:runtime.readPairedDeviceKeys?.bind(runtime),
+      readPairedPeer: authority ? async (generation,peer) => await native(generation,peer,"read") ? peer : null
+        : runtime.readPairedPeer?.bind(runtime),
+      writePairedPeer: authority ? async (fence,peer,action) => {
+        if (fence.operation !== `${action}_peer:${peer.role}`) {
+          throw new XuiClientError("upstream_error", "Isolated router peer operation invalid");
+        }
+        await native(fence.generation,peer,action);
+        return {...fence,outcome:"applied",noSharedRestart:true};
+      } : runtime.writePairedPeer?.bind(runtime),
+    };
+  }
+
+  private localStageRuntime(readPairedDeviceKeys?: RouterSlotRuntime["readPairedDeviceKeys"]): RouterSlotRuntime {
+    const peerUnavailable = async (): Promise<never> => {
+      throw new XuiClientError("upstream_error","Trusted fixed peer inventory or executor is unavailable");
+    };
+    // The standalone local relay adapter has no trustworthy peer inventory.
+    return {
+      readPeerSlots:peerUnavailable,writePeer:peerUnavailable,readPeer:peerUnavailable,
+      readPairedDeviceKeys,
+      writeRelay:this.writeNativeFixedStage.bind(this),
+      readRelay:this.inspectNativeFixedStage.bind(this),
+    };
+  }
+
+  private templatesTopologyEqual(left: XuiXrayTemplateSnapshot | null, right: XuiXrayTemplateSnapshot): boolean {
+    if (!left) return false;
+    try {
+      const a = JSON.parse(left.xraySettingJson) as Record<string, unknown>;
+      const b = JSON.parse(right.xraySettingJson) as Record<string, unknown>;
+      return isDeepStrictEqual(a.outbounds, b.outbounds) && isDeepStrictEqual(a.routing, b.routing);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Explicitly opt-in isolated local operator maintenance path for prepareRouterFixedGroup.
+   * Reuses normal HttpXuiClient.updateXrayTemplate (which restarts only this isolated loopback
+   * 3X core), verifies persisted + running core topology readback, and fails closed on any
+   * drift, active/ambiguous generation, existing customer client, or restart/digest error.
+   */
+  private async prepareLocalFixedTopology(
+    auth: XuiNodeAuth,
+    input: Parameters<NonNullable<RouterSlotRuntime["prepareFixedTopology"]>>[1],
+  ): Promise<{ readonly groupId: string; readonly managementTarget: string; readonly isolatedMaintenance: true }> {
+    if (!this.nativeLocalFixedMaintenance || !this.localSlotBinder?.assertLocalMaintenanceScope) {
+      throw new RouterSlotError("router_fixed_maintenance_unavailable");
+    }
+    const entry = this.localSlotBinder.assertLocalMaintenanceScope(auth, input);
+
+    if (this.managedResidentialDatabase) {
+      const activeLeases = this.managedResidentialDatabase
+        .prepare("SELECT 1 FROM router_slot_leases WHERE state IN ('applying', 'ready', 'releasing', 'frozen') LIMIT 1")
+        .all();
+      const activeRelayClaims = this.managedResidentialDatabase
+        .prepare("SELECT 1 FROM router_slot_claims WHERE kind = 'relay_work' LIMIT 1")
+        .all();
+      if (activeLeases.length > 0 || activeRelayClaims.length > 0) {
+        throw new RouterSlotError("router_fixed_group_occupied");
+      }
+    }
+
+    const roleEmailsLower = new Set<string>(entry.emails.map((email) => email.toLowerCase()));
+    const assertIsolatedEmptyInbound = async () => {
+      const inbounds = await this.listInbounds(auth);
+      const targetInbound = inbounds.find(
+        (inb) =>
+          inb.id === entry.inboundId &&
+          inb.tag === entry.inboundTag &&
+          inb.port === entry.inboundPort &&
+          inb.protocol.toLowerCase() === "vless" &&
+          inb.enabled,
+      );
+      if (
+        !targetInbound ||
+        targetInbound.clients.length !== 0 ||
+        inbounds.some((inb) => inb.clients.some((c) => roleEmailsLower.has(c.clientEmail.trim().toLowerCase())))
+      ) {
+        throw new RouterSlotError("router_fixed_group_occupied");
+      }
+    };
+    await assertIsolatedEmptyInbound();
+
+    const current = await this.getXrayTemplate(auth);
+    if (
+      !current ||
+      (input.previous.sourceTemplateSha256 !== undefined &&
+        current.sourceTemplateSha256 !== input.previous.sourceTemplateSha256) ||
+      !this.templatesTopologyEqual(current, input.previous)
+    ) {
+      throw new RouterSlotError("router_fixed_routes_changed");
+    }
+    const runningBefore = await this.readNativeFixedTopology(auth, input.relay, current);
+    if (!this.templatesTopologyEqual(runningBefore, input.previous)) {
+      throw new RouterSlotError("router_fixed_routes_changed");
+    }
+
+    await this.updateXrayTemplate(auth, input.next);
+
+    const stored = await this.getXrayTemplate(auth);
+    if (!stored || !this.templatesTopologyEqual(stored, input.next)) {
+      throw new RouterSlotError("router_fixed_routes_changed");
+    }
+
+    const deadlineMs = Date.now() + 6_000;
+    let verifiedRunning: XuiXrayTemplateSnapshot | null = null;
+    while (true) {
+      try {
+        const candidate = await this.readNativeFixedTopology(auth, input.relay, stored);
+        if (this.templatesTopologyEqual(candidate, input.next)) {
+          verifiedRunning = candidate;
+          break;
+        }
+      } catch {
+        // Restarted local 3X core may take a brief interval to bind its gRPC API port.
+      }
+      if (Date.now() >= deadlineMs) {
+        break;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    }
+    if (!verifiedRunning) {
+      throw new RouterSlotError("router_fixed_routes_changed");
+    }
+    await assertIsolatedEmptyInbound();
+
+    return {
+      groupId: input.groupId,
+      managementTarget: input.relay.managementTarget,
+      isolatedMaintenance: true as const,
+    };
+  }
+
+  private async readNativeFixedTopology(auth: XuiNodeAuth, relay: Pick<RouterLeasedRelay,"nodeId" | "managementTarget">,
+    expected?: XuiXrayTemplateSnapshot | null) {
+    const base = normalizeXuiBaseUrl(auth.baseUrl,this.allowLocalLoopback);
+    if (base.hostname !== "127.0.0.1" || !Number.isSafeInteger(relay.nodeId) || relay.nodeId <= 0 ||
+        createHash("sha256").update(auth.baseUrl).digest("hex") !== relay.managementTarget) {
+      throw new XuiClientError("upstream_error","Fixed router topology scope invalid");
+    }
+    const template = expected === undefined ? await this.getXrayTemplate(auth) : expected;
+    const operation = `close_admission:${relay.nodeId}`;
+    const response = await sendJsonRequest(buildEndpointUrl(base,"/panel/api/router-admission"),{
+      method:"POST",apiToken:auth.apiToken,allowLocalLoopback:true,timeoutMs:this.timeoutMs,
+      body:{action:"fixed_topology",operation},
+    });
+    const proof = parseJsonObjectOrRecord(response.json.obj);
+    if (response.status !== 200 || response.json.success !== true || !template?.sourceTemplateSha256 ||
+        proof?.operation !== operation || proof.templateSha256 !== template.sourceTemplateSha256 ||
+        typeof proof.runningSha256 !== "string" || !/^[a-f0-9]{64}$/.test(proof.runningSha256) ||
+        typeof proof.instance !== "string" || !/^[a-f0-9]{32}$/.test(proof.instance)) {
+      throw new XuiClientError("upstream_error","Fixed router running topology unconfirmed");
+    }
+    return {xraySettingJson:template.xraySettingJson,outboundTestUrl:template.outboundTestUrl};
+  }
+
+  private async readNativeStageBaseline(auth: XuiNodeAuth, fence: RouterMutationFence, relay: RouterLeasedRelay) {
+    if (fence.operation !== `stage_relay:${relay.nodeId}`) {
+      throw new XuiClientError("upstream_error","Fixed router baseline operation invalid");
+    }
+    const evidence = await this.managedAdmissionRequest(auth,fence,relay,"fixed_baseline",relay.fixtureInboundPort);
+    if (evidence.phase !== "vacant") throw new XuiClientError("upstream_error","Fixed router baseline unavailable");
+    return {...fence,priorUsageSettled:true as const,admissionClosed:true as const,sessionsEnded:true as const,
+      counters:this.zeroNativeStageCounters(evidence,relay)};
+  }
+
+  private zeroNativeStageCounters(evidence: Record<string,unknown>,relay: RouterLeasedRelay) {
+    if (!Array.isArray(evidence.clients) || evidence.clients.length !== relay.clients.length) {
+      throw new XuiClientError("upstream_error","Fixed router stage identities incomplete");
+    }
+    return relay.clients.map((client) => {
+      const candidates = (evidence.clients as unknown[]).map(parseJsonObjectOrRecord)
+        .filter((row) => row?.clientUuid === client.clientUuid);
+      const row = candidates[0];
+      if (candidates.length !== 1 || !row || row.clientEmail !== client.clientEmail || row.subId !== client.subId ||
+          row.flow !== client.flow || row.rawUp !== 0 || row.rawDown !== 0) {
+        throw new XuiClientError("upstream_error","Fixed router stage baseline unproven");
+      }
+      return {...client,rawUp:0,rawDown:0};
+    });
+  }
+
+  private async writeNativeFixedStage(auth: XuiNodeAuth, fence: RouterMutationFence,
+    input: Parameters<RouterSlotRuntime["writeRelay"]>[2]): Promise<RouterMutationTerminal> {
+    const {action,relay} = input;
+    if (action === "remove" || (action === "stage_fixed"
+        ? fence.operation !== `stage_relay:${relay.nodeId}`
+        : fence.operation !== `remove_relay:${relay.nodeId}` && fence.operation !== `rollback_relay:${relay.nodeId}`)) {
+      throw new XuiClientError("upstream_error","Fixed router managed write scope invalid");
+    }
+    if (action === "stage_fixed" && (relay.initialCounters?.length !== relay.clients.length ||
+        relay.clients.some((client) => !relay.initialCounters?.some((counter) =>
+          counter.clientUuid === client.clientUuid && counter.clientEmail === client.clientEmail &&
+          counter.inboundId === client.inboundId && counter.subId === client.subId && counter.flow === client.flow &&
+          counter.rawUp === 0 && counter.rawDown === 0)))) {
+      throw new XuiClientError("upstream_error","Fixed router closed baseline absent");
+    }
+    const settlement = input.settlement;
+    if (action === "remove_fixed" && (!settlement?.managedInstance ||
+        settlement.generation !== fence.generation || settlement.operation !== fence.operation ||
+        settlement.counters.length !== relay.clients.length ||
+        relay.clients.some((client) => settlement.counters.filter((row) =>
+          row.clientUuid === client.clientUuid && row.clientEmail === client.clientEmail &&
+          row.subId === client.subId && row.flow === client.flow && row.inboundId === client.inboundId &&
+          row.sessionsEnded === true && [row.rawUp,row.rawDown].every((value) => Number.isSafeInteger(value) && value >= 0)
+        ).length !== 1))) {
+      throw new XuiClientError("upstream_error","Fixed router settlement proof absent");
+    }
+    const evidence = await this.managedAdmissionRequest(auth,fence,relay,action,relay.fixtureInboundPort,settlement);
+    if (evidence.phase !== (action === "stage_fixed" ? "prepared" : "removed")) {
+      throw new XuiClientError("upstream_error","Fixed router managed write unconfirmed");
+    }
+    if (action === "stage_fixed") this.zeroNativeStageCounters(evidence,relay);
+    return {...fence,outcome:"applied",noSharedRestart:true};
+  }
+
+  private async inspectNativeFixedStage(auth: XuiNodeAuth,relay: RouterLeasedRelay,generation?: number) {
+    if (generation === undefined) throw new XuiClientError("upstream_error","Fixed router generation absent");
+    const evidence = await this.managedAdmissionRequest(auth,{generation,operation:`inspect_relay:${relay.nodeId}`},
+      relay,"inspect_fixed",relay.fixtureInboundPort);
+    if (evidence.phase === "vacant" || evidence.phase === "removed") return null;
+    if (evidence.phase !== "prepared") throw new XuiClientError("upstream_error","Fixed router stage unconfirmed");
+    const counters = this.zeroNativeStageCounters(evidence,relay);
+    const inbound = (await this.listInbounds(auth)).find((item) =>
+      item.id === relay.clients[0]?.inboundId && item.tag === relay.fixedInboundTag &&
+      item.port === (relay.fixtureInboundPort ?? 443) && item.protocol === "vless");
+    if (!inbound || !inbound.enabled) throw new XuiClientError("upstream_error","Fixed router inbound unconfirmed");
+    const clients = counters.map((counter) => {
+      const matching = inbound.clients.filter((client) =>
+        client.clientUuid === counter.clientUuid || client.clientEmail.toLowerCase() === counter.clientEmail);
+      const row = matching[0];
+      if (matching.length !== 1 || !row || row.clientUuid !== counter.clientUuid || row.clientEmail !== counter.clientEmail ||
+          row.subId !== counter.subId || row.flow !== counter.flow || row.enabled || row.rawUp !== 0 || row.rawDown !== 0) {
+        throw new XuiClientError("upstream_error","Fixed router disabled identity unconfirmed");
+      }
+      // The managed node just independently proved this generation is
+      // prepared and has no admissions: it is the source of the zero.
+      return {...row,rawCountersVerified:true};
+    });
+    return {generation,clients};
+  }
+
+  private async requestIsolatedLocalPeer(
+    auth: XuiNodeAuth,
+    scope: XuiLocalRouterPeerScope,
+    action: XuiLocalRouterPeerAction,
+  ): Promise<boolean> {
+    const base = normalizeXuiBaseUrl(auth.baseUrl, this.allowLocalLoopback);
+    if (base.hostname !== "127.0.0.1" ||
+        !Number.isSafeInteger(scope.generation) || scope.generation <= 0 ||
+        !["read", "add", "remove"].includes(action) ||
+        !["e1_business", "e1_probe", "e2_business"].includes(scope.role)) {
+      throw new XuiClientError("upstream_error", "Isolated router peer scope invalid");
+    }
+    const operation = `${action}_peer:${scope.role}`;
+    const response = await sendJsonRequest(buildEndpointUrl(base, "/panel/api/router-peer"), {
+      method: "POST",
+      apiToken: auth.apiToken,
+      allowLocalLoopback: true,
+      timeoutMs: this.timeoutMs,
+      body: {action,scope,operation},
+    });
+    const observed = parseJsonObjectOrRecord(response.json.obj);
+    if (response.status !== 200 || response.json.success !== true || observed?.scope !== "isolated_local_device" ||
+        observed.generation !== scope.generation || observed.operation !== operation ||
+        typeof observed.present !== "boolean" || action === "add" && !observed.present ||
+        action === "remove" && observed.present) {
+      throw new XuiClientError("upstream_error", "Isolated router peer state unconfirmed");
+    }
+    return observed.present;
+  }
+
+  private async requestManagedRouterPeer(
+    auth: XuiNodeAuth,
+    scope: {
+      readonly generation: number;
+      readonly role: "e1_business" | "e1_probe" | "e2_business";
+      readonly cidr: string;
+      readonly serverAddress: string;
+      readonly clientAddress: string;
+      readonly publicKey?: string;
+    },
+    action: "read_slot" | "read" | "add" | "remove",
+    expectedHost: { readonly hostId: number; readonly carrierExitId: number; readonly egressIp: string },
+  ): Promise<boolean> {
+    const allowLoopback = this.allowLocalLoopback || this.managedResidentialAllowLoopback;
+    const base = normalizeXuiBaseUrl(auth.baseUrl, allowLoopback);
+    if (
+      !["read_slot", "read", "add", "remove"].includes(action) ||
+      !["e1_business", "e1_probe", "e2_business"].includes(scope.role) ||
+      (action !== "read_slot" && (!Number.isSafeInteger(scope.generation) || scope.generation <= 0)) ||
+      (action !== "read_slot" && (!scope.publicKey || typeof scope.publicKey !== "string"))
+    ) {
+      throw new XuiClientError("upstream_error", "Managed residential peer scope invalid");
+    }
+    const operation = action === "read_slot" ? `read_slot:${scope.role}` : `${action}_peer:${scope.role}`;
+    const response = await sendJsonRequest(buildEndpointUrl(base, "/panel/api/router-peer"), {
+      method: "POST",
+      apiToken: auth.apiToken,
+      allowLocalLoopback: allowLoopback,
+      timeoutMs: this.timeoutMs,
+      body: {
+        action,
+        scope: {
+          generation: scope.generation,
+          role: scope.role,
+          cidr: scope.cidr,
+          serverAddress: scope.serverAddress,
+          clientAddress: scope.clientAddress,
+          ...(scope.publicKey !== undefined ? { publicKey: scope.publicKey } : {}),
+        },
+        operation,
+      },
+    });
+    const observed = parseJsonObjectOrRecord(response.json.obj);
+    if (
+      response.status !== 200 ||
+      response.json.success !== true ||
+      observed?.scope !== "managed_residential_wg" ||
+      observed.hostId !== expectedHost.hostId ||
+      observed.carrierExitId !== expectedHost.carrierExitId ||
+      canonicalRouterIp(typeof observed.egressIp === "string" ? observed.egressIp : null) !==
+        canonicalRouterIp(expectedHost.egressIp) ||
+      observed.operation !== operation ||
+      typeof observed.present !== "boolean" ||
+      (action !== "read_slot" && observed.generation !== scope.generation) ||
+      (action === "add" && !observed.present) ||
+      (action === "remove" && observed.present)
+    ) {
+      throw new XuiClientError("upstream_error", "Managed residential peer state unconfirmed");
+    }
+    return observed.present;
+  }
+
+  private async managedAdmissionRequest(auth: XuiNodeAuth, fence: RouterMutationFence, relay: RouterLeasedRelay,
+    action: "close" | "close_managed" | "read_managed" | "read_managed_meter" | "fixed_baseline" | "stage_fixed" | "inspect_fixed" | "remove_fixed" |
+      RouterLocalLifecycleCommand, inboundPort = 443, settlement?: RouterRetirementProof, lifecycle?: RouterLocalLifecycleRequest) {
+    const inboundId = relay.clients[0]?.inboundId;
+    const base = normalizeXuiBaseUrl(auth.baseUrl,this.allowLocalLoopback);
+    if (!relay.fixedInboundTag || !inboundId || !Number.isSafeInteger(fence.generation) || fence.generation <= 0 ||
+        relay.clients.length !== 3 || relay.clients.some((client) => client.inboundId !== inboundId) ||
+        (inboundPort !== 443 && !this.allowLocalLoopback) ||
+        (action !== "close" && base.hostname !== "127.0.0.1")) {
+      throw new XuiClientError("upstream_error","Fixed router admission scope invalid");
+    }
+    const operation = `close_admission:${relay.nodeId}`;
+    const response = await sendJsonRequest(buildEndpointUrl(base,"/panel/api/router-admission"),{
+      method:"POST",apiToken:auth.apiToken,allowLocalLoopback:this.allowLocalLoopback,timeoutMs:this.timeoutMs,
+      body:{action,scope:{generation:fence.generation,operation,inboundId,inboundPort,inboundTag:relay.fixedInboundTag,
+        clients:relay.clients.map(({clientUuid,clientEmail,subId,flow}) => ({clientUuid,clientEmail,subId,flow})),
+      },...(action === "remove_fixed" && settlement ? {settlement:{instance:settlement.managedInstance,
+        counters:settlement.counters.map(({clientUuid,clientEmail,subId,flow,rawUp,rawDown}) =>
+          ({clientUuid,clientEmail,subId,flow,rawUp,rawDown})),
+      }} : {}),...(lifecycle ? {lifecycle} : {})},
+    });
+    const evidence = parseJsonObjectOrRecord(response.json.obj);
+    if (response.status !== 200 || response.json.success !== true || evidence?.generation !== fence.generation ||
+        evidence.operation !== operation || (action === "close" || action.endsWith("_managed")) &&
+          evidence.nativeAdmissionAbsent !== true) {
+      throw new XuiClientError("upstream_error","Fixed router admission closure unconfirmed");
+    }
+    return evidence;
+  }
+
+  private async requestFixedAdmissionClosure(auth: XuiNodeAuth,fence: RouterMutationFence,relay: RouterLeasedRelay,
+    inboundPort?: number): Promise<RouterMutationTerminal> {
+    if (fence.operation !== `close_admission:${relay.nodeId}`) {
+      throw new XuiClientError("upstream_error","Fixed router admission operation invalid");
+    }
+    const evidence = await this.managedAdmissionRequest(auth,fence,relay,
+      this.nativeLocalManagedCore ? "close_managed" : "close",inboundPort ?? relay.fixtureInboundPort);
+    if (evidence.persistedDisabled !== true) {
+      throw new XuiClientError("upstream_error","Fixed router persisted admission unconfirmed");
+    }
+    return {...fence,outcome:"applied",noSharedRestart:true};
+  }
+
+  private async runNativeLocalLifecycle(auth: XuiNodeAuth,fence: RouterMutationFence,relay: RouterLeasedRelay,
+    command: RouterLocalLifecycleCommand,request: RouterLocalLifecycleRequest): Promise<RouterLocalLifecycleEvidence> {
+    if (fence.operation !== `${command}:${relay.nodeId}` ||
+        relay.clients.filter((client) => client.clientUuid === request.clientUuid).length !== 1) {
+      throw new XuiClientError("upstream_error","Local router lifecycle scope invalid");
+    }
+    const observed = await this.managedAdmissionRequest(auth,fence,relay,command,relay.fixtureInboundPort,undefined,request);
+    const {instance,clientUuid,phase,rawUp,rawDown,rawLimit,trialDeadlineMillis,trialRawBytes,preparedMillis}=observed;
+    if (typeof instance !== "string" || !/^[a-f0-9]{32}$/.test(instance) || clientUuid !== request.clientUuid ||
+        (phase !== "prepared" && phase !== "trial" && phase !== "pausing" && phase !== "open" && phase !== "terminal") ||
+        typeof rawUp !== "number" || typeof rawDown !== "number" || typeof rawLimit !== "number" ||
+        !Number.isSafeInteger(rawLimit) || rawLimit <= 0 ||
+        ![rawUp,rawDown].every((value) => Number.isSafeInteger(value) && value >= 0)) {
+      throw new XuiClientError("upstream_error","Local router lifecycle evidence invalid");
+    }
+    if (phase === "trial") {
+      if (typeof trialDeadlineMillis !== "number" || !Number.isSafeInteger(trialDeadlineMillis) || trialDeadlineMillis <= 0 ||
+          typeof trialRawBytes !== "number" || !Number.isSafeInteger(trialRawBytes) || trialRawBytes < 1 || trialRawBytes > rawLimit) {
+        throw new XuiClientError("upstream_error","Local router trial limit unconfirmed");
+      }
+      return {managedInstance:instance,clientUuid,phase,rawUp,rawDown,rawLimit,trialDeadlineMillis,trialRawBytes};
+    }
+    if (phase === "prepared") {
+      if (typeof preparedMillis !== "number" || !Number.isSafeInteger(preparedMillis) || preparedMillis <= 0) {
+        throw new XuiClientError("upstream_error","Local router prepared time unconfirmed");
+      }
+      return {managedInstance:instance,clientUuid,phase,rawUp,rawDown,rawLimit,preparedMillis};
+    }
+    return {managedInstance:instance,clientUuid,phase,rawUp,rawDown,rawLimit};
+  }
+
+  private async readManagedMeter(auth: XuiNodeAuth,fence: RouterMutationFence,relay: RouterLeasedRelay):
+    Promise<RouterManagedMeterProof> {
+    if (fence.operation !== `meter_relay:${relay.nodeId}`) {
+      throw new XuiClientError("upstream_error","Fixed router meter operation invalid");
+    }
+    const evidence = await this.managedAdmissionRequest(auth,fence,relay,"read_managed_meter",relay.fixtureInboundPort);
+    if (typeof evidence.instance !== "string" || !/^[a-f0-9]{32}$/.test(evidence.instance) ||
+        !Array.isArray(evidence.clients) || evidence.clients.length !== relay.clients.length) {
+      throw new XuiClientError("upstream_error","Managed meter source invalid");
+    }
+    const rows: unknown[] = evidence.clients;
+    const counters: RouterManagedMeterProof["counters"] = relay.clients.map((client) => {
+      const matches = rows.map(parseJsonObjectOrRecord).filter((row) => row?.clientUuid === client.clientUuid);
+      const row = matches[0];
+      if (matches.length !== 1 || !row || row.clientEmail !== client.clientEmail || row.subId !== client.subId ||
+          row.flow !== client.flow || typeof row.rawUp !== "number" || typeof row.rawDown !== "number" ||
+          ![row.rawUp,row.rawDown].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+          (row.phase !== "prepared" && row.phase !== "open" && row.phase !== "terminal")) {
+        throw new XuiClientError("upstream_error","Managed meter identity invalid");
+      }
+      return {...client,rawUp:row.rawUp,rawDown:row.rawDown,phase:row.phase};
+    });
+    return {...fence,managedInstance:evidence.instance,counters};
+  }
+
+  private async readManagedFixedRetirement(auth: XuiNodeAuth,fence: RouterMutationFence,relay: RouterLeasedRelay) {
+    if (fence.operation !== `remove_relay:${relay.nodeId}` && fence.operation !== `rollback_relay:${relay.nodeId}`) {
+      throw new XuiClientError("upstream_error","Fixed router retirement operation invalid");
+    }
+    const evidence = await this.managedAdmissionRequest(auth,fence,relay,"read_managed",relay.fixtureInboundPort);
+    if (!Array.isArray(evidence.clients) || evidence.clients.length !== relay.clients.length ||
+        typeof evidence.instance !== "string" || !/^[a-f0-9]{32}$/.test(evidence.instance)) {
+      throw new XuiClientError("upstream_error","Fixed router retired counters incomplete");
+    }
+    const rows: unknown[] = evidence.clients;
+    const counters = relay.clients.map((client) => {
+      const matches = rows.map(parseJsonObjectOrRecord).filter((row) => row?.clientUuid === client.clientUuid);
+      const row = matches[0];
+      if (matches.length !== 1 || !row || row.clientEmail !== client.clientEmail || row.subId !== client.subId ||
+          row.flow !== client.flow || typeof row.rawUp !== "number" || typeof row.rawDown !== "number" ||
+          ![row.rawUp,row.rawDown].every((value) => Number.isSafeInteger(value) && value >= 0)) {
+        throw new XuiClientError("upstream_error","Fixed router retired identity unconfirmed");
+      }
+      return {...client,rawUp:row.rawUp,rawDown:row.rawDown,sessionsEnded:true as const};
+    });
+    return {...fence,managedInstance:evidence.instance,counters};
   }
 
   async getPanelBillingFactor(
     auth: XuiNodeAuth,
     probeClientEmail?: string,
-  ): Promise<number> {
+  ): Promise<number | null> {
     const base = normalizeXuiBaseUrl(auth.baseUrl, this.allowLocalLoopback);
     const cacheKey = base.toString();
     const cached = this.panelBillingFactorCache.get(cacheKey);
@@ -1979,11 +2871,11 @@ export class HttpXuiClient implements XuiClient {
           }
         }
       } catch {
-        return 1;
+        return null;
       }
     }
     if (email.length === 0) {
-      return 1;
+      return null;
     }
     try {
       const res = await sendJsonRequest(
@@ -2013,13 +2905,8 @@ export class HttpXuiClient implements XuiClient {
           !Array.isArray(obj.billing)
             ? (obj.billing as Record<string, unknown>)
             : null;
-        const factor =
-          billing !== null &&
-          typeof billing.factor === "number" &&
-          Number.isFinite(billing.factor) &&
-          billing.factor >= 1
-            ? billing.factor
-            : 1;
+        const factor = billing?.factor;
+        if (factor !== 1 && factor !== 2) return null;
         this.panelBillingFactorCache.set(cacheKey, {
           factor,
           expiresAtMs: Date.now() + 5 * 60_000,
@@ -2027,9 +2914,9 @@ export class HttpXuiClient implements XuiClient {
         return factor;
       }
     } catch {
-      // Older 3x-ui without /panel/api/clients/get/:email uses 1X raw client caps
+      // Missing introspection is not evidence of a 1× panel.
     }
-    return 1;
+    return null;
   }
 
   async listInbounds(auth: XuiNodeAuth): Promise<readonly XuiInboundSummary[]> {
@@ -2049,13 +2936,29 @@ export class HttpXuiClient implements XuiClient {
           : "3x-ui inbounds/list returned failure",
       );
     }
-    const rawList = Array.isArray(response.json.obj) ? response.json.obj : [];
+    if (!Array.isArray(response.json.obj)) {
+      throw new XuiClientError("upstream_error", "3x-ui inbounds/list returned no complete inventory");
+    }
+    const rawList = response.json.obj;
     const summaries: XuiInboundSummary[] = [];
     for (const entry of rawList) {
-      const parsed = parseInboundSummary(entry);
-      if (parsed !== null) {
-        summaries.push(parsed);
+      if (entry !== null && typeof entry === "object" && "nodeId" in entry && entry.nodeId != null) {
+        if (typeof entry.nodeId === "number" && Number.isSafeInteger(entry.nodeId) && entry.nodeId > 0) continue;
+        throw new XuiClientError("upstream_error", "3x-ui inbound origin metadata is invalid");
       }
+      const parsed = parseInboundSummary(entry);
+      if (parsed === null) throw new XuiClientError("upstream_error", "3x-ui inbound metadata is incomplete");
+      summaries.push(parsed);
+    }
+    const factors = new Set(summaries.flatMap((inbound) =>
+      inbound.clients.flatMap((client) => client.panelBillingFactor === undefined ? [] : [client.panelBillingFactor]),
+    ));
+    if (factors.size === 1) {
+      this.panelBillingFactorCache.set(base.toString(), {
+        factor: [...factors][0]!, expiresAtMs: Date.now() + 5 * 60_000,
+      });
+    } else {
+      this.panelBillingFactorCache.delete(base.toString());
     }
     return summaries;
   }
@@ -2114,7 +3017,30 @@ export class HttpXuiClient implements XuiClient {
           : "3x-ui xray template read returned failure",
       );
     }
-    return unwrapXrayTemplateResponseObj(response.json.obj);
+    return unwrapXrayTemplateResponseObj(response.json.obj,this.nativeLocalManagedCore);
+  }
+
+  async readRunningFixedRoute(auth: XuiNodeAuth, query: XuiRunningFixedRouteQuery): Promise<string | null> {
+    if (!/^[\w.-]{1,96}$/.test(query.inboundTag) || !/^[a-z0-9][a-z0-9@._-]{0,95}$/.test(query.clientEmail) ||
+        (query.network !== "tcp" && query.network !== "udp")) return null;
+    const base = normalizeXuiBaseUrl(auth.baseUrl, this.allowLocalLoopback);
+    const response = await sendJsonRequest(buildEndpointUrl(base, "/panel/api/xray/routeTest"), {
+      method: "POST",
+      apiToken: auth.apiToken,
+      contentType: "form",
+      body: { inboundTag: query.inboundTag, email: query.clientEmail, network: query.network,
+        ip: "192.0.2.1", port: query.network === "udp" ? "51820" : "443" },
+      allowLocalLoopback: this.allowLocalLoopback,
+      timeoutMs: this.timeoutMs,
+    });
+    const decision = parseJsonObjectOrRecord(response.json.obj);
+    if (response.status < 200 || response.status >= 300 || response.json.success !== true ||
+        decision?.matched !== true || typeof decision.outboundTag !== "string" ||
+        !decision.outboundTag || decision.outboundTag.length > 128 ||
+        (decision.groupTags !== undefined && (!Array.isArray(decision.groupTags) || decision.groupTags.length !== 0))) {
+      return null;
+    }
+    return decision.outboundTag;
   }
 
   async updateXrayTemplate(
@@ -2320,7 +3246,7 @@ export class HttpXuiClient implements XuiClient {
       limitIp: 0,
       totalGB: input.totalBytes ?? 0,
       expiryTime: input.expiryTimeMs ?? 0,
-      enable: true,
+      enable: input.enable !== false,
       tgId: 0,
       group: "",
       comment: input.comment,
@@ -2359,7 +3285,7 @@ export class HttpXuiClient implements XuiClient {
       limitIp: 0,
       totalGB: input.totalBytes ?? 0,
       expiryTime: input.expiryTimeMs ?? 0,
-      enable: true,
+      enable: input.enable !== false,
       tgId: "",
       subId: input.subId,
       comment: input.comment,
@@ -2425,16 +3351,13 @@ export class HttpXuiClient implements XuiClient {
         !Array.isArray(hydrated.billing)
           ? (hydrated.billing as Record<string, unknown>)
           : null;
-      const remoteFactor =
-        billingObj !== null &&
-        typeof billingObj.factor === "number" &&
-        Number.isFinite(billingObj.factor) &&
-        billingObj.factor >= 1
-          ? billingObj.factor
-          : 1;
-      if (billingObj !== null) {
+      const declaredFactor = billingObj?.factor;
+      const cached = this.panelBillingFactorCache.get(base.toString());
+      const remoteFactor = declaredFactor === 1 || declaredFactor === 2 ? declaredFactor :
+        cached && cached.expiresAtMs > Date.now() ? cached.factor : null;
+      if (declaredFactor === 1 || declaredFactor === 2) {
         this.panelBillingFactorCache.set(base.toString(), {
-          factor: remoteFactor,
+          factor: declaredFactor,
           expiresAtMs: Date.now() + 5 * 60_000,
         });
       }
@@ -2474,19 +3397,8 @@ export class HttpXuiClient implements XuiClient {
         baseClient.email = input.clientEmail;
       }
 
-      const resolvedTotalBytes =
-        input.patch.quotaSync2x !== undefined
-          ? input.patch.quotaSync2x.unlimited
-            ? 0
-            : Math.round(
-                input.patch.quotaSync2x.rawUsedBytes * remoteFactor +
-                  Math.ceil(
-                    (input.patch.quotaSync2x.remaining2xBytes /
-                      input.patch.quotaSync2x.nodeMultiplier) *
-                      remoteFactor,
-                  ),
-              )
-          : input.patch.totalBytes;
+      const resolvedTotalBytes = input.patch.quotaSync2x === undefined ? input.patch.totalBytes :
+        resolveBilledRemoteCap(input.patch.quotaSync2x, remoteFactor);
 
       const noMetadataPatch =
         input.patch.comment === undefined &&
@@ -2601,14 +3513,18 @@ export class HttpXuiClient implements XuiClient {
           ? targetClient.password.trim()
           : input.clientEmail;
     const patchedClient: Record<string, unknown> = { ...targetClient };
+    const parsed = parseInboundSummary(rawInbound);
+    const remote = parsed ? indexXuiClients([parsed])(input.inboundId, input.clientUuid, input.clientEmail) : undefined;
+    const legacyTotal = input.patch.quotaSync2x === undefined ? input.patch.totalBytes :
+      resolveBilledRemoteCap(input.patch.quotaSync2x, remote?.panelBillingFactor ?? null);
     if (input.patch.comment !== undefined) {
       patchedClient.comment = input.patch.comment;
     }
     if (input.patch.subId !== undefined) {
       patchedClient.subId = input.patch.subId;
     }
-    if (input.patch.totalBytes !== undefined) {
-      patchedClient.totalGB = input.patch.totalBytes;
+    if (legacyTotal !== undefined) {
+      patchedClient.totalGB = legacyTotal;
     }
     if (input.patch.expiryTimeMs !== undefined) {
       patchedClient.expiryTime = input.patch.expiryTimeMs;

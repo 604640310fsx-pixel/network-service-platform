@@ -1,14 +1,54 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { readRouterDelivery, type RouterDeliveryCommand, type RouterDeliveryState } from "../traffic/router-onboarding-state.js";
+import { readRouterMeterAuth } from "../traffic/traffic-service.js";
+import { readBoundRouterPlan, readRouterActivations, type ReadRouterDeviceObservation } from "../traffic/router-device-activation.js";
+import {
+  buildSanitizedFleetOverview,
+  importSanitizedFleetInventory,
+  ingestFleetPassiveReceipts,
+} from "../traffic/field-fleet-inventory.js";
+import type { TrustedResidentialInventoryConfig } from "../traffic/router-management-jump.js";
+import {
+  acknowledgeRouterStagedDelivery,
+  acknowledgeRouterStandardSupplementDelivery,
+  armRouterDeliveryAutoStageContinuation,
+  assignRouterDevice,
+  claimRouterDevice,
+  fetchRouterStagedDeliveryBundle,
+  fetchRouterStandardSupplementBundle,
+  issueRouterDeviceTrialChallenge,
+  queueRouterStagedDelivery,
+  queueRouterStandardSupplementDelivery,
+  recordRouterDeliveryAutoStageContinuationOutcome,
+  reportRouterDevice,
+  revokeRouterDevice,
+  rotateExpiredStockSampleDeviceCredential,
+  routerDeliverySummary,
+  runRouterDeliveryCommand,
+  verifyRouterStagedSixLaneReadback,
+  type RouterDeviceBundleReader,
+  type RouterOnboardingRuntime,
+} from "../traffic/router-onboarding.js";
+import { stageXr30StandardSupplementForVerifiedOrder } from "../traffic/router-xr30-standard-sample.js";
+import type { ReadLocalIndependentTrialChecks } from "../traffic/router-local-trial-runtime.js";
+import {
+  stageBoundRouterOrderFromMaster,
+  type TrustedXr30RuntimeMasterProvider,
+} from "../traffic/router-runtime-master.js";
 import type {
   FastifyInstance,
   FastifyReply,
   FastifyRequest,
 } from "fastify";
+import { isIP } from "node:net";
+import { TLSSocket } from "node:tls";
 
 import type { DatabaseConnection } from "../db.js";
 import type { MonitorTargetCatalog } from "../monitor/target-catalog.js";
 import { readPaymentSession } from "../payment/http-auth.js";
 import type { TokenHmacKeyring } from "../session/session-token.js";
 import { runTrafficPollTick } from "../traffic/traffic-poller.js";
+import { parseRouterTopologySelection } from "../traffic/router-topology.js";
 import {
   addBindingToTrafficAccount,
   addTrafficAccountTopup,
@@ -58,6 +98,7 @@ import {
   detectSubscriptionFormat,
 } from "../traffic/clash-sub.js";
 import {
+  collectEnabledRelayWhitelistIps,
   deleteResidentialExit,
   detectResidentialExitEgressIp,
   extractResidentialExitsFromNodes,
@@ -65,13 +106,18 @@ import {
   importResidentialExitsBatch,
   inspectResidentialExitsIpIntel,
   listResidentialExitPool,
+  oneClickProvisionResidentialLine,
   probeResidentialExitsHealth,
   replaceResidentialExitEndpoint,
   switchNon443InboundPortResidentialExit,
   syncResidentialExitToNodes,
   updateResidentialExitHost,
   updateResidentialExitMeta,
+  upgradeResidentialHostWithBundle,
   type IpIntelBatchLookup,
+  type OneClickProvisionExitSource,
+  type OneClickProvisionMode,
+  type OneClickProvisionPreset,
   type ResidentialAllocationMode,
   type ResidentialPurityStatus,
 } from "../traffic/residential-exit-service.js";
@@ -81,7 +127,57 @@ import {
   type TrafficWebhookSender,
   type XuiClient,
 } from "../traffic/xui-client.js";
+import {
+  admitVerifiedStockSampleOrder,
+  assertStockSampleApprovedCommitment,
+  assertStockSamplePlacedKeysMatch,
+  assertStockSamplePreflightKeysMatch,
+  matchSealedStockSampleUiOneClickPayload,
+  stockSampleStandbyExitId,
+  type StockSampleAdmissionRequestCorrelation,
+  type TrustedStockSampleAdmissionEvidence,
+} from "../traffic/router-stock-sample-admission.js";
+import {
+  readLiveGuardianSampleStatus,
+  syncLiveGuardianSampleProvisionAll,
+  type LiveGuardianSyncOutcomeStatus,
+  type TrustedLiveGuardianSampleBridge,
+} from "../traffic/live-guardian-sample-bridge.js";
+import {
+  bindResourcesToExistingStage2Order,
+  computeOneClickBusinessPayloadSha256,
+  ingestSignedGroupClaimReceipt,
+  initializeStage2OneClickDelivery,
+  listFeishuAppPool,
+  listXr30DeviceInventory,
+  lookupStage2RequestIdempotency,
+  readStage2OrderDeliverySummary,
+  registerFeishuAppPool,
+  registerXr30DeviceInventory,
+  reissueStage2GroupClaimCode,
+  retryStage2PostClaimSync,
+  type Stage2LocalDeployRuntimeConfig,
+} from "../traffic/stage2-oneclick-delivery.js";
+import {
+  advanceStage3AutonomousOrderProgression,
+  armStage3AutoStageContinuationIfReady,
+  armStage3AutonomousProgression,
+  computeStage3ContinuationScopeDigest,
+  continueStage3Order,
+  listAutonomousStage3PendingAccountIds,
+  replaceStage3OrderDevice,
+  stage3StageDeviceConfigsForOrder,
+} from "../traffic/stage3-delivery-orchestrator.js";
+import type { RuntimeEnvironment } from "../config.js";
 import { verifyCsrfToken } from "./csrf.js";
+
+export interface InstalledReadonlyOrderLock {
+  readonly accountId: number;
+  readonly deliveryId: string;
+  readonly generation: number;
+  readonly deviceId: string;
+  readonly clientId: string;
+}
 
 export interface TrafficAdminHttpDependencies {
   readonly database: DatabaseConnection;
@@ -90,12 +186,41 @@ export interface TrafficAdminHttpDependencies {
   readonly deliveryEncKeyring?: TokenHmacKeyring | null;
   readonly csrfSigningKey: Buffer;
   readonly xuiClient?: XuiClient;
+  readonly readRouterDeviceObservation?: ReadRouterDeviceObservation;
+  readonly routerOnboarding?: {
+    readonly runtime?: RouterOnboardingRuntime;
+    readonly prepareDeviceBundle?: RouterDeviceBundleReader;
+    readonly deviceKeyPairingEnabled?: boolean;
+    readonly xr30RuntimeMasterProvider?: TrustedXr30RuntimeMasterProvider | null;
+    readonly readLocalIndependentTrialChecks?: ReadLocalIndependentTrialChecks;
+    // An authenticated, separately configured device transport. Request
+    // headers cannot authorize the transport themselves.
+    readonly authorizeDeviceTransport: (request: FastifyRequest) => boolean | Promise<boolean>;
+  };
   readonly webhookSender?: TrafficWebhookSender;
   readonly ipIntelLookup?: IpIntelBatchLookup;
   readonly monitorTargetCatalog?: MonitorTargetCatalog | null;
   readonly publicWebOrigin?: string;
   readonly allowLocalLoopback?: boolean;
+  readonly noRemoteWrites?: boolean;
+  readonly nodeEnv?: RuntimeEnvironment;
+  readonly stockSampleAdmissionEvidence?: TrustedStockSampleAdmissionEvidence | null;
+  readonly liveGuardianSampleBridge?: TrustedLiveGuardianSampleBridge | null;
+  readonly stage2Delivery?: Stage2LocalDeployRuntimeConfig | null;
+  readonly managedResidentialInventory?: TrustedResidentialInventoryConfig;
+  readonly installedReadonlyLock?: InstalledReadonlyOrderLock;
   readonly now?: () => Date;
+}
+
+export function authorizeRouterDeviceDirectTls(localAddress: string, peerAddress: string) {
+  if (isIP(localAddress) !== 4 || isIP(peerAddress) !== 4 || localAddress === "0.0.0.0" || peerAddress === "0.0.0.0") {
+    throw new Error("An explicit IPv4 device and dedicated ingress are required");
+  }
+  return (request: FastifyRequest): boolean => {
+    const socket = request.raw.socket;
+    return socket instanceof TLSSocket && socket.encrypted && socket.getProtocol() === "TLSv1.3" &&
+      socket.localAddress === localAddress && socket.remoteAddress === peerAddress;
+  };
 }
 
 interface AdminIdentity {
@@ -189,11 +314,41 @@ export function registerTrafficAdminHttpRoutes(
   dependencies: TrafficAdminHttpDependencies,
 ): void {
   const allowLocalLoopback = dependencies.allowLocalLoopback === true;
-  const xuiClient =
+  const noRemoteWrites = dependencies.noRemoteWrites === true;
+  const baseXuiClient =
     dependencies.xuiClient ?? new HttpXuiClient({ allowLocalLoopback });
-  const webhookSender =
+  const xuiClient: XuiClient = noRemoteWrites
+    ? new Proxy(baseXuiClient, {
+        get(target, prop, receiver) {
+          if (prop === "readResidentialManagementPackageContext") {
+            return Reflect.get(target, prop, receiver);
+          }
+          const value = Reflect.get(target, prop, receiver);
+          if (typeof value === "function") {
+            return async () => {
+              throw new TrafficControlDomainError(409, "remote_writes_disabled");
+            };
+          }
+          return value;
+        },
+      })
+    : baseXuiClient;
+  const onboarding = dependencies.routerOnboarding;
+  const prepareDeviceBundle = onboarding?.prepareDeviceBundle ?? onboarding?.runtime?.prepareDeviceBundle.bind(onboarding.runtime);
+  const baseWebhookSender =
     dependencies.webhookSender ??
     createHttpTrafficWebhookSender({ allowLocalLoopback });
+  const webhookSender: TrafficWebhookSender = noRemoteWrites
+    ? async () => {
+        throw new TrafficControlDomainError(409, "remote_writes_disabled");
+      }
+    : baseWebhookSender;
+
+  const blockIfNoRemoteWrites = (reply: FastifyReply): boolean => {
+    if (!noRemoteWrites) return false;
+    void reply.code(409).send(errorBody("remote_writes_disabled"));
+    return true;
+  };
 
   const serviceOptions = {
     database: dependencies.database,
@@ -242,8 +397,415 @@ export function registerTrafficAdminHttpRoutes(
     };
   }
 
-  function buildOverviewPayload() {
+  const deliveryClock = dependencies.now ?? (() => new Date());
+  const installedReadonlyLock = dependencies.installedReadonlyLock ?? null;
+  if (installedReadonlyLock !== null && (dependencies.nodeEnv === "production" || !noRemoteWrites)) {
+    throw new TrafficControlDomainError(403, "installed_readonly_mode_disallowed");
+  }
+  const runtimeMasterProvider = onboarding?.xr30RuntimeMasterProvider ?? null;
+  const liveGuardianSampleBridge =
+    dependencies.nodeEnv !== "production" && noRemoteWrites
+      ? dependencies.liveGuardianSampleBridge ?? null
+      : null;
+  const computeLiveGuardianScopeDigest = (): string => {
+    if (!liveGuardianSampleBridge) return "none";
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          liveGuardianHome: liveGuardianSampleBridge.liveGuardianHome,
+          onboardScriptPath: liveGuardianSampleBridge.onboardScriptPath,
+          isolatedMenuPort: liveGuardianSampleBridge.isolatedMenuPort,
+          chatIdSha256: liveGuardianSampleBridge.chatIdSha256,
+          existingBindings: liveGuardianSampleBridge.existingBindings,
+        }),
+      )
+      .digest("hex");
+  };
+  const checkAutoStageContinuationRuntimeReady = ():
+    | { readonly ok: true }
+    | { readonly ok: false; readonly statusCode: 403 | 409; readonly code: string } => {
+    if (dependencies.nodeEnv === "production" || !noRemoteWrites) {
+      return { ok: false, statusCode: 403, code: "router_auto_stage_continuation_disabled" };
+    }
+    if (!prepareDeviceBundle) {
+      return { ok: false, statusCode: 409, code: "router_onboarding_runtime_unavailable" };
+    }
+    if (!runtimeMasterProvider) {
+      return { ok: false, statusCode: 409, code: "router_clone_master_missing" };
+    }
+    if (runtimeMasterProvider.standardProfile?.enabled !== true) {
+      return { ok: false, statusCode: 409, code: "router_standard_profile_disabled" };
+    }
+    if (!liveGuardianSampleBridge) {
+      return { ok: false, statusCode: 409, code: "live_guardian_sample_bridge_disabled" };
+    }
+    return { ok: true };
+  };
+  const executeAuthorizedStageMasterAndGuardian = async (
+    accountId: number,
+    currentDelivery: RouterDeliveryState,
+    actorAdminId: number,
+  ) => {
+    if (!runtimeMasterProvider) {
+      throw new TrafficControlDomainError(409, "router_clone_master_missing");
+    }
+    if (installedReadonlyLock !== null) {
+      if (
+        accountId !== installedReadonlyLock.accountId ||
+        currentDelivery.deliveryId.toLowerCase() !== installedReadonlyLock.deliveryId.toLowerCase() ||
+        currentDelivery.generation !== installedReadonlyLock.generation ||
+        currentDelivery.activatedAt !== undefined ||
+        currentDelivery.device?.id !== installedReadonlyLock.deviceId
+      ) {
+        throw new TrafficControlDomainError(409, "installed_readonly_scope_mismatch");
+      }
+    }
+    assertStockSamplePlacedKeysMatch(
+      dependencies.database,
+      accountId,
+      currentDelivery.generation,
+      currentDelivery.device?.pairedKeys,
+      currentDelivery.device?.credentialSha256,
+    );
+    const stageNow = deliveryClock();
+    const existingDevice = currentDelivery.device;
+    const existingStaged = existingDevice?.stagedDelivery;
+    const existingSupp = existingStaged?.standardSupplement;
+    const HEX_64 = /^[a-f0-9]{64}$/;
+    const coreAlreadyApplied =
+      existingDevice !== undefined &&
+      existingDevice.claimedAt !== undefined &&
+      existingDevice.preflightReportedAt !== undefined &&
+      existingDevice.pairedKeys !== undefined &&
+      existingDevice.pairedKeysVerifiedAt !== undefined &&
+      existingDevice.credentialRenewal === undefined &&
+      existingStaged !== undefined &&
+      existingStaged.status === "applied_local_verified" &&
+      existingStaged.acknowledgedAt !== undefined &&
+      existingStaged.appliedFileCount === 7 &&
+      existingStaged.rolledBack !== true &&
+      HEX_64.test(existingStaged.stageBundleSha256) &&
+      HEX_64.test(existingStaged.masterSha256) &&
+      HEX_64.test(existingStaged.overlaySha256);
+    const standardProfileEnabled = runtimeMasterProvider.standardProfile?.enabled === true;
+    const standardAlreadyApplied =
+      !standardProfileEnabled ||
+      (existingSupp !== undefined &&
+        (existingSupp.status === "applied_pending_local_secrets" ||
+          existingSupp.status === "applied_durable_ready_pending_independent_six") &&
+        existingSupp.acknowledgedAt !== undefined &&
+        existingSupp.rolledBack !== true &&
+        existingSupp.protectedPathsUntouched === true &&
+        existingSupp.tailscaleAndNftUntouched === true &&
+        HEX_64.test(existingSupp.supplementBundleSha256) &&
+        HEX_64.test(existingSupp.orderBindingCommitment) &&
+        Number.isSafeInteger(existingSupp.fileCount) &&
+        existingSupp.fileCount > 0);
+
+    if (coreAlreadyApplied && standardAlreadyApplied && existingDevice && existingStaged) {
+      // Verify same-generation bound router plan BEFORE read-only return (never bypass same-gen checks).
+      const boundPlan = readBoundRouterPlan(dependencies.database, accountId, stageNow.getTime());
+      if (
+        !boundPlan ||
+        boundPlan.lease.state !== "ready" ||
+        boundPlan.lease.generation !== currentDelivery.generation ||
+        boundPlan.plan.deliveryId !== currentDelivery.deliveryId ||
+        boundPlan.plan.configurationVersion !== currentDelivery.configurationVersion
+      ) {
+        throw new TrafficControlDomainError(409, "router_delivery_stale");
+      }
+
+      // Already applied for this generation: NEVER re-stage, re-sign with newer master, or re-queue!
+      let liveGuardianStatus: LiveGuardianSyncOutcomeStatus | "pending_unverified_readonly" | undefined;
+      if (liveGuardianSampleBridge) {
+        const lgPreview = readLiveGuardianSampleStatus(
+          dependencies.database,
+          liveGuardianSampleBridge,
+          accountId,
+          stageNow,
+        );
+        if (lgPreview?.bindingConflictCode) {
+          throw new TrafficControlDomainError(409, lgPreview.bindingConflictCode);
+        }
+        if (
+          lgPreview?.bindingMode === "adopted_existing_readonly" &&
+          lgPreview.status !== "readback_mismatch" &&
+          (installedReadonlyLock === null ||
+            (lgPreview.clientId === installedReadonlyLock.clientId &&
+              lgPreview.feishuGroupBindAndMenu === "bound_existing_readonly_verified" &&
+              lgPreview.workspaceRegistered === true &&
+              lgPreview.sandboxL1L4Verified === true))
+        ) {
+          const synced = await syncLiveGuardianSampleProvisionAll(
+            {
+              database: dependencies.database,
+              bridge: liveGuardianSampleBridge,
+              nodeEnv: dependencies.nodeEnv,
+              noRemoteWrites,
+              now: () => stageNow,
+              sourceAction: "stage_master_config",
+            },
+            accountId,
+            actorAdminId,
+          );
+          liveGuardianStatus = synced.status;
+        } else if (installedReadonlyLock !== null) {
+          throw new TrafficControlDomainError(
+            409,
+            lgPreview?.bindingConflictCode ?? "installed_readonly_guardian_binding_unverified",
+          );
+        } else {
+          liveGuardianStatus = "pending_unverified_readonly";
+        }
+      } else if (installedReadonlyLock !== null) {
+        throw new TrafficControlDomainError(409, "live_guardian_sample_bridge_disabled");
+      }
+
+      return {
+        stagedConfig: {
+          status: "staged_readback_verified" as const,
+          stagedOnly: true as const,
+          activated: false as const,
+          isSynthetic: runtimeMasterProvider.master.isSynthetic,
+          masterSha256: existingStaged.masterSha256,
+          overlaySha256: existingStaged.overlaySha256,
+          stageBundleSha256: existingStaged.stageBundleSha256,
+          fileCount: existingStaged.appliedFileCount ?? 7,
+          materializedAt: existingStaged.acknowledgedAt ?? existingStaged.queuedAt,
+          deliveryId: currentDelivery.deliveryId,
+          deviceId: existingDevice.id,
+          generation: currentDelivery.generation,
+          configurationVersion: currentDelivery.configurationVersion,
+        },
+        stageStatus: "applied_readonly_preserved" as const,
+        ...(standardProfileEnabled && existingSupp !== undefined
+          ? {
+              standardSupplement: {
+                status: "applied_readonly_preserved" as const,
+                orderBindingCommitment: existingSupp.orderBindingCommitment,
+                supplementBundleSha256: existingSupp.supplementBundleSha256,
+                fileCount: existingSupp.fileCount,
+              },
+            }
+          : {}),
+        ...(liveGuardianStatus !== undefined ? { liveGuardianStatus } : {}),
+      };
+    }
+
+    if (installedReadonlyLock !== null) {
+      // NEVER fall through to stageBoundRouterOrderFromMaster / queueRouterStagedDelivery under installed_readonly lock!
+      throw new TrafficControlDomainError(409, "installed_readonly_stage_mutation_forbidden");
+    }
+
+    const staged = stageBoundRouterOrderFromMaster(
+      dependencies.database,
+      accountId,
+      runtimeMasterProvider,
+      stageNow,
+    );
+    queueRouterStagedDelivery(
+      dependencies.database,
+      accountId,
+      staged.readback,
+      deliveryClock(),
+      actorAdminId,
+    );
+    let standardSupplementResult: {
+      readonly status: "staged" | "idempotent_noop";
+      readonly orderBindingCommitment: string;
+      readonly supplementBundleSha256: string | null;
+      readonly fileCount: number;
+    } | undefined;
+    if (runtimeMasterProvider.standardProfile?.enabled && staged.readback.stageBundleSha256) {
+      const stdStaged = stageXr30StandardSupplementForVerifiedOrder(
+        runtimeMasterProvider,
+        {
+          accountId,
+          deliveryId: staged.readback.deliveryId,
+          deviceId: staged.readback.deviceId,
+          generation: staged.readback.generation,
+          configurationVersion: staged.readback.configurationVersion,
+          expectedStageBundleSha256: staged.readback.stageBundleSha256,
+        },
+        deliveryClock(),
+      );
+      queueRouterStandardSupplementDelivery(
+        dependencies.database,
+        accountId,
+        staged.readback,
+        stdStaged,
+        deliveryClock(),
+        actorAdminId,
+      );
+      standardSupplementResult = {
+        status: stdStaged.status,
+        orderBindingCommitment: stdStaged.orderBindingCommitment,
+        supplementBundleSha256: stdStaged.readback.supplementBundleSha256,
+        fileCount: stdStaged.readback.fileCount,
+      };
+    }
+    let liveGuardianStatus: LiveGuardianSyncOutcomeStatus | undefined;
+    if (liveGuardianSampleBridge) {
+      const synced = await syncLiveGuardianSampleProvisionAll(
+        {
+          database: dependencies.database,
+          bridge: liveGuardianSampleBridge,
+          nodeEnv: dependencies.nodeEnv,
+          noRemoteWrites,
+          now: deliveryClock,
+        },
+        accountId,
+        actorAdminId,
+      );
+      liveGuardianStatus = synced.status;
+    }
     return {
+      stagedConfig: staged.readback,
+      stageStatus: staged.status,
+      ...(standardSupplementResult !== undefined ? { standardSupplement: standardSupplementResult } : {}),
+      ...(liveGuardianStatus !== undefined ? { liveGuardianStatus } : {}),
+    };
+  };
+  const stage2DeliveryRuntime = dependencies.stage2Delivery ?? null;
+  const summarizeRouterDelivery = (accountId: number) => {
+    const base = routerDeliverySummary(
+      dependencies.database,
+      accountId,
+      runtimeMasterProvider?.master.cloneMasterRef,
+      runtimeMasterProvider,
+    );
+    if (!base) return undefined;
+    const liveGuardianSample = readLiveGuardianSampleStatus(
+      dependencies.database,
+      liveGuardianSampleBridge,
+      accountId,
+      deliveryClock(),
+    );
+    const stage2Delivery = readStage2OrderDeliverySummary(dependencies.database, accountId);
+    return {
+      ...base,
+      ...(liveGuardianSample !== undefined ? { liveGuardianSample } : {}),
+      ...(stage2Delivery !== null ? { stage2Delivery } : {}),
+    };
+  };
+
+  function resolveAccountIdByDeliveryId(deliveryId: string): number | null {
+    const row = dependencies.database
+      .prepare("SELECT account_id FROM stage2_oneclick_deliveries WHERE delivery_id = ? LIMIT 1")
+      .all(deliveryId)[0] as { readonly account_id: number } | undefined;
+    return row ? row.account_id : null;
+  }
+
+  let autoProgressionClosed = false;
+  async function triggerStage3AutonomousProgression(accountId: number, trigger: string): Promise<void> {
+    if (autoProgressionClosed || noRemoteWrites) return;
+    try {
+      await advanceStage3AutonomousOrderProgression({
+        db: dependencies.database,
+        runtimeMasterProvider,
+        runtime: stage2DeliveryRuntime,
+        accountId,
+        trigger,
+        now: deliveryClock,
+        ...(onboarding?.runtime
+          ? {
+              runDeliveryCommand: async (id, command, requestId, actorId) =>
+                runRouterDeliveryCommand(
+                  dependencies.database,
+                  onboarding.runtime!,
+                  id,
+                  command,
+                  requestId,
+                  deliveryClock,
+                  actorId,
+                  xuiClient.routerSlotRuntime,
+                  (nodeId) => readRouterMeterAuth(dependencies.database, dependencies.encKeyring, nodeId),
+                ),
+            }
+          : {}),
+        ...(runtimeMasterProvider && onboarding?.readLocalIndependentTrialChecks
+          ? {
+              verifySixLanes: async ({
+                accountId: targetAccountId,
+                actorAdminId,
+                configurationVersion,
+                requestId,
+                stageBundleSha256,
+              }) =>
+                verifyRouterStagedSixLaneReadback(
+                  dependencies.database,
+                  runtimeMasterProvider,
+                  onboarding.readLocalIndependentTrialChecks,
+                  { mode: "admin", accountId: targetAccountId, actor: actorAdminId },
+                  { configurationVersion, requestId, stageBundleSha256 },
+                  deliveryClock,
+                ),
+            }
+          : {}),
+      });
+    } catch {
+      // Never crash request handlers or timers on transient progression errors; real state remains persisted in DB.
+    }
+  }
+
+  if (!noRemoteWrites && stage2DeliveryRuntime && onboarding?.runtime) {
+    const intervalMs = Math.max(
+      400,
+      Math.min(30_000, stage2DeliveryRuntime.autoProgressionIntervalMs ?? 1200),
+    );
+    const autoProgTimer = setInterval(() => {
+      if (autoProgressionClosed) return;
+      try {
+        const pendingIds = listAutonomousStage3PendingAccountIds(dependencies.database);
+        for (const accountId of pendingIds) {
+          void triggerStage3AutonomousProgression(accountId, "reconciler_tick");
+        }
+      } catch {
+        // Ignore transient read errors while closing DB
+      }
+    }, intervalMs);
+    autoProgTimer.unref?.();
+    app.addHook("onClose", async () => {
+      autoProgressionClosed = true;
+      clearInterval(autoProgTimer);
+    });
+  } else {
+    app.addHook("onClose", async () => {
+      autoProgressionClosed = true;
+    });
+  }
+
+  function buildOverviewPayload() {
+    const rawAccounts = listTrafficAccounts(dependencies.database, dependencies.now);
+    const accounts = rawAccounts.map((account) => {
+      const delivery = summarizeRouterDelivery(account.id);
+      return delivery ? { ...account, routerDelivery: delivery } : account;
+    });
+    const sealedStockScope =
+      dependencies.nodeEnv !== "production" &&
+      noRemoteWrites &&
+      dependencies.stockSampleAdmissionEvidence
+        ? (() => {
+            const ev = dependencies.stockSampleAdmissionEvidence;
+            const e1ProxyExitId = ev.exits[0].proxyExitId;
+            if (typeof e1ProxyExitId !== "number" || !Number.isSafeInteger(e1ProxyExitId) || e1ProxyExitId < 1) {
+              return undefined;
+            }
+            return {
+              r1NodeId: ev.relays[0].nodeId,
+              r2NodeId: ev.relays[1].nodeId,
+              e1ExitId: e1ProxyExitId,
+              e2ExitId: stockSampleStandbyExitId(ev.exits[1]),
+            };
+          })()
+        : undefined;
+    return {
+      noRemoteWrites,
+      ...(sealedStockScope !== undefined ? { stockSampleWizardScope: sealedStockScope } : {}),
+      routerOnboardingAvailable: prepareDeviceBundle !== undefined,
+      routerOnboardingCanExecute: !noRemoteWrites && onboarding?.runtime !== undefined,
+      xr30DeviceInventory: listXr30DeviceInventory(dependencies.database),
+      feishuAppPool: listFeishuAppPool(dependencies.database),
       settings: getTrafficControlSettings(
         dependencies.database,
         dependencies.encKeyring,
@@ -253,7 +815,7 @@ export function registerTrafficAdminHttpRoutes(
         dependencies.encKeyring,
         dependencies.now,
       ),
-      accounts: listTrafficAccounts(dependencies.database, dependencies.now),
+      accounts,
       residentialExits: listResidentialExitTopologies(
         dependencies.database,
         dependencies.now,
@@ -262,6 +824,12 @@ export function registerTrafficAdminHttpRoutes(
         dependencies.database,
         dependencies.now,
       ),
+      fleetOverview: buildSanitizedFleetOverview(dependencies.database, {
+        ...(dependencies.now !== undefined ? { now: dependencies.now } : {}),
+        ...(dependencies.managedResidentialInventory !== undefined
+          ? { managedResidentialInventory: dependencies.managedResidentialInventory }
+          : {}),
+      }),
       recentEvents: listTrafficControlEvents(dependencies.database, {
         limit: 40,
       }),
@@ -275,12 +843,924 @@ export function registerTrafficAdminHttpRoutes(
       return reply.code(auth.statusCode).send(errorBody(auth.code));
     }
     try {
-      await hydrateNodeTopologiesIfUncached(serviceOptions);
-      return reply.code(200).send(buildOverviewPayload());
+      if (!noRemoteWrites) {
+        await hydrateNodeTopologiesIfUncached(serviceOptions);
+      }
+      const overview = buildOverviewPayload();
+      const accounts = await readRouterActivations(
+        dependencies.database, overview.accounts, dependencies.readRouterDeviceObservation, dependencies.now,
+      );
+      return reply.code(200).send({ ...overview, accounts: accounts.map((account) => ({
+        ...account,routerDelivery:summarizeRouterDelivery(account.id),
+      })) });
     } catch (error) {
       return domainErrorReply(error, reply);
     }
   });
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/fleet-inventory/import",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      try {
+        const imported = importSanitizedFleetInventory(
+          dependencies.database,
+          request.body,
+          auth.admin.userId,
+          dependencies.now,
+        );
+        return reply.code(200).send({
+          imported: {
+            inventoryVersion: imported.inventoryVersion,
+            relayCount: imported.relays.length,
+            residentialCount: imported.residentials.length,
+          },
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/fleet-inventory/receipts",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      try {
+        const ingested = ingestFleetPassiveReceipts(
+          dependencies.database,
+          request.body,
+          auth.admin.userId,
+          dependencies.now,
+        );
+        return reply.code(200).send({
+          ...ingested,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{Params:{id:string;action:string}}>("/api/admin/traffic/accounts/:id/router-delivery/:action",async (request,reply) => {
+    setNoStore(reply);
+    const auth = authorizeAdmin(request,dependencies);
+    if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+    if (!verifyAdminCsrf(request,dependencies,auth.admin.sessionTokenHash)) return reply.code(403).send(errorBody("csrf_invalid"));
+    const accountId = positiveId(request.params.id);
+    const body = plainObject(request.body);
+    if (!accountId || !body) return reply.code(400).send(errorBody("invalid_request"));
+    const action = request.params.action;
+    if (action !== "provision_live_guardian_sample" && !prepareDeviceBundle) {
+      return reply.code(409).send(errorBody("router_onboarding_runtime_unavailable"));
+    }
+    const expected = routerDeliverySummary(dependencies.database,accountId);
+    const currentDelivery = readRouterDelivery(dependencies.database,accountId)?.state;
+    if (
+      !expected ||
+      !currentDelivery ||
+      currentDelivery.deliveryId !== expected.deliveryId ||
+      currentDelivery.configurationVersion !== expected.configurationVersion ||
+      body.configurationVersion !== expected.configurationVersion
+    ) {
+      return reply.code(409).send(errorBody("router_delivery_stale"));
+    }
+    try {
+      if (action === "provision_live_guardian_sample") {
+        if (installedReadonlyLock !== null) {
+          return reply.code(403).send(errorBody("installed_readonly_mode_action_forbidden"));
+        }
+        // Strictly accept ONLY configurationVersion; script path, LIVE_GUARDIAN_HOME, and argv are server-managed only.
+        const bodyKeys = Object.keys(body);
+        if (bodyKeys.length !== 1 || bodyKeys[0] !== "configurationVersion") {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        if (
+          dependencies.nodeEnv === "production" ||
+          !noRemoteWrites ||
+          !liveGuardianSampleBridge
+        ) {
+          return reply.code(403).send(errorBody("live_guardian_sample_bridge_disabled"));
+        }
+        const synced = await syncLiveGuardianSampleProvisionAll(
+          {
+            database: dependencies.database,
+            bridge: liveGuardianSampleBridge,
+            nodeEnv: dependencies.nodeEnv,
+            noRemoteWrites,
+            now: deliveryClock,
+            sourceAction: "provision_live_guardian_sample",
+          },
+          accountId,
+          auth.admin.userId,
+        );
+        return reply.send({
+          delivery: summarizeRouterDelivery(accountId),
+          liveGuardianStatus: synced.status,
+        });
+      }
+      if (action === "assign_device" && typeof body.deviceCommitment === "string") {
+        const allowedAssignKeys = new Set(["configurationVersion", "deviceCommitment", "autoStageAfterPairing"]);
+        if (
+          Object.keys(body).some((k) => !allowedAssignKeys.has(k)) ||
+          (body.autoStageAfterPairing !== undefined && typeof body.autoStageAfterPairing !== "boolean")
+        ) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        const autoStageOptIn = body.autoStageAfterPairing === true;
+        if (autoStageOptIn) {
+          const autoReady = checkAutoStageContinuationRuntimeReady();
+          if (!autoReady.ok) {
+            return reply.code(autoReady.statusCode).send(errorBody(autoReady.code));
+          }
+        }
+        assertStockSampleApprovedCommitment(
+          dependencies.database,
+          accountId,
+          currentDelivery.generation,
+          body.deviceCommitment,
+        );
+        assignRouterDevice(dependencies.database,accountId,body.deviceCommitment,deliveryClock(),auth.admin.userId);
+        if (autoStageOptIn && runtimeMasterProvider && liveGuardianSampleBridge) {
+          const assignedState = readRouterDelivery(dependencies.database, accountId)?.state;
+          if (!assignedState?.device) {
+            return reply.code(409).send(errorBody("router_delivery_stale"));
+          }
+          armRouterDeliveryAutoStageContinuation(
+            dependencies.database,
+            accountId,
+            {
+              source: "assign_device",
+              deliveryId: assignedState.deliveryId,
+              generation: assignedState.generation,
+              configurationVersion: assignedState.configurationVersion,
+              deviceId: assignedState.device.id,
+              deviceCommitment: assignedState.device.credentialSha256,
+              masterSha256: runtimeMasterProvider.master.masterSha256,
+              liveGuardianScopeDigest: computeLiveGuardianScopeDigest(),
+            },
+            deliveryClock(),
+            auth.admin.userId,
+          );
+        }
+        return reply.send({delivery:summarizeRouterDelivery(accountId)});
+      }
+      if (action === "rotate_expired_device_credential") {
+        const allowedKeys = new Set([
+          "configurationVersion",
+          "deliveryId",
+          "deviceId",
+          "generation",
+          "fieldEpochId",
+          "evidenceSha256",
+          "previousDeviceCommitment",
+          "replacementDeviceCommitment",
+          "stageBundleSha256",
+          "supplementBundleSha256",
+          "orderBindingCommitment",
+        ]);
+        if (
+          Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+          typeof body.configurationVersion !== "string" ||
+          typeof body.deliveryId !== "string" ||
+          typeof body.deviceId !== "string" ||
+          typeof body.generation !== "number" ||
+          typeof body.fieldEpochId !== "string" ||
+          typeof body.evidenceSha256 !== "string" ||
+          typeof body.previousDeviceCommitment !== "string" ||
+          typeof body.replacementDeviceCommitment !== "string" ||
+          typeof body.stageBundleSha256 !== "string" ||
+          (body.supplementBundleSha256 !== undefined && typeof body.supplementBundleSha256 !== "string") ||
+          (body.orderBindingCommitment !== undefined && typeof body.orderBindingCommitment !== "string")
+        ) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        const rotated = rotateExpiredStockSampleDeviceCredential(
+          dependencies.database,
+          {
+            ...(dependencies.nodeEnv !== undefined ? { nodeEnv: dependencies.nodeEnv } : {}),
+            noRemoteWrites,
+            stockSampleAdmissionEvidence: dependencies.stockSampleAdmissionEvidence ?? null,
+            runtimeMasterProvider,
+          },
+          accountId,
+          {
+            configurationVersion: body.configurationVersion,
+            deliveryId: body.deliveryId,
+            deviceId: body.deviceId,
+            generation: body.generation,
+            fieldEpochId: body.fieldEpochId,
+            evidenceSha256: body.evidenceSha256,
+            previousDeviceCommitment: body.previousDeviceCommitment,
+            replacementDeviceCommitment: body.replacementDeviceCommitment,
+            stageBundleSha256: body.stageBundleSha256,
+            ...(typeof body.supplementBundleSha256 === "string"
+              ? { supplementBundleSha256: body.supplementBundleSha256 }
+              : {}),
+            ...(typeof body.orderBindingCommitment === "string"
+              ? { orderBindingCommitment: body.orderBindingCommitment }
+              : {}),
+          },
+          deliveryClock(),
+          auth.admin.userId,
+        );
+        return reply.send(rotated);
+      }
+      if (action === "stage_master_config") {
+        if (!runtimeMasterProvider) {
+          return reply.code(409).send(errorBody("router_clone_master_missing"));
+        }
+        // Only configurationVersion is accepted; all node-role/board bindings come strictly from
+        // the committed DB plan and sealed local provider (zero per-order inputs from browser).
+        const bodyKeys = Object.keys(body);
+        if (bodyKeys.length !== 1 || bodyKeys[0] !== "configurationVersion") {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        const stageOutcome = await executeAuthorizedStageMasterAndGuardian(
+          accountId,
+          currentDelivery,
+          auth.admin.userId,
+        );
+        return reply.send({
+          delivery: summarizeRouterDelivery(accountId),
+          ...stageOutcome,
+        });
+      }
+      if (action === "verify_staged_six_lanes") {
+        if (!runtimeMasterProvider) {
+          return reply.code(409).send(errorBody("router_clone_master_missing"));
+        }
+        const allowedKeys = new Set(["configurationVersion", "requestId", "stageBundleSha256"]);
+        if (
+          Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+          typeof body.requestId !== "string" ||
+          (body.stageBundleSha256 !== undefined && typeof body.stageBundleSha256 !== "string")
+        ) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        const delivery = await verifyRouterStagedSixLaneReadback(
+          dependencies.database,
+          runtimeMasterProvider,
+          onboarding?.readLocalIndependentTrialChecks,
+          { mode: "admin", accountId, actor: auth.admin.userId },
+          {
+            configurationVersion: body.configurationVersion as string,
+            requestId: body.requestId,
+            ...(typeof body.stageBundleSha256 === "string" ? { stageBundleSha256: body.stageBundleSha256 } : {}),
+          },
+          deliveryClock,
+        );
+        return reply.send({ delivery });
+      }
+      if (action === "revoke_device") {
+        if (onboarding?.runtime?.localBoundedTrial &&
+            (expected.phase === "testing" || expected.phase === "trial_starting" || expected.phase === "trial_closing")) {
+          const pending = readRouterDelivery(dependencies.database,accountId)?.state;
+          const requestId = pending?.phase === "trial_closing" ? pending.operation?.requestId : pending?.device?.id;
+          if (!requestId) return reply.code(409).send(errorBody("router_delivery_stale"));
+          return reply.send({delivery:await runRouterDeliveryCommand(dependencies.database,onboarding.runtime,accountId,
+            "trial_close",requestId,deliveryClock,auth.admin.userId,xuiClient.routerSlotRuntime,
+            (nodeId) => readRouterMeterAuth(dependencies.database,dependencies.encKeyring,nodeId))});
+        }
+        return reply.send({delivery:revokeRouterDevice(dependencies.database,accountId,deliveryClock(),auth.admin.userId)});
+      }
+      if (!["trial_start","trial_close","activate","stop","resume"].includes(action) || typeof body.requestId !== "string") {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      if (!onboarding?.runtime) return reply.code(409).send(errorBody("router_onboarding_runtime_unavailable"));
+      const delivery = await runRouterDeliveryCommand(dependencies.database,onboarding.runtime,accountId,
+        action as RouterDeliveryCommand,body.requestId,deliveryClock,auth.admin.userId,xuiClient.routerSlotRuntime,
+        (nodeId) => readRouterMeterAuth(dependencies.database,dependencies.encKeyring,nodeId));
+      return reply.send({delivery});
+    } catch (error) {
+      return domainErrorReply(error,reply);
+    }
+  });
+  if (onboarding && prepareDeviceBundle) {
+    app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/trial-challenge", async (request, reply) => {
+      setNoStore(reply);
+      try {
+        if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+        const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+        if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+        return reply.send(
+          issueRouterDeviceTrialChallenge(
+            dependencies.database,
+            request.params.deliveryId,
+            token,
+            deliveryClock(),
+          ),
+        );
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    });
+    for (const action of ["claim","receipt"] as const) {
+      app.post<{Params:{deliveryId:string}}>(`/api/router-deliveries/:deliveryId/${action}`,async (request,reply) => {
+        setNoStore(reply);
+        try {
+          if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+          const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+          if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+          const {deliveryId} = request.params;
+          const stockSampleRenewalAllowed =
+            dependencies.nodeEnv !== "production" &&
+            noRemoteWrites &&
+            dependencies.stockSampleAdmissionEvidence != null;
+          if (action === "claim") {
+            return reply.send(await claimRouterDevice(
+              dependencies.database,
+              prepareDeviceBundle,
+              deliveryId,
+              token,
+              deliveryClock,
+              {
+                ...(onboarding.deviceKeyPairingEnabled ? { requireDeviceKeyPairing: true } : {}),
+                ...(stockSampleRenewalAllowed ? { stockSampleRenewalAllowed: true } : {}),
+              },
+            ));
+          }
+          const body = plainObject(request.body);
+          const allowedReceiptKeys = new Set([
+            "challenge",
+            "deviceId",
+            "generation",
+            "configurationVersion",
+            "kind",
+            "bundleSha256",
+            "legs",
+            "wgKeyPairing",
+          ]);
+          if (!body || Object.keys(body).some((key) => !allowedReceiptKeys.has(key)) ||
+            typeof body.challenge !== "string" || typeof body.deviceId !== "string" ||
+            typeof body.generation !== "number" || typeof body.configurationVersion !== "string" ||
+            (body.kind !== undefined && body.kind !== "preflight" && body.kind !== "trial") ||
+            (body.bundleSha256 !== undefined && typeof body.bundleSha256 !== "string") ||
+            !Array.isArray(body.legs) || body.legs.length > 6 || !body.legs.every((leg) => plainObject(leg))) {
+            return reply.code(400).send(errorBody("invalid_router_device_receipt"));
+          }
+          const payload = {challenge:body.challenge,deviceId:body.deviceId,generation:body.generation,
+            configurationVersion:body.configurationVersion,kind:body.kind as "preflight" | "trial" | undefined,
+            bundleSha256:body.bundleSha256 as string | undefined,
+            ...(body.wgKeyPairing !== undefined ? {wgKeyPairing:body.wgKeyPairing} : {}),
+            legs:body.legs};
+          if (payload.kind === "preflight") {
+            const rawPairing = plainObject(body.wgKeyPairing);
+            const rawKeys = rawPairing ? plainObject(rawPairing.keys) : null;
+            const keysCandidate =
+              rawKeys &&
+              typeof rawKeys.e1_business === "string" &&
+              typeof rawKeys.e1_probe === "string" &&
+              typeof rawKeys.e2_business === "string"
+                ? {
+                    e1_business: rawKeys.e1_business,
+                    e1_probe: rawKeys.e1_probe,
+                    e2_business: rawKeys.e2_business,
+                  }
+                : undefined;
+            assertStockSamplePreflightKeysMatch(
+              dependencies.database,
+              deliveryId,
+              token,
+              body.generation,
+              keysCandidate,
+            );
+          }
+          const reportedDelivery = reportRouterDevice(
+            dependencies.database,
+            deliveryId,
+            token,
+            payload,
+            deliveryClock(),
+            stockSampleRenewalAllowed ? { stockSampleRenewalAllowed: true } : undefined,
+          );
+
+          // Opt-in same-order automatic continuation: ONLY after genuine 3-WG-key preflight PoP
+          // commits, if the authenticated admin previously armed a matching pending_pairing scope.
+          // Never borrows user sessions, never fakes admin, never activates/bills, and preserves
+          // already-committed pairing & 7+15 staging honestly on partial failure.
+          if (payload.kind === "preflight") {
+            const planRow = dependencies.database
+              .prepare(
+                `SELECT account_id FROM traffic_control_events
+                 WHERE event_type = 'router_plan_ready'
+                   AND json_extract(details_json, '$.routerActivation.deliveryId') = ?
+                 ORDER BY id DESC LIMIT 1`,
+              )
+              .all(deliveryId)[0] as { readonly account_id: number } | undefined;
+            if (planRow) {
+              const postState = readRouterDelivery(dependencies.database, planRow.account_id)?.state;
+              const cont = postState?.autoStageContinuation;
+              if (
+                postState &&
+                cont &&
+                cont.status === "pending_pairing" &&
+                postState.phase === "claimed" &&
+                postState.device !== undefined &&
+                postState.device.preflightReportedAt !== undefined &&
+                postState.device.pairedKeys !== undefined &&
+                postState.device.pairedKeysVerifiedAt !== undefined &&
+                postState.device.credentialRenewal === undefined
+              ) {
+                const expectedCommitBuf = Buffer.from(cont.deviceCommitment, "hex");
+                const actualCommitBuf = Buffer.from(postState.device.credentialSha256, "hex");
+                const commitMatches =
+                  expectedCommitBuf.length === 32 &&
+                  actualCommitBuf.length === 32 &&
+                  timingSafeEqual(expectedCommitBuf, actualCommitBuf);
+                const isStage3OrderCont = cont.source === "stage3_oneclick_order";
+                const stage3OrderSummary = isStage3OrderCont
+                  ? readStage2OrderDeliverySummary(dependencies.database, planRow.account_id)
+                  : null;
+                const autoReadyAtReceipt = isStage3OrderCont
+                  ? runtimeMasterProvider
+                    ? { ok: true as const, code: null }
+                    : { ok: false as const, code: "auto_stage_continuation_master_missing" }
+                  : checkAutoStageContinuationRuntimeReady();
+                const expectedScopeDigest = isStage3OrderCont
+                  ? stage3OrderSummary
+                    ? computeStage3ContinuationScopeDigest(stage3OrderSummary.clientId, stage2DeliveryRuntime)
+                    : ""
+                  : computeLiveGuardianScopeDigest();
+                const scopeMismatchCode =
+                  cont.accountId !== postState.accountId ||
+                  cont.deliveryId !== postState.deliveryId ||
+                  cont.generation !== postState.generation ||
+                  cont.configurationVersion !== postState.configurationVersion ||
+                  cont.deviceId !== postState.device.id ||
+                  !commitMatches
+                    ? "auto_stage_continuation_order_or_device_mismatch"
+                    : !autoReadyAtReceipt.ok
+                      ? autoReadyAtReceipt.code
+                      : !runtimeMasterProvider || cont.masterSha256 !== runtimeMasterProvider.master.masterSha256
+                        ? "auto_stage_continuation_master_mismatch"
+                        : cont.liveGuardianScopeDigest !== expectedScopeDigest
+                          ? "auto_stage_continuation_workspace_scope_mismatch"
+                          : null;
+
+                const expectedRef = {
+                  deliveryId: postState.deliveryId,
+                  generation: postState.generation,
+                  configurationVersion: postState.configurationVersion,
+                  deviceId: postState.device.id,
+                };
+                if (scopeMismatchCode !== null) {
+                  recordRouterDeliveryAutoStageContinuationOutcome(
+                    dependencies.database,
+                    planRow.account_id,
+                    expectedRef,
+                    { status: "rejected_mismatch", failureCode: scopeMismatchCode },
+                    deliveryClock(),
+                    cont.authorizedByAdminId,
+                  );
+                  return reply.send({
+                    delivery: summarizeRouterDelivery(planRow.account_id) ?? reportedDelivery,
+                    autoStageContinuation: {
+                      status: "rejected_mismatch" as const,
+                      failureCode: scopeMismatchCode,
+                    },
+                  });
+                }
+
+                try {
+                  if (isStage3OrderCont && runtimeMasterProvider) {
+                    const s3Staged = stage3StageDeviceConfigsForOrder({
+                      db: dependencies.database,
+                      runtimeMasterProvider,
+                      runtime: stage2DeliveryRuntime,
+                      accountId: planRow.account_id,
+                      now: deliveryClock(),
+                      actorAdminId: cont.authorizedByAdminId,
+                    });
+                    const lgLabel = s3Staged.workerConfigIncluded
+                      ? "stage3_worker_config_staged"
+                      : "stage3_core_staged_pending_fnos_key";
+                    recordRouterDeliveryAutoStageContinuationOutcome(
+                      dependencies.database,
+                      planRow.account_id,
+                      expectedRef,
+                      {
+                        status: "completed",
+                        stageStatus: s3Staged.stageStatus,
+                        liveGuardianStatus: lgLabel,
+                      },
+                      deliveryClock(),
+                      cont.authorizedByAdminId,
+                    );
+                    return reply.send({
+                      delivery: summarizeRouterDelivery(planRow.account_id) ?? reportedDelivery,
+                      autoStageContinuation: {
+                        status: "completed" as const,
+                        stageStatus: s3Staged.stageStatus,
+                        liveGuardianStatus: lgLabel,
+                        workerConfigIncluded: s3Staged.workerConfigIncluded,
+                        totalFileCount: s3Staged.totalFileCount,
+                      },
+                    });
+                  }
+                  const stagedOutcome = await executeAuthorizedStageMasterAndGuardian(
+                    planRow.account_id,
+                    postState,
+                    cont.authorizedByAdminId,
+                  );
+                  const lgStatus = stagedOutcome.liveGuardianStatus;
+                  if (
+                    !stagedOutcome.standardSupplement ||
+                    (lgStatus !== "executed" &&
+                      lgStatus !== "adopted_existing_readonly" &&
+                      lgStatus !== "idempotent_noop")
+                  ) {
+                    const incompleteCode = !stagedOutcome.standardSupplement
+                      ? "auto_stage_continuation_standard_supplement_missing"
+                      : "auto_stage_continuation_live_guardian_incomplete";
+                    recordRouterDeliveryAutoStageContinuationOutcome(
+                      dependencies.database,
+                      planRow.account_id,
+                      expectedRef,
+                      { status: "failed", failureCode: incompleteCode },
+                      deliveryClock(),
+                      cont.authorizedByAdminId,
+                    );
+                    return reply.send({
+                      delivery: summarizeRouterDelivery(planRow.account_id) ?? reportedDelivery,
+                      autoStageContinuation: {
+                        status: "failed" as const,
+                        failureCode: incompleteCode,
+                      },
+                    });
+                  }
+                  recordRouterDeliveryAutoStageContinuationOutcome(
+                    dependencies.database,
+                    planRow.account_id,
+                    expectedRef,
+                    {
+                      status: "completed",
+                      stageStatus: stagedOutcome.stageStatus,
+                      liveGuardianStatus: lgStatus,
+                    },
+                    deliveryClock(),
+                    cont.authorizedByAdminId,
+                  );
+                  return reply.send({
+                    delivery: summarizeRouterDelivery(planRow.account_id) ?? reportedDelivery,
+                    autoStageContinuation: {
+                      status: "completed" as const,
+                      stageStatus: stagedOutcome.stageStatus,
+                      liveGuardianStatus: lgStatus,
+                    },
+                  });
+                } catch (contErr) {
+                  const failureCode =
+                    contErr instanceof TrafficControlDomainError
+                      ? contErr.code
+                      : "auto_stage_continuation_failed";
+                  recordRouterDeliveryAutoStageContinuationOutcome(
+                    dependencies.database,
+                    planRow.account_id,
+                    expectedRef,
+                    { status: "failed", failureCode },
+                    deliveryClock(),
+                    cont.authorizedByAdminId,
+                  );
+                  return reply.send({
+                    delivery: summarizeRouterDelivery(planRow.account_id) ?? reportedDelivery,
+                    autoStageContinuation: {
+                      status: "failed" as const,
+                      failureCode,
+                    },
+                  });
+                }
+              }
+            }
+          }
+          if (payload.kind === "trial") {
+            const trialAcctId = resolveAccountIdByDeliveryId(deliveryId);
+            if (trialAcctId !== null) {
+              void triggerStage3AutonomousProgression(trialAcctId, "device_trial_receipt");
+            }
+          }
+          return reply.send({ delivery: reportedDelivery });
+        } catch (error) {
+          return domainErrorReply(error,reply);
+        }
+      });
+    }
+    if (runtimeMasterProvider) {
+      app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/staged-bundle",async (request,reply) => {
+        setNoStore(reply);
+        try {
+          if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+          const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+          if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+          return reply.send(
+            fetchRouterStagedDeliveryBundle(
+              dependencies.database,
+              runtimeMasterProvider,
+              request.params.deliveryId,
+              token,
+              deliveryClock(),
+            ),
+          );
+        } catch (error) {
+          return domainErrorReply(error,reply);
+        }
+      });
+      app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/staged-ack",async (request,reply) => {
+        setNoStore(reply);
+        try {
+          if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+          const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+          if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+          const body = plainObject(request.body);
+          const allowedAckKeys = new Set([
+            "deviceId",
+            "generation",
+            "configurationVersion",
+            "stageBundleSha256",
+            "deliveryNonce",
+            "outcome",
+            "fileDigests",
+            "systemUntouched",
+            "rolledBack",
+            "evidenceOrigin",
+            "capabilityGap",
+            "failureCode",
+            "xrayRuntimeProof",
+          ]);
+          const fileDigests = body ? plainObject(body.fileDigests) : null;
+          const rawXrayProof = body?.xrayRuntimeProof !== undefined ? plainObject(body.xrayRuntimeProof) : null;
+          const allowedXrayProofKeys = new Set([
+            "status",
+            "binaryPath",
+            "binarySha256",
+            "configSha256",
+            "verifiedUdpListeners",
+            "procInodesVerified",
+            "loopbackOnlyValidated",
+            "cleanedUp",
+            "observedAt",
+          ]);
+          const xrayProofValid =
+            body?.xrayRuntimeProof === undefined ||
+            (rawXrayProof !== null &&
+              Object.keys(rawXrayProof).every((k) => allowedXrayProofKeys.has(k)) &&
+              (rawXrayProof.status === "verified_linux_proc" || rawXrayProof.status === "local_non_linux_config_test_only") &&
+              typeof rawXrayProof.binaryPath === "string" &&
+              (rawXrayProof.binarySha256 === undefined || typeof rawXrayProof.binarySha256 === "string") &&
+              typeof rawXrayProof.configSha256 === "string" &&
+              Array.isArray(rawXrayProof.verifiedUdpListeners) &&
+              rawXrayProof.verifiedUdpListeners.every((v) => typeof v === "string") &&
+              typeof rawXrayProof.procInodesVerified === "boolean" &&
+              typeof rawXrayProof.loopbackOnlyValidated === "boolean" &&
+              typeof rawXrayProof.cleanedUp === "boolean" &&
+              typeof rawXrayProof.observedAt === "string");
+          if (
+            !body ||
+            !fileDigests ||
+            !xrayProofValid ||
+            Object.keys(body).some((key) => !allowedAckKeys.has(key)) ||
+            typeof body.deviceId !== "string" ||
+            typeof body.generation !== "number" ||
+            typeof body.configurationVersion !== "string" ||
+            typeof body.stageBundleSha256 !== "string" ||
+            typeof body.deliveryNonce !== "string" ||
+            (body.outcome !== "applied_local_verified" && body.outcome !== "failed_reverted" && body.outcome !== "apply_failed") ||
+            typeof body.systemUntouched !== "boolean" ||
+            typeof body.rolledBack !== "boolean" ||
+            (body.evidenceOrigin !== "openwrt_host" && body.evidenceOrigin !== "local_isolated_consumer") ||
+            (body.capabilityGap !== undefined && typeof body.capabilityGap !== "string") ||
+            (body.failureCode !== undefined && typeof body.failureCode !== "string") ||
+            Object.values(fileDigests).some((v) => typeof v !== "string")
+          ) {
+            return reply.code(400).send(errorBody("invalid_router_staged_ack"));
+          }
+          return reply.send({
+            delivery: acknowledgeRouterStagedDelivery(
+              dependencies.database,
+              runtimeMasterProvider,
+              request.params.deliveryId,
+              token,
+              {
+                deviceId: body.deviceId,
+                generation: body.generation,
+                configurationVersion: body.configurationVersion,
+                stageBundleSha256: body.stageBundleSha256,
+                deliveryNonce: body.deliveryNonce,
+                outcome: body.outcome,
+                fileDigests: fileDigests as Readonly<Record<string, string>>,
+                systemUntouched: body.systemUntouched,
+                rolledBack: body.rolledBack,
+                evidenceOrigin: body.evidenceOrigin,
+                ...(typeof body.capabilityGap === "string" ? { capabilityGap: body.capabilityGap } : {}),
+                ...(typeof body.failureCode === "string" ? { failureCode: body.failureCode } : {}),
+                ...(rawXrayProof !== null
+                  ? {
+                      xrayRuntimeProof: {
+                        status: rawXrayProof.status as "verified_linux_proc" | "local_non_linux_config_test_only",
+                        binaryPath: rawXrayProof.binaryPath as string,
+                        ...(typeof rawXrayProof.binarySha256 === "string" ? { binarySha256: rawXrayProof.binarySha256 } : {}),
+                        configSha256: rawXrayProof.configSha256 as string,
+                        verifiedUdpListeners: rawXrayProof.verifiedUdpListeners as readonly string[],
+                        procInodesVerified: rawXrayProof.procInodesVerified as boolean,
+                        loopbackOnlyValidated: rawXrayProof.loopbackOnlyValidated as boolean,
+                        cleanedUp: rawXrayProof.cleanedUp as boolean,
+                        observedAt: rawXrayProof.observedAt as string,
+                      },
+                    }
+                  : {}),
+              },
+              deliveryClock(),
+            ),
+          });
+        } catch (error) {
+          return domainErrorReply(error,reply);
+        }
+      });
+      if (runtimeMasterProvider.standardProfile?.enabled) {
+        app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/standard-bundle",async (request,reply) => {
+          setNoStore(reply);
+          try {
+            if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+            const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+            if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+            return reply.send(
+              fetchRouterStandardSupplementBundle(
+                dependencies.database,
+                runtimeMasterProvider,
+                request.params.deliveryId,
+                token,
+                deliveryClock(),
+              ),
+            );
+          } catch (error) {
+            return domainErrorReply(error,reply);
+          }
+        });
+        app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/standard-ack",async (request,reply) => {
+          setNoStore(reply);
+          try {
+            if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+            const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+            if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+            const body = plainObject(request.body);
+            const allowedStdAckKeys = new Set([
+              "deviceId",
+              "generation",
+              "configurationVersion",
+              "stageBundleSha256",
+              "supplementBundleSha256",
+              "orderBindingCommitment",
+              "deliveryNonce",
+              "outcome",
+              "supplementFileDigests",
+              "bootAutonomousWithoutMac",
+              "protectedPathsUntouched",
+              "tailscaleAndNftUntouched",
+              "localSecretsPresence",
+              "pendingLocalSecretFunctions",
+              "enabledOwnedServices",
+              "rolledBack",
+              "evidenceOrigin",
+              "failureCode",
+            ]);
+            const digests = body ? plainObject(body.supplementFileDigests) : null;
+            const secrets = body ? plainObject(body.localSecretsPresence) : null;
+            if (
+              !body ||
+              !digests ||
+              !secrets ||
+              Object.keys(body).some((k) => !allowedStdAckKeys.has(k)) ||
+              typeof body.deviceId !== "string" ||
+              typeof body.generation !== "number" ||
+              typeof body.configurationVersion !== "string" ||
+              typeof body.stageBundleSha256 !== "string" ||
+              typeof body.supplementBundleSha256 !== "string" ||
+              typeof body.orderBindingCommitment !== "string" ||
+              typeof body.deliveryNonce !== "string" ||
+              (body.outcome !== "applied_pending_local_secrets" &&
+                body.outcome !== "applied_durable_ready_pending_independent_six" &&
+                body.outcome !== "failed_reverted" &&
+                body.outcome !== "apply_failed") ||
+              typeof body.bootAutonomousWithoutMac !== "boolean" ||
+              typeof body.protectedPathsUntouched !== "boolean" ||
+              typeof body.tailscaleAndNftUntouched !== "boolean" ||
+              typeof secrets.wgKeysPresent !== "boolean" ||
+              typeof secrets.wlanPskPresent !== "boolean" ||
+              typeof secrets.alertWebhookPresent !== "boolean" ||
+              !Array.isArray(body.pendingLocalSecretFunctions) ||
+              body.pendingLocalSecretFunctions.some((v) => typeof v !== "string") ||
+              !Array.isArray(body.enabledOwnedServices) ||
+              body.enabledOwnedServices.some((v) => typeof v !== "string") ||
+              typeof body.rolledBack !== "boolean" ||
+              (body.evidenceOrigin !== "openwrt_host" && body.evidenceOrigin !== "local_isolated_consumer") ||
+              (body.failureCode !== undefined && typeof body.failureCode !== "string") ||
+              Object.values(digests).some((v) => typeof v !== "string")
+            ) {
+              return reply.code(400).send(errorBody("invalid_router_standard_ack"));
+            }
+            const stdAckDelivery = acknowledgeRouterStandardSupplementDelivery(
+              dependencies.database,
+              runtimeMasterProvider,
+              request.params.deliveryId,
+              token,
+              {
+                deviceId: body.deviceId,
+                generation: body.generation,
+                configurationVersion: body.configurationVersion,
+                stageBundleSha256: body.stageBundleSha256,
+                supplementBundleSha256: body.supplementBundleSha256,
+                orderBindingCommitment: body.orderBindingCommitment,
+                deliveryNonce: body.deliveryNonce,
+                outcome: body.outcome,
+                supplementFileDigests: digests as Readonly<Record<string, string>>,
+                bootAutonomousWithoutMac: body.bootAutonomousWithoutMac,
+                protectedPathsUntouched: body.protectedPathsUntouched,
+                tailscaleAndNftUntouched: body.tailscaleAndNftUntouched,
+                localSecretsPresence: {
+                  wgKeysPresent: secrets.wgKeysPresent,
+                  wlanPskPresent: secrets.wlanPskPresent,
+                  alertWebhookPresent: secrets.alertWebhookPresent,
+                },
+                pendingLocalSecretFunctions: body.pendingLocalSecretFunctions as readonly string[],
+                enabledOwnedServices: body.enabledOwnedServices as readonly string[],
+                rolledBack: body.rolledBack,
+                evidenceOrigin: body.evidenceOrigin,
+                ...(typeof body.failureCode === "string" ? { failureCode: body.failureCode } : {}),
+              },
+              deliveryClock(),
+            );
+            const ackAcctId = resolveAccountIdByDeliveryId(request.params.deliveryId);
+            if (ackAcctId !== null) {
+              void triggerStage3AutonomousProgression(ackAcctId, "device_standard_ack");
+            }
+            return reply.send({ delivery: stdAckDelivery });
+          } catch (error) {
+            return domainErrorReply(error,reply);
+          }
+        });
+      }
+      if (onboarding.readLocalIndependentTrialChecks) {
+        app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/staged-six-verify",async (request,reply) => {
+          setNoStore(reply);
+          try {
+            if (!await onboarding.authorizeDeviceTransport(request)) return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+            const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+            if (!token) return reply.code(403).send(errorBody("router_device_unauthorized"));
+            const body = plainObject(request.body);
+            const allowedVerifyKeys = new Set(["deviceId", "generation", "configurationVersion", "stageBundleSha256", "requestId"]);
+            if (
+              !body ||
+              Object.keys(body).some((k) => !allowedVerifyKeys.has(k)) ||
+              typeof body.deviceId !== "string" ||
+              typeof body.generation !== "number" ||
+              typeof body.configurationVersion !== "string" ||
+              typeof body.stageBundleSha256 !== "string" ||
+              typeof body.requestId !== "string"
+            ) {
+              return reply.code(400).send(errorBody("invalid_request"));
+            }
+            const delivery = await verifyRouterStagedSixLaneReadback(
+              dependencies.database,
+              runtimeMasterProvider,
+              onboarding.readLocalIndependentTrialChecks,
+              {
+                mode: "device",
+                deliveryId: request.params.deliveryId,
+                credential: token,
+                deviceId: body.deviceId,
+                generation: body.generation,
+              },
+              {
+                configurationVersion: body.configurationVersion,
+                stageBundleSha256: body.stageBundleSha256,
+                requestId: body.requestId,
+              },
+              deliveryClock,
+            );
+            return reply.send({ delivery });
+          } catch (error) {
+            return domainErrorReply(error,reply);
+          }
+        });
+      }
+    }
+  }
 
   app.get("/api/admin/traffic/linkable-targets", async (request, reply) => {
     setNoStore(reply);
@@ -434,6 +1914,7 @@ export function registerTrafficAdminHttpRoutes(
     if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
       return reply.code(403).send(errorBody("csrf_invalid"));
     }
+    if (blockIfNoRemoteWrites(reply)) return;
     try {
       const tick = await runTrafficPollTick(serviceOptions);
       return reply.code(200).send({
@@ -693,6 +2174,7 @@ export function registerTrafficAdminHttpRoutes(
       if (nodeId === null) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await testXuiNodeConnection(serviceOptions, nodeId);
         return reply.code(200).send(result);
@@ -713,6 +2195,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       let nodeIds: number[] | undefined;
       if (request.body !== undefined && request.body !== null) {
         const body = plainObject(request.body);
@@ -754,6 +2237,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       const body = plainObject(request.body);
       if (
         body === null ||
@@ -1298,6 +2782,7 @@ export function registerTrafficAdminHttpRoutes(
       if (nodeId === null) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await listXuiNodeProvisioningOptions(
           serviceOptions,
@@ -1747,6 +3232,7 @@ export function registerTrafficAdminHttpRoutes(
       ) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await searchClientsAcrossNodes(
           serviceOptions,
@@ -1824,6 +3310,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       const nodeId = positiveId(request.params.id);
       if (nodeId === null) {
         return reply.code(400).send(errorBody("invalid_request"));
@@ -1868,6 +3355,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       const nodeId = positiveId(request.params.id);
       if (nodeId === null) {
         return reply.code(400).send(errorBody("invalid_request"));
@@ -1933,6 +3421,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await extractResidentialExitsFromNodes(
           serviceOptions,
@@ -1970,16 +3459,31 @@ export function registerTrafficAdminHttpRoutes(
         v === undefined || v === null || typeof v === "string";
       const optNum = (v: unknown) =>
         v === undefined || (typeof v === "number" && Number.isSafeInteger(v));
+      const optBool = (v: unknown) =>
+        v === undefined || typeof v === "boolean";
       if (
         !optStr(body.labelPrefix) ||
         !optStr(body.region) ||
         !optStr(body.isp) ||
+        !optStr(body.whitelistIps) ||
         !optNum(body.startPort) ||
-        !optNum(body.endPort)
+        !optNum(body.endPort) ||
+        !optNum(body.wgPort) ||
+        !optBool(body.enableWireguardLive) ||
+        !optBool(body.autoWhitelistRelays)
       ) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
       try {
+        const relayWhitelistIps = collectEnabledRelayWhitelistIps(
+          dependencies.database,
+        );
+        const effectiveWhitelist =
+          typeof body.whitelistIps === "string" && body.whitelistIps.trim().length > 0
+            ? body.whitelistIps
+            : body.autoWhitelistRelays === true
+              ? relayWhitelistIps.join(", ")
+              : null;
         const generated = generateResidentialInitScript({
           labelPrefix: (body.labelPrefix as string | null | undefined) ?? null,
           region: (body.region as string | null | undefined) ?? null,
@@ -1990,8 +3494,16 @@ export function registerTrafficAdminHttpRoutes(
           ...(typeof body.endPort === "number"
             ? { endPort: body.endPort }
             : {}),
+          ...(typeof body.enableWireguardLive === "boolean"
+            ? { enableWireguardLive: body.enableWireguardLive }
+            : {}),
+          ...(typeof body.wgPort === "number" ? { wgPort: body.wgPort } : {}),
+          whitelistIps: effectiveWhitelist,
         });
-        return reply.code(200).send(generated);
+        return reply.code(200).send({
+          ...generated,
+          relayWhitelistIps,
+        });
       } catch (error) {
         return domainErrorReply(error, reply);
       }
@@ -2061,11 +3573,13 @@ export function registerTrafficAdminHttpRoutes(
           },
           auth.admin.userId,
         );
-        await inspectResidentialExitsIpIntel(
-          serviceOptions,
-          { probeSocksEgress: false },
-          null,
-        );
+        if (!noRemoteWrites) {
+          await inspectResidentialExitsIpIntel(
+            serviceOptions,
+            { probeSocksEgress: false },
+            null,
+          );
+        }
         return reply.code(200).send({
           importedCount: result.importedCount,
           ...buildOverviewPayload(),
@@ -2087,6 +3601,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       let exitIds: number[] | undefined;
       let probeSocksEgress: boolean | undefined;
       let calibrateRegionAndIsp: boolean | undefined;
@@ -2153,6 +3668,7 @@ export function registerTrafficAdminHttpRoutes(
       if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
         return reply.code(403).send(errorBody("csrf_invalid"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       let exitIds: number[] | undefined;
       if (request.body !== undefined && request.body !== null) {
         const body = plainObject(request.body);
@@ -2404,6 +3920,7 @@ export function registerTrafficAdminHttpRoutes(
       ) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await syncResidentialExitToNodes(
           serviceOptions,
@@ -2456,6 +3973,7 @@ export function registerTrafficAdminHttpRoutes(
       ) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await replaceResidentialExitEndpoint(
           serviceOptions,
@@ -2508,6 +4026,7 @@ export function registerTrafficAdminHttpRoutes(
       if (exitId === null) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await detectResidentialExitEgressIp(
           serviceOptions,
@@ -2546,6 +4065,7 @@ export function registerTrafficAdminHttpRoutes(
       ) {
         return reply.code(400).send(errorBody("invalid_request"));
       }
+      if (blockIfNoRemoteWrites(reply)) return;
       try {
         const result = await switchNon443InboundPortResidentialExit(
           serviceOptions,
@@ -2557,6 +4077,833 @@ export function registerTrafficAdminHttpRoutes(
           ...result,
           ...buildOverviewPayload(),
         });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { hostId: string }; Body: unknown }>(
+    "/api/admin/traffic/residential-pool/hosts/:hostId/upgrade-bundle",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const hostId = positiveId(request.params.hostId);
+      const body = plainObject(request.body);
+      if (
+        hostId === null ||
+        body === null ||
+        typeof body.rawBundle !== "string" ||
+        (body.skipPreProbe !== undefined &&
+          typeof body.skipPreProbe !== "boolean")
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      if (blockIfNoRemoteWrites(reply)) return;
+      try {
+        const result = await upgradeResidentialHostWithBundle(
+          serviceOptions,
+          hostId,
+          {
+            rawBundle: body.rawBundle,
+            ...(typeof body.skipPreProbe === "boolean"
+              ? { skipPreProbe: body.skipPreProbe }
+              : {}),
+          },
+          auth.admin.userId,
+        );
+        return reply.code(200).send({
+          ...result,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/one-click-provision",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send(errorBody(auth.code));
+      }
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const rawBody = plainObject(request.body);
+      const sealedStockEv =
+        dependencies.nodeEnv !== "production" && noRemoteWrites
+          ? dependencies.stockSampleAdmissionEvidence ?? null
+          : null;
+      // Allow EITHER explicit stockSampleAdmission correlation OR an ordinary full `/admin#traffic`
+      // one-click UI payload (including routerTopology with all 4 role IDs, confirmedIps, and
+      // incidental browser requestId) ONLY when it matches the single sealed local opted-in sample.
+      // Wrong role/order/exit or partial input stays refused (409) with zero leases created.
+      const matchedUiStockSelection =
+        rawBody !== null &&
+        rawBody.stockSampleAdmission === undefined &&
+        sealedStockEv !== null
+          ? matchSealedStockSampleUiOneClickPayload(rawBody, sealedStockEv)
+          : null;
+      if (rawBody !== null && (rawBody.stockSampleAdmission !== undefined || matchedUiStockSelection !== null)) {
+        if (
+          dependencies.nodeEnv === "production" ||
+          !noRemoteWrites ||
+          !dependencies.stockSampleAdmissionEvidence
+        ) {
+          return reply.code(403).send(errorBody("router_stock_sample_admission_disabled"));
+        }
+        let correlation: StockSampleAdmissionRequestCorrelation;
+        if (rawBody.stockSampleAdmission !== undefined) {
+          const corrObj = plainObject(rawBody.stockSampleAdmission);
+          const allowedCorrKeys = new Set(["requestId", "fieldEpochId", "evidenceSha256"]);
+          if (
+            corrObj === null ||
+            Object.keys(corrObj).some((k) => !allowedCorrKeys.has(k)) ||
+            typeof corrObj.requestId !== "string" ||
+            typeof corrObj.fieldEpochId !== "string" ||
+            typeof corrObj.evidenceSha256 !== "string" ||
+            rawBody.mode !== "new_account" ||
+            rawBody.exitSource !== "pool" ||
+            rawBody.preset !== "router_wg_live" ||
+            !Array.isArray(rawBody.nodeIds) ||
+            rawBody.nodeIds.length !== 2 ||
+            rawBody.nodeIds.some((id) => typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) ||
+            typeof rawBody.exitId !== "number" ||
+            !Number.isSafeInteger(rawBody.exitId) ||
+            rawBody.exitId < 1 ||
+            rawBody.deliverToBuyer !== undefined ||
+            rawBody.serviceId != null ||
+            rawBody.grantId != null ||
+            rawBody.accountId != null ||
+            rawBody.routerTopology !== undefined ||
+            (rawBody.autoStageAfterPairing !== undefined && typeof rawBody.autoStageAfterPairing !== "boolean")
+          ) {
+            return reply.code(400).send(errorBody("invalid_request"));
+          }
+          correlation = {
+            requestId: corrObj.requestId,
+            fieldEpochId: corrObj.fieldEpochId,
+            evidenceSha256: corrObj.evidenceSha256,
+          };
+        } else {
+          correlation = {
+            requestId: dependencies.stockSampleAdmissionEvidence.fieldIntent.requestId,
+            fieldEpochId: dependencies.stockSampleAdmissionEvidence.fieldIntent.fieldEpochId,
+            evidenceSha256: dependencies.stockSampleAdmissionEvidence.evidenceSha256,
+          };
+        }
+        const oneClickAutoStageOptIn = rawBody.autoStageAfterPairing === true;
+        if (oneClickAutoStageOptIn) {
+          const autoReady = checkAutoStageContinuationRuntimeReady();
+          if (!autoReady.ok) {
+            return reply.code(autoReady.statusCode).send(errorBody(autoReady.code));
+          }
+        }
+        try {
+          const result = await admitVerifiedStockSampleOrder(
+            {
+              database: dependencies.database,
+              encKeyring: dependencies.encKeyring,
+              xuiClient,
+              nodeEnv: dependencies.nodeEnv,
+              noRemoteWrites,
+              masterProvider: runtimeMasterProvider,
+              now: dependencies.now,
+            },
+            dependencies.stockSampleAdmissionEvidence,
+            correlation,
+            matchedUiStockSelection !== null
+              ? {
+                  nodeIds: matchedUiStockSelection.nodeIds,
+                  primaryExitId: matchedUiStockSelection.primaryExitId,
+                  routerTopology: matchedUiStockSelection.routerTopology,
+                  displayName: matchedUiStockSelection.displayName,
+                  note: matchedUiStockSelection.note,
+                }
+              : {
+                  nodeIds: rawBody.nodeIds as number[],
+                  primaryExitId: rawBody.exitId as number,
+                  displayName: typeof rawBody.displayName === "string" ? rawBody.displayName : null,
+                  note: typeof rawBody.note === "string" ? rawBody.note : null,
+                },
+            auth.admin.userId,
+            auth.admin.email,
+          );
+          if (oneClickAutoStageOptIn && runtimeMasterProvider && result.account) {
+            const accountId = result.account.id;
+            const approvedCommit = dependencies.stockSampleAdmissionEvidence.fieldIntent.approvedDeviceCommitment;
+            const curState = readRouterDelivery(dependencies.database, accountId)?.state;
+            if (curState && curState.phase === "staged") {
+              assertStockSampleApprovedCommitment(
+                dependencies.database,
+                accountId,
+                curState.generation,
+                approvedCommit,
+              );
+              assignRouterDevice(
+                dependencies.database,
+                accountId,
+                approvedCommit,
+                deliveryClock(),
+                auth.admin.userId,
+              );
+            }
+            const assignedState = readRouterDelivery(dependencies.database, accountId)?.state;
+            if (assignedState && assignedState.phase === "assigned" && assignedState.device) {
+              armRouterDeliveryAutoStageContinuation(
+                dependencies.database,
+                accountId,
+                {
+                  source: "one_click_stock_sample",
+                  deliveryId: assignedState.deliveryId,
+                  generation: assignedState.generation,
+                  configurationVersion: assignedState.configurationVersion,
+                  deviceId: assignedState.device.id,
+                  deviceCommitment: assignedState.device.credentialSha256,
+                  masterSha256: runtimeMasterProvider.master.masterSha256,
+                  liveGuardianScopeDigest: computeLiveGuardianScopeDigest(),
+                },
+                deliveryClock(),
+                auth.admin.userId,
+              );
+            }
+          }
+          const overview = buildOverviewPayload();
+          if (result.routerHandoff && result.account) {
+            const accountId = result.account.id;
+            const account = {
+              ...result.account,
+              bindings: result.account.bindings.map(({ clientUuid: _clientUuid, subId: _subId, ...binding }) => binding),
+              routerDelivery: summarizeRouterDelivery(accountId),
+            };
+            return reply.code(200).send({
+              ...result,
+              ...overview,
+              account,
+              accounts: overview.accounts.map((item) => (item.id === accountId ? account : item)),
+            });
+          }
+          return reply.code(200).send({ ...result, ...overview });
+        } catch (error) {
+          return domainErrorReply(error, reply);
+        }
+      }
+      if (blockIfNoRemoteWrites(reply)) return;
+      const body = plainObject(request.body);
+      if (body === null) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const optStr = (v: unknown) =>
+        v === undefined || v === null || typeof v === "string";
+      const optNullableInt = (v: unknown) =>
+        v === undefined ||
+        v === null ||
+        (typeof v === "number" && Number.isSafeInteger(v));
+      if (
+        (body.mode !== "new_account" &&
+          body.mode !== "attach_account" &&
+          body.mode !== "mount_only") ||
+        (body.exitSource !== "pool" &&
+          body.exitSource !== "inline_import" &&
+          body.exitSource !== "direct_node") ||
+        (body.preset !== "daily_ai" &&
+          body.preset !== "mobile_live" &&
+          body.preset !== "router_wg_live" &&
+          body.preset !== "combo_live_and_ai" &&
+          body.preset !== "backup_line") ||
+        !Array.isArray(body.nodeIds) ||
+        body.nodeIds.length === 0 ||
+        body.nodeIds.some(
+          (id) => typeof id !== "number" || !Number.isSafeInteger(id) || id < 1,
+        ) ||
+        !optNullableInt(body.exitId) ||
+        !optNullableInt(body.accountId) ||
+        !optNullableInt(body.monthlyQuotaBytes) ||
+        !optNullableInt(body.cycleDays) ||
+        !optNullableInt(body.serviceId) ||
+        !optNullableInt(body.grantId) ||
+        !optStr(body.inlineRawText) ||
+        !optStr(body.inlineRegion) ||
+        !optStr(body.inlineIsp) ||
+        !optStr(body.accountKey) ||
+        !optStr(body.displayName) ||
+        !optStr(body.standaloneEndsAt) ||
+        !optStr(body.note) ||
+        !optStr(body.inventoryDeviceId) ||
+        !optStr(body.feishuAppIdSha256) ||
+        (body.inlineAllocationMode !== undefined &&
+          body.inlineAllocationMode !== "exclusive" &&
+          body.inlineAllocationMode !== "shared") ||
+        (body.autoEnforce !== undefined &&
+          typeof body.autoEnforce !== "boolean") ||
+        (body.skipPreProbe !== undefined &&
+          typeof body.skipPreProbe !== "boolean")
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+
+      let inboundIdByNodeId: Record<string, number> | undefined;
+      if (
+        body.inboundIdByNodeId !== undefined &&
+        body.inboundIdByNodeId !== null
+      ) {
+        const rawMap = plainObject(body.inboundIdByNodeId);
+        if (rawMap === null) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        inboundIdByNodeId = {};
+        for (const [k, v] of Object.entries(rawMap)) {
+          if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) {
+            return reply.code(400).send(errorBody("invalid_request"));
+          }
+          inboundIdByNodeId[k] = v;
+        }
+      }
+
+      let deliverToBuyer: DeliverToBuyerInput | undefined;
+      if (body.deliverToBuyer !== undefined && body.deliverToBuyer !== null) {
+        const parsedDeliver = parseDeliverToBuyerBody(body.deliverToBuyer);
+        if (parsedDeliver === null) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        deliverToBuyer = parsedDeliver;
+      }
+
+      try {
+        const protoHeader = request.headers["x-forwarded-proto"];
+        const hostHeader = request.headers.host;
+        const reqOrigin =
+          dependencies.publicWebOrigin ??
+          (typeof hostHeader === "string" && hostHeader.trim().length > 0
+            ? `${protoHeader === "https" ? "https" : "http"}://${hostHeader.trim()}`
+            : undefined);
+
+        const routerTopology = body.routerTopology === undefined
+          ? undefined : parseRouterTopologySelection(body.routerTopology);
+        if (routerTopology === null) return reply.code(400).send(errorBody("invalid_router_topology"));
+
+        const stage2InventoryDeviceId =
+          typeof body.inventoryDeviceId === "string" && body.inventoryDeviceId.trim().length > 0
+            ? body.inventoryDeviceId.trim()
+            : null;
+        const stage2FeishuAppIdSha256 =
+          typeof body.feishuAppIdSha256 === "string" && body.feishuAppIdSha256.trim().length > 0
+            ? body.feishuAppIdSha256.trim().toLowerCase()
+            : null;
+        const stage2PayloadSha =
+          routerTopology !== undefined
+            ? computeOneClickBusinessPayloadSha256({
+                mode: body.mode as string,
+                exitSource: body.exitSource as string,
+                preset: body.preset as string,
+                nodeIds: body.nodeIds as number[],
+                exitId: (body.exitId as number | null | undefined) ?? null,
+                primaryRelayId: routerTopology.primaryRelayId,
+                secondaryRelayId: routerTopology.secondaryRelayId,
+                primaryExitId: routerTopology.primaryExitId,
+                standbyExitId: routerTopology.standbyExitId,
+                displayName: (body.displayName as string | null | undefined) ?? "",
+                monthlyQuotaBytes:
+                  typeof body.monthlyQuotaBytes === "number"
+                    ? body.monthlyQuotaBytes
+                    : 500 * 1024 * 1024 * 1024,
+                cycleDays: typeof body.cycleDays === "number" ? body.cycleDays : 30,
+                note: (body.note as string | null | undefined) ?? null,
+                inventoryDeviceId: stage2InventoryDeviceId,
+                feishuAppIdSha256: stage2FeishuAppIdSha256,
+              })
+            : null;
+
+        if (routerTopology !== undefined && stage2PayloadSha !== null) {
+          const idem = lookupStage2RequestIdempotency(
+            dependencies.database,
+            routerTopology.requestId,
+            stage2PayloadSha,
+          );
+          if (idem.hit) {
+            const overview = buildOverviewPayload();
+            const existingAcct = overview.accounts.find((a) => a.id === idem.accountId) ?? null;
+            const priorEvent = dependencies.database
+              .prepare(
+                `SELECT details_json FROM traffic_control_events
+                 WHERE account_id = ? AND event_type = 'router_plan_ready'
+                 ORDER BY id DESC LIMIT 1`,
+              )
+              .all(idem.accountId)[0] as { readonly details_json: string } | undefined;
+            const priorResult = priorEvent
+              ? ((JSON.parse(priorEvent.details_json) as { readonly result?: Record<string, unknown> }).result ?? {})
+              : {};
+            return reply.code(200).send({
+              mode: body.mode,
+              preset: body.preset,
+              idempotentReplay: true,
+              ...priorResult,
+              subPath: null,
+              subscriptionUrl: null,
+              clashSubscriptionUrl: null,
+              createdLegs: [],
+              preflightStatus: "verified",
+              deliveryStatus: "pending",
+              queuedIdleNodes: [],
+              syncedNodes: [],
+              probeResults: [],
+              ...overview,
+              account: existingAcct,
+            });
+          }
+          // Pre-validate optional device/bot pool availability BEFORE mutating relays or creating account.
+          if (stage2InventoryDeviceId) {
+            const dev = listXr30DeviceInventory(dependencies.database).find(
+              (d) => d.deviceId === stage2InventoryDeviceId,
+            );
+            if (!dev) return reply.code(404).send(errorBody("xr30_inventory_device_not_found"));
+            if (dev.status !== "available" || dev.assignedAccountId !== null) {
+              return reply.code(409).send(errorBody("xr30_inventory_device_already_assigned"));
+            }
+          }
+          if (stage2FeishuAppIdSha256) {
+            const app = listFeishuAppPool(dependencies.database).find(
+              (a) => a.appIdSha256 === stage2FeishuAppIdSha256,
+            );
+            if (!app) return reply.code(404).send(errorBody("feishu_app_not_found"));
+            if (app.status !== "available" || app.assignedAccountId !== null) {
+              return reply.code(409).send(errorBody("feishu_app_already_assigned"));
+            }
+          }
+        }
+
+        const result = await oneClickProvisionResidentialLine(
+          serviceOptions,
+          {
+            mode: body.mode as OneClickProvisionMode,
+            exitSource: body.exitSource as OneClickProvisionExitSource,
+            preset: body.preset as OneClickProvisionPreset,
+            nodeIds: body.nodeIds as number[],
+            ...(routerTopology !== undefined ? { routerTopology } : {}),
+            exitId: (body.exitId as number | null | undefined) ?? null,
+            inlineRawText:
+              (body.inlineRawText as string | null | undefined) ?? null,
+            inlineRegion:
+              (body.inlineRegion as string | null | undefined) ?? null,
+            inlineIsp: (body.inlineIsp as string | null | undefined) ?? null,
+            ...(body.inlineAllocationMode !== undefined
+              ? {
+                  inlineAllocationMode:
+                    body.inlineAllocationMode as ResidentialAllocationMode,
+                }
+              : {}),
+            ...(inboundIdByNodeId !== undefined ? { inboundIdByNodeId } : {}),
+            accountId: (body.accountId as number | null | undefined) ?? null,
+            accountKey: (body.accountKey as string | null | undefined) ?? null,
+            displayName:
+              (body.displayName as string | null | undefined) ?? null,
+            ...(typeof body.monthlyQuotaBytes === "number"
+              ? { monthlyQuotaBytes: body.monthlyQuotaBytes }
+              : {}),
+            ...(typeof body.cycleDays === "number"
+              ? { cycleDays: body.cycleDays }
+              : {}),
+            standaloneEndsAt:
+              (body.standaloneEndsAt as string | null | undefined) ?? null,
+            serviceId: (body.serviceId as number | null | undefined) ?? null,
+            grantId: (body.grantId as number | null | undefined) ?? null,
+            ...(typeof body.autoEnforce === "boolean"
+              ? { autoEnforce: body.autoEnforce }
+              : {}),
+            note: (body.note as string | null | undefined) ?? null,
+            ...(deliverToBuyer !== undefined ? { deliverToBuyer } : {}),
+            ...(typeof body.skipPreProbe === "boolean"
+              ? { skipPreProbe: body.skipPreProbe }
+              : {}),
+            ...(reqOrigin !== undefined ? { publicWebOrigin: reqOrigin } : {}),
+          },
+          auth.admin.userId,
+          auth.admin.email,
+        );
+        let stage2OneTimeClaimCode: string | null = null;
+        let stage2OneTimeClaimCommand: string | null = null;
+        if (result.routerHandoff && result.account && routerTopology !== undefined && stage2PayloadSha !== null) {
+          const s2 = await initializeStage2OneClickDelivery({
+            db: dependencies.database,
+            runtime: stage2DeliveryRuntime,
+            accountId: result.account.id,
+            requestId: routerTopology.requestId,
+            payloadSha256: stage2PayloadSha,
+            inventoryDeviceId: stage2InventoryDeviceId,
+            feishuAppIdSha256: stage2FeishuAppIdSha256,
+            now: deliveryClock(),
+            actorAdminId: auth.admin.userId,
+          });
+          armStage3AutoStageContinuationIfReady(
+            dependencies.database,
+            runtimeMasterProvider,
+            stage2DeliveryRuntime,
+            result.account.id,
+            deliveryClock(),
+            auth.admin.userId,
+          );
+          if (stage2DeliveryRuntime && onboarding?.runtime) {
+            armStage3AutonomousProgression({
+              db: dependencies.database,
+              accountId: result.account.id,
+              actorAdminId: auth.admin.userId,
+              now: deliveryClock(),
+            });
+          }
+          stage2OneTimeClaimCode = s2.oneTimeClaimCode;
+          stage2OneTimeClaimCommand = s2.oneTimeClaimCommand;
+        }
+        const overview = buildOverviewPayload();
+        if (result.routerHandoff && result.account) {
+          const accountId = result.account.id;
+          const account = {
+            ...result.account,
+            bindings: result.account.bindings.map(({ clientUuid: _clientUuid, subId: _subId, ...binding }) => binding),
+            routerDelivery:summarizeRouterDelivery(accountId),
+          };
+          return reply.code(200).send({
+            ...result,
+            ...overview,
+            account,
+            accounts: overview.accounts.map((item) => item.id === accountId ? account : item),
+            ...(stage2OneTimeClaimCode !== null ? { stage2OneTimeClaimCode } : {}),
+            ...(stage2OneTimeClaimCommand !== null ? { stage2OneTimeClaimCommand } : {}),
+          });
+        }
+        return reply.code(200).send({ ...result, ...overview });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  // Stage 2: Pre-registered XR30 inventory & per-app Feishu bot pool registration
+  app.post<{ Body: unknown }>("/api/admin/traffic/xr30-inventory", async (request, reply) => {
+    setNoStore(reply);
+    const auth = authorizeAdmin(request, dependencies);
+    if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+    if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+      return reply.code(403).send(errorBody("csrf_invalid"));
+    }
+    const body = plainObject(request.body);
+    if (
+      !body ||
+      typeof body.deviceId !== "string" ||
+      typeof body.label !== "string" ||
+      typeof body.deviceCommitment !== "string" ||
+      typeof body.deviceWorkerKexPublicKey !== "string"
+    ) {
+      return reply.code(400).send(errorBody("invalid_request"));
+    }
+    try {
+      const device = registerXr30DeviceInventory(
+        dependencies.database,
+        {
+          deviceId: body.deviceId,
+          label: body.label,
+          deviceCommitment: body.deviceCommitment,
+          deviceWorkerKexPublicKey: body.deviceWorkerKexPublicKey,
+        },
+        deliveryClock().toISOString(),
+      );
+      return reply.code(200).send({ device, xr30DeviceInventory: listXr30DeviceInventory(dependencies.database) });
+    } catch (error) {
+      return domainErrorReply(error, reply);
+    }
+  });
+
+  app.post<{ Body: unknown }>("/api/admin/traffic/feishu-apps", async (request, reply) => {
+    setNoStore(reply);
+    const auth = authorizeAdmin(request, dependencies);
+    if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+    if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+      return reply.code(403).send(errorBody("csrf_invalid"));
+    }
+    const body = plainObject(request.body);
+    if (
+      !body ||
+      typeof body.appIdSha256 !== "string" ||
+      typeof body.botName !== "string" ||
+      typeof body.enterpriseTenantKey !== "string" ||
+      !Array.isArray(body.adminOpenIds) ||
+      !body.adminOpenIds.every((id) => typeof id === "string") ||
+      typeof body.credRef !== "string"
+    ) {
+      return reply.code(400).send(errorBody("invalid_request"));
+    }
+    try {
+      const appItem = registerFeishuAppPool(
+        dependencies.database,
+        {
+          appIdSha256: body.appIdSha256,
+          botName: body.botName,
+          enterpriseTenantKey: body.enterpriseTenantKey,
+          adminOpenIds: body.adminOpenIds as string[],
+          credRef: body.credRef,
+        },
+        deliveryClock().toISOString(),
+      );
+      return reply.code(200).send({ feishuApp: appItem, feishuAppPool: listFeishuAppPool(dependencies.database) });
+    } catch (error) {
+      return domainErrorReply(error, reply);
+    }
+  });
+
+  // Stage 2: Same-order continuation (back-select XR30 / Feishu bot, reissue unbound claim code, retry post-claim menu/receipt)
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/api/admin/traffic/accounts/:id/stage2/bind-resources",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const accountId = positiveId(request.params.id);
+      const body = plainObject(request.body);
+      if (
+        !accountId ||
+        !body ||
+        (body.inventoryDeviceId !== undefined && body.inventoryDeviceId !== null && typeof body.inventoryDeviceId !== "string") ||
+        (body.feishuAppIdSha256 !== undefined && body.feishuAppIdSha256 !== null && typeof body.feishuAppIdSha256 !== "string")
+      ) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const res = await bindResourcesToExistingStage2Order({
+          db: dependencies.database,
+          runtime: stage2DeliveryRuntime,
+          accountId,
+          inventoryDeviceId: (body.inventoryDeviceId as string | null | undefined) ?? null,
+          feishuAppIdSha256: (body.feishuAppIdSha256 as string | null | undefined) ?? null,
+          now: deliveryClock(),
+          actorAdminId: auth.admin.userId,
+        });
+        armStage3AutoStageContinuationIfReady(
+          dependencies.database,
+          runtimeMasterProvider,
+          stage2DeliveryRuntime,
+          accountId,
+          deliveryClock(),
+          auth.admin.userId,
+        );
+        // Device-first order: if device already paired before Feishu/fnOS was bound, immediately refresh 7+N supplement with worker-config.json
+        const postBindState = readRouterDelivery(dependencies.database, accountId)?.state;
+        if (
+          runtimeMasterProvider &&
+          postBindState?.device?.pairedKeysVerifiedAt &&
+          res.summary.fnosWorkerKexPublicKey
+        ) {
+          try {
+            stage3StageDeviceConfigsForOrder({
+              db: dependencies.database,
+              runtimeMasterProvider,
+              runtime: stage2DeliveryRuntime,
+              accountId,
+              now: deliveryClock(),
+              actorAdminId: auth.admin.userId,
+            });
+          } catch {}
+        }
+        return reply.code(200).send({
+          delivery: summarizeRouterDelivery(accountId),
+          stage2Delivery: res.summary,
+          ...(res.oneTimeClaimCode !== null ? { stage2OneTimeClaimCode: res.oneTimeClaimCode } : {}),
+          ...(res.oneTimeClaimCommand !== null ? { stage2OneTimeClaimCommand: res.oneTimeClaimCommand } : {}),
+          xr30DeviceInventory: listXr30DeviceInventory(dependencies.database),
+          feishuAppPool: listFeishuAppPool(dependencies.database),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/api/admin/traffic/accounts/:id/stage2/reissue-claim-code",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const accountId = positiveId(request.params.id);
+      if (!accountId) return reply.code(400).send(errorBody("invalid_request"));
+      try {
+        const res = await reissueStage2GroupClaimCode({
+          db: dependencies.database,
+          runtime: stage2DeliveryRuntime,
+          accountId,
+          now: deliveryClock(),
+        });
+        return reply.code(200).send({
+          delivery: summarizeRouterDelivery(accountId),
+          stage2Delivery: res.summary,
+          ...(res.oneTimeClaimCode !== null ? { stage2OneTimeClaimCode: res.oneTimeClaimCode } : {}),
+          ...(res.oneTimeClaimCommand !== null ? { stage2OneTimeClaimCommand: res.oneTimeClaimCommand } : {}),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/api/admin/traffic/accounts/:id/stage2/retry-post-claim",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const accountId = positiveId(request.params.id);
+      if (!accountId) return reply.code(400).send(errorBody("invalid_request"));
+      if (!stage2DeliveryRuntime) {
+        return reply.code(409).send(errorBody("stage2_delivery_runtime_unavailable"));
+      }
+      try {
+        const res = await retryStage2PostClaimSync({
+          db: dependencies.database,
+          runtime: stage2DeliveryRuntime,
+          accountId,
+          now: deliveryClock(),
+        });
+        return reply.code(200).send({
+          delivery: summarizeRouterDelivery(accountId),
+          stage2Delivery: res.summary,
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  // Stage 3: Same-order continuation (executes ONLY pending/failed steps; preserves existing slots/bindings/menus)
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/api/admin/traffic/accounts/:id/stage3/continue",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const accountId = positiveId(request.params.id);
+      if (!accountId) return reply.code(400).send(errorBody("invalid_request"));
+      const body = request.body === undefined || request.body === null ? {} : plainObject(request.body);
+      if (body === null) return reply.code(400).send(errorBody("invalid_request"));
+      const runTrialPeerInstall = body.runTrialPeerInstall === true;
+      try {
+        const res = await continueStage3Order({
+          db: dependencies.database,
+          runtimeMasterProvider,
+          runtime: stage2DeliveryRuntime,
+          accountId,
+          now: deliveryClock(),
+          actorAdminId: auth.admin.userId,
+          runTrialPeerInstall,
+          ...(onboarding?.runtime
+            ? {
+                runDeliveryCommand: async (acctId, cmd, reqId, actor) =>
+                  runRouterDeliveryCommand(
+                    dependencies.database,
+                    onboarding.runtime!,
+                    acctId,
+                    cmd,
+                    reqId,
+                    deliveryClock,
+                    actor,
+                    xuiClient.routerSlotRuntime,
+                    (nodeId) => readRouterMeterAuth(dependencies.database, dependencies.encKeyring, nodeId),
+                  ),
+              }
+            : {}),
+        });
+        return reply.code(200).send({
+          delivery: summarizeRouterDelivery(accountId),
+          stage2Delivery: res.summary,
+          stepsExecuted: res.stepsExecuted,
+          stepsSkipped: res.stepsSkipped,
+          failureCode: res.failureCode,
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  // Stage 3: Same-order device replacement (G1 -> G2; bumps generation & worker_key_version, preserves group/slots/account)
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/api/admin/traffic/accounts/:id/stage3/replace-device",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      const accountId = positiveId(request.params.id);
+      const body = plainObject(request.body);
+      if (!accountId || !body || typeof body.inventoryDeviceId !== "string" || !body.inventoryDeviceId.trim()) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      try {
+        const res = await replaceStage3OrderDevice({
+          db: dependencies.database,
+          runtimeMasterProvider,
+          runtime: stage2DeliveryRuntime,
+          accountId,
+          newInventoryDeviceId: body.inventoryDeviceId,
+          now: deliveryClock(),
+          actorAdminId: auth.admin.userId,
+        });
+        return reply.code(200).send({
+          delivery: summarizeRouterDelivery(accountId),
+          stage2Delivery: res.summary,
+          previousGeneration: res.previousGeneration,
+          newGeneration: res.newGeneration,
+          newWorkerKeyVersion: res.newWorkerKeyVersion,
+          newDeviceId: res.newDeviceId,
+          xr30DeviceInventory: listXr30DeviceInventory(dependencies.database),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    },
+  );
+
+  // Stage 2: Cryptographically signed fnOS -> Auth group-claim receipt callback (`xr30_fnos_group_claim_receipt_v1`)
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/live-guardian/claim-receipt",
+    async (request, reply) => {
+      setNoStore(reply);
+      if (!stage2DeliveryRuntime) {
+        return reply.code(403).send(errorBody("stage2_delivery_runtime_unavailable"));
+      }
+      try {
+        const summary = ingestSignedGroupClaimReceipt({
+          db: dependencies.database,
+          runtime: stage2DeliveryRuntime,
+          rawBody: request.body,
+          now: deliveryClock(),
+        });
+        const claimAcctId = resolveAccountIdByDeliveryId(summary.deliveryId);
+        if (claimAcctId !== null) {
+          void triggerStage3AutonomousProgression(claimAcctId, "feishu_claim_receipt");
+        }
+        return reply.code(200).send({ ok: true, stage2Delivery: summary });
       } catch (error) {
         return domainErrorReply(error, reply);
       }

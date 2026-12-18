@@ -121,6 +121,67 @@ export function decryptTrafficSecret(
   return plaintext;
 }
 
+/**
+ * Authenticates an explicit zero-byte ("no credential") envelope for evidence-only disabled
+ * stock relays under the existing NOT NULL token_* schema without storing any secret or fake token.
+ * `decryptTrafficSecret` still rejects this envelope, so normal management/poll paths fail closed.
+ */
+export function encryptNoCredentialEnvelope(
+  domain: "xui_node_token",
+  bindingKey: string,
+  keyring: TokenHmacKeyring,
+  nonceSource: (size: number) => Buffer = randomBytes,
+): EncryptedTrafficSecret {
+  const keyVersion = keyring.version;
+  const key = decodeAes256Key(keyring, keyVersion);
+  const nonce = nonceSource(TRAFFIC_SECRET_NONCE_BYTES);
+  if (!Buffer.isBuffer(nonce) || nonce.length !== TRAFFIC_SECRET_NONCE_BYTES) {
+    throw new Error("Traffic secret nonce must be 12 bytes");
+  }
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(serializeTrafficAad(domain, bindingKey, keyVersion));
+  const ciphertext = Buffer.concat([cipher.update(Buffer.alloc(0)), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    keyVersion,
+    nonce,
+    ciphertext,
+    tag,
+  };
+}
+
+/**
+ * Cryptographically verifies that an encrypted envelope is an explicitly authenticated
+ * zero-byte no-credential marker for `domain` + `bindingKey`.
+ */
+export function isVerifiedNoCredentialEnvelope(
+  encrypted: EncryptedTrafficSecret,
+  domain: "xui_node_token",
+  bindingKey: string,
+  keyring: TokenHmacKeyring,
+): boolean {
+  if (
+    !Buffer.isBuffer(encrypted.nonce) ||
+    encrypted.nonce.length !== TRAFFIC_SECRET_NONCE_BYTES ||
+    !Buffer.isBuffer(encrypted.tag) ||
+    encrypted.tag.length !== TRAFFIC_SECRET_TAG_BYTES ||
+    !Buffer.isBuffer(encrypted.ciphertext) ||
+    encrypted.ciphertext.length !== 0
+  ) {
+    return false;
+  }
+  try {
+    const key = decodeAes256Key(keyring, encrypted.keyVersion);
+    const decipher = createDecipheriv("aes-256-gcm", key, encrypted.nonce);
+    decipher.setAAD(serializeTrafficAad(domain, bindingKey, encrypted.keyVersion));
+    decipher.setAuthTag(encrypted.tag);
+    const plain = Buffer.concat([decipher.update(encrypted.ciphertext), decipher.final()]);
+    return plain.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 export function generateSubscriptionToken(
   bytesSource: (size: number) => Buffer = randomBytes,
 ): string {

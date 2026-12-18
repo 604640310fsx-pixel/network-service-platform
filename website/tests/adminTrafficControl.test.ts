@@ -3,8 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  adminAccountActivity,
+  adminBusinessScenario,
+  adminCarrierRouteEvidence,
   applyAdminNodePendingRoutesNow,
   bytesToGiBString,
+  canDeliverOneClickSubscription,
+  isRouterActivationConfirmed,
+  invalidateRouterActivationReadbacks,
   deleteAdminResidentialExit,
   deliverAdminTrafficAccountToBuyer,
   detectAdminResidentialExitEgressIp,
@@ -15,6 +21,9 @@ import {
   GIB_BYTES,
   gibToBytes,
   groupSelectedCandidatesForImport,
+  groupResidentialEvidence,
+  getAccountEnforcement,
+  localExitMountUse,
   importAdminResidentialExits,
   inspectAdminResidentialExitsIpIntel,
   patchAdminResidentialExitHost,
@@ -30,7 +39,16 @@ import {
   switchAdminNon443BindingPortExit,
   syncAdminResidentialExitToNodes,
   topupAdminTrafficAccount,
+  trafficIpLiteral,
+  wizardRecordedExitIp,
+  wizardRecordedRelayIp,
+  wizardRelayOccupancy,
   type AdminScanCandidate,
+  type AdminResidentialPoolExit,
+  type AdminTrafficAccount,
+  type AdminTrafficBinding,
+  type AdminTrafficSettings,
+  type AdminXuiNode,
   type CandidateDraftEdit,
 } from "../app/lib/admin-traffic-api.ts";
 import { createTsxLoader } from "./support/tsxModules.ts";
@@ -38,6 +56,130 @@ import { en } from "../app/i18n/en.ts";
 import { zh } from "../app/i18n/zh.ts";
 
 const CJK = /[㐀-鿿！-｠]/;
+
+test("relay mounts distinguish standby-only from zero local primary without claiming availability", () => {
+  assert.equal(localExitMountUse(0, 1), "standbyOnly");
+  assert.equal(localExitMountUse(0, 0), "noLocalPrimary");
+  assert.equal(localExitMountUse(1, 1), "primary");
+  assert.equal(localExitMountUse(Number.NaN, 0), "unknown");
+  for (const copy of [zh.adminTraffic, en.adminTraffic]) {
+    assert.doesNotMatch(copy.provision.targetExitIdleOption("fixture"), /空闲|可分配|idle|available/i);
+    assert.doesNotMatch(copy.accountCard.exitIdleMountHint, /空闲|可直接分配|ready to assign/i);
+    assert.match(copy.provision.targetExitUsedOption("fixture", 0, "", 1), /备用 1|Standby 1/);
+  }
+});
+
+test("verified live rate, grace, stale evidence and effective automatic enforcement are distinct", () => {
+  const now = Date.parse("2026-12-13T00:00:30Z");
+  const sample = new Date(now - 2_000).toISOString();
+  const node = {
+    id: 1, isEnabled: true, lastSyncStatus: "ok", lastSyncedAt: sample,
+    routingEvidence: "ready", routingEvidenceExpiresAt: new Date(now + 30_000).toISOString(),
+  } as AdminXuiNode;
+  const leg = { nodeId: 1, remoteEnabled: true, lastPolledAt: sample, currentUpKbps: 450 } as AdminTrafficBinding;
+  const account = {
+    isCurrentlyStreaming: true, isLiveProtected: true, lastLiveActivityAt: sample, bindings: [leg],
+  } as AdminTrafficAccount;
+  const nodes = new Map([[1, node]]);
+  assert.equal(adminAccountActivity(account, nodes, now), "streaming");
+  assert.equal(adminAccountActivity({ ...account, bindings: [{ ...leg, currentUpKbps: 0 }] }, nodes, now), "grace");
+  assert.equal(adminAccountActivity(account, nodes, now + 31_000), "stale");
+  assert.equal(adminAccountActivity(account, new Map([[1, { ...node, lastSyncStatus: "error" }]]), now), "stale");
+  const settings = { enforceMode: "auto_enforce", circuitBreakerTrippedAt: null } as AdminTrafficSettings;
+  assert.equal(getAccountEnforcement(settings, true), "auto");
+  assert.equal(getAccountEnforcement(settings, false), "off");
+  assert.equal(getAccountEnforcement({ ...settings, circuitBreakerTrippedAt: sample }, true), "breaker");
+  assert.equal(getAccountEnforcement({ ...settings, enforceMode: "observe_only" }, true), "observe");
+});
+
+test("usage scenario requires a synchronized carrier tag, and an occupied alternate protocol keeps the IP unavailable", () => {
+  const matchedCarrier = {
+    id: 1, exitClass: "wg_carrier", egressIp: "203.0.113.9", egressEvidenceAt: "2026-12-13T00:00:00Z",
+    healthStatus: "ok", activePrimaryAccounts: [], activeBackupAccounts: [{ accountId: 9 }],
+    nodeMounts: [{ nodeId: 1, outboundTag: "carrier-a", syncStatus: "synced", desiredAction: "upsert" }],
+  } as unknown as AdminResidentialPoolExit;
+  const proxy = { ...matchedCarrier, id: 2, exitClass: "proxy" as const, isAssignable: true,
+    activeBackupAccounts: [], activePrimaryAccounts: [], nodeMounts: [] };
+  const unverified = { ...proxy, id: 3, egressEvidenceAt: null };
+  const unverifiedSecond = { ...unverified, id: 4 };
+  const router = { nodeId: 1, excludeFromSub: true, routeStatus: "routed", outboundTag: "carrier-a", role: "live" } as AdminTrafficBinding;
+  assert.equal(adminBusinessScenario([router], adminCarrierRouteEvidence([proxy])), "unknown");
+  const carrierEvidence = adminCarrierRouteEvidence([matchedCarrier]);
+  assert.equal(adminBusinessScenario([router], carrierEvidence), "router");
+  assert.equal(adminBusinessScenario([router, { ...router, excludeFromSub: false, role: "app" }], carrierEvidence), "mixed");
+  const grouped = groupResidentialEvidence([matchedCarrier, proxy, unverified, unverifiedSecond]);
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0]?.exits.length, 2);
+  assert.equal(grouped[0]?.accountsStandby, 1);
+  assert.equal(grouped[0]?.availability, "occupied");
+  assert.equal(grouped[1]?.availability, "unknown");
+  assert.equal(groupResidentialEvidence([proxy])[0]?.availability, "free");
+});
+
+test("one-click subscription / QR presentation rejects pending, skipped, and router-only responses", () => {
+  const ready = { deliveryStatus: "ready", preflightStatus: "verified", subscriptionUrl: "/api/sub/traffic/synthetic" } as const;
+  assert.equal(canDeliverOneClickSubscription(ready), true);
+  assert.equal(canDeliverOneClickSubscription({ ...ready, deliveryStatus: "pending" }), false);
+  assert.equal(canDeliverOneClickSubscription({ ...ready, deliveryStatus: "mount_only" }), false);
+  assert.equal(canDeliverOneClickSubscription({ ...ready, preflightStatus: "skipped" }), false);
+  assert.equal(canDeliverOneClickSubscription({ ...ready, preflightStatus: "not_applicable", subscriptionUrl: null }), false);
+});
+
+test("router delivery presentation requires the same account, delivery, and configuration", () => {
+  const plan = { deliveryId: "synthetic-delivery", configurationVersion: "current-model" };
+  const match = { id: 1, routerActivation: { status: "confirmed", identity: plan } } as const;
+  assert.equal(isRouterActivationConfirmed(plan, 1, [match]), true);
+  assert.equal(isRouterActivationConfirmed(plan, 2, [match]), false);
+  assert.equal(isRouterActivationConfirmed({ ...plan, deliveryId: "another-delivery" }, 1, [match]), false);
+  assert.equal(isRouterActivationConfirmed({ ...plan, configurationVersion: "old-model" }, 1, [match]), false);
+  assert.equal(isRouterActivationConfirmed(plan, 1, [{ id: 1, routerActivation: { status: "pending", identity: plan } }]), false);
+  assert.equal(isRouterActivationConfirmed(undefined, 1, [match]), false);
+  const overview = { accounts: [match] } as unknown as
+    NonNullable<Parameters<typeof invalidateRouterActivationReadbacks>[0]>;
+  const refreshing = invalidateRouterActivationReadbacks(overview);
+  assert.equal(refreshing?.accounts[0]?.routerActivation?.status, "pending");
+  assert.equal(isRouterActivationConfirmed(plan, 1, refreshing?.accounts ?? []), false);
+  assert.equal(overview.accounts[0]?.routerActivation?.status, "confirmed");
+
+});
+
+test("wizard displays recorded IP literals and does not promote endpoint aliases or ambiguous SOCKS imports", () => {
+  assert.equal(trafficIpLiteral(" 203.0.113.10 "), "203.0.113.10");
+  assert.equal(trafficIpLiteral("[2001:0db8::a]"), "2001:db8::a");
+  for (const invalid of ["relay.example.invalid", "203.0.113.10:443", "256.1.2.3", "10.01.2.3", "2001:::1", null]) {
+    assert.equal(trafficIpLiteral(invalid), null);
+  }
+  const socks = { protocol: "socks", connectHost: "203.0.113.20" } as const;
+  assert.equal(wizardRecordedExitIp({ ...socks, egressIp: null }), null);
+  assert.equal(wizardRecordedExitIp({ ...socks, egressIp: "203.0.113.20" }), null);
+  assert.equal(wizardRecordedExitIp({ ...socks, egressIp: "203.0.113.21" }), "203.0.113.21");
+  const maskedBaseUrl = "https://[2001:db8::a]:2053/abc***";
+  assert.equal(wizardRecordedRelayIp({ relayIp: "2001:0db8::a", maskedBaseUrl }), null);
+  assert.equal(wizardRecordedRelayIp({ relayIp: "203.0.113.21", maskedBaseUrl }), "203.0.113.21");
+  assert.equal(wizardRecordedRelayIp({ relayIp: null, maskedBaseUrl }), null);
+});
+
+test("wizard counts distinct active occupants per relay and withholds uncertain counts", () => {
+  const timestamp = "2026-12-12T01:00:00.000Z";
+  const activeBinding = (nodeId: number) => ({ nodeId, remoteEnabled: true, lastPolledAt: timestamp });
+  const staleBinding = (nodeId: number) => ({ ...activeBinding(nodeId), lastPolledAt: "2026-12-12T00:55:00.000Z" });
+  const node = (id: number, bindingCount: number) => ({
+    id, bindingCount, lastSyncStatus: "ok" as const, lastSyncedAt: timestamp,
+  });
+  const nodes = [node(1, 4), node(2, 3), node(3, 1), node(4, 0), node(5, 1)];
+  const accounts = [
+    { id: 1, status: "active", bindings: [activeBinding(1), staleBinding(1), activeBinding(2)] },
+    { id: 2, status: "pending_offair_disable", bindings: [activeBinding(2)] },
+    { id: 3, status: "disabled_expired", bindings: [activeBinding(1), activeBinding(2)] },
+    { id: 4, status: "active", bindings: [{ ...activeBinding(1), remoteEnabled: false }] },
+    { id: 5, status: "active", bindings: [staleBinding(3)] },
+  ] as const;
+  assert.deepEqual([...wizardRelayOccupancy(nodes, accounts)], [
+    [1, 1], [2, 2], [3, null], [4, 0], [5, null],
+  ]);
+  assert.equal(wizardRelayOccupancy(nodes, undefined).get(4), undefined);
+  assert.equal(wizardRelayOccupancy([{ ...node(2, 3), lastSyncStatus: "error" }], accounts).get(2), null);
+});
 
 function sampleCandidate(
   overrides: Partial<AdminScanCandidate> & {

@@ -1,9 +1,26 @@
 import { QRCodeSVG } from "qrcode.react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { RouterDeliveryControls, routerDeliveryPhaseLabel } from "./RouterDeliveryControls";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   addAdminTrafficAccountBinding,
+  adminAccountActivity,
+  adminBusinessScenario,
+  adminCarrierRouteEvidence,
+  getAccountEnforcement,
+  groupResidentialEvidence,
+  isFreshRelayEvidence,
+  isFreshTrafficBinding,
+  localExitMountUse,
   applyAdminNodePendingRoutesNow,
   bytesToGiBString,
+  canDeliverOneClickSubscription,
+  clearPendingStage2OneClick,
+  collectFleetAttentionItems,
+  isRouterActivationConfirmed,
+  invalidateRouterActivationReadbacks,
+  loadPendingStage2OneClick,
+  savePendingStage2OneClick,
+  type Stage2PendingOneClickRecord,
   createAdminTrafficAccount,
   createAdminXuiNode,
   defaultTerminalProfileForRole,
@@ -15,6 +32,8 @@ import {
   extendAdminTrafficAccountExpiry,
   extractAdminResidentialExits,
   formatBytesGiB,
+  formatFleetCapacitySummary,
+  formatFleetCustomerAggregateSummary,
   generateAdminResidentialInitScript,
   generateAdminTrafficSubToken,
   getAdminTrafficBindingLinks,
@@ -24,9 +43,12 @@ import {
   getAdminXuiNodeProvisioningOptions,
   gibToBytes,
   groupSelectedCandidatesForImport,
+  importAdminFleetInventory,
   importAdminResidentialExits,
   importAdminTrafficGroups,
+  ingestAdminFleetReceipts,
   inspectAdminResidentialExitsIpIntel,
+  oneClickProvisionAdminTrafficLine,
   patchAdminResidentialExitHost,
   patchAdminResidentialExitMeta,
   patchAdminTrafficAccount,
@@ -41,6 +63,7 @@ import {
   replaceAdminResidentialExitEndpoint,
   resetAdminTrafficAccountCycle,
   resetAdminTrafficCircuitBreaker,
+  resolveStockSampleRouterWizard,
   rollbackAdminNodeRoutingSnapshot,
   scanAdminTrafficImport,
   searchAdminTrafficClientsAcrossNodes,
@@ -51,11 +74,21 @@ import {
   testAdminXuiNode,
   topupAdminTrafficAccount,
   TrafficAdminApiError,
+  upgradeAdminResidentialHostBundle,
+  wizardRecordedExitIp,
+  wizardRecordedRelayIp,
+  wizardRelayOccupancy,
   type AdminAddLegPayload,
   type AdminCrossNodeClientSearchItem,
   type AdminDeliverToBuyerPayload,
   type AdminLinkableGrantTarget,
   type AdminLinkableServiceTarget,
+  type AdminOneClickProvisionExitSource,
+  type AdminOneClickProvisionMode,
+  type AdminOneClickProvisionPreset,
+  type AdminOneClickProvisionResponse,
+  type AdminRouterDelivery,
+  type AdminRouterConfirmedIps,
   type AdminResidentialAllocationMode,
   type AdminResidentialExitTopology,
   type AdminResidentialPoolExit,
@@ -95,6 +128,7 @@ type TrafficSubview =
   | "accounts"
   | "residentialPool"
   | "nodes"
+  | "exceptions"
   | "import"
   | "audit";
 type ProvisionLegMode = "create_remote" | "bind_existing" | "empty";
@@ -267,6 +301,8 @@ const ZH_AUDIT_EVENT_BADGES: Readonly<
   residential_exit_synced: { label: "下发家宽到中转", tone: "is-handled" },
   port_exit_switched: { label: "切换端口家宽出口", tone: "is-handled" },
   residential_exit_ip_detected: { label: "核验真实出口IP", tone: "is-handled" },
+  field_fleet_inventory_imported: { label: "导入脱敏角色台账", tone: "is-handled" },
+  field_fleet_receipts_ingested: { label: "载入黑盒被动回执", tone: "is-handled" },
 };
 
 function translateAuditSummaryZh(raw: string): string {
@@ -540,9 +576,28 @@ export function AdminTrafficPanel({
   const copy = t.adminTraffic;
   const dateLocale = lang === "zh" ? "zh-CN" : "en-US";
   const listSep = lang === "zh" ? "、" : ", ";
+  const isLocalPreview = import.meta.env?.VITE_ADMIN_REAL_PREVIEW === "true" ||
+    import.meta.env?.VITE_ADMIN_SYNTHETIC_PREVIEW === "true";
+
+  function renderRouterPlan(live: readonly string[], daily: readonly string[]) {
+    return (
+      <div className="dash-traffic-router-plan">
+        <p>{copy.oneClick.routerLiveDefault}</p>
+        <p>{copy.oneClick.routerDailyDefault}</p>
+        <p>{copy.oneClick.routerPolicy}</p>
+        <details className="dash-traffic-wizard-advanced">
+          <summary>{copy.oneClick.routerPathDetails}</summary>
+          <p className="dash-usvc-meta">{copy.oneClick.routerPathKey}</p>
+          <p><strong>{copy.oneClick.routerLivePaths}</strong> {live.join(" · ")}</p>
+          <p><strong>{copy.oneClick.routerDailyPaths}</strong> {daily.join(" · ")}</p>
+        </details>
+      </div>
+    );
+  }
 
   const [subview, setSubview] = useState<TrafficSubview>("accounts");
   const [overview, setOverview] = useState<AdminTrafficOverview | null>(null);
+  const overviewRequestSequence = useRef(0);
   const [linkTargets, setLinkTargets] = useState<AdminLinkableTargets | null>(null);
   const [buyerUsers, setBuyerUsers] = useState<readonly AdminUserSummary[]>([]);
   const [buyerSearchText, setBuyerSearchText] = useState("");
@@ -612,6 +667,8 @@ export function AdminTrafficPanel({
 
   // Centralized Residential Exit Pool UI state
   const [resPoolSearch, setResPoolSearch] = useState("");
+  const [resPoolControlsOpen, setResPoolControlsOpen] = useState(false);
+  const [resPoolControlGroup, setResPoolControlGroup] = useState<string | null>(null);
   const [resPoolRegionFilter, setResPoolRegionFilter] = useState("all");
   const [resPoolStateFilter, setResPoolStateFilter] = useState("all");
   const [resPoolBusy, setResPoolBusy] = useState(false);
@@ -625,9 +682,76 @@ export function AdminTrafficPanel({
   const [initIsp, setInitIsp] = useState("");
   const [initStartPort, setInitStartPort] = useState("26001");
   const [initEndPort, setInitEndPort] = useState("26030");
+  const [initEnableWg, setInitEnableWg] = useState(true);
+  const [initAutoWhitelist, setInitAutoWhitelist] = useState(true);
+  const [initCustomWhitelist, setInitCustomWhitelist] = useState("");
   const [generatedInitScript, setGeneratedInitScript] = useState<string | null>(null);
   const [generatingInitScript, setGeneratingInitScript] = useState(false);
   const [copiedInitScript, setCopiedInitScript] = useState(false);
+
+  const [upgradingHostId, setUpgradingHostId] = useState<number | null>(null);
+  const [upgradeBundleDraft, setUpgradeBundleDraft] = useState("");
+  const [upgradingHostSubmitting, setUpgradingHostSubmitting] = useState(false);
+
+  // One-Click End-to-End Provisioning Wizard state
+  const [showOneClickWizard, setShowOneClickWizard] = useState(false);
+  const [oneClickMode, setOneClickMode] =
+    useState<AdminOneClickProvisionMode>("new_account");
+  const [oneClickExitSource, setOneClickExitSource] =
+    useState<AdminOneClickProvisionExitSource>("pool");
+  const [oneClickExitId, setOneClickExitId] = useState<number>(0);
+  const [routerStandbyExitId, setRouterStandbyExitId] = useState(0);
+  const [routerRelayIds, setRouterRelayIds] = useState<[number, number]>([0, 0]);
+  const [routerPreviewIps, setRouterPreviewIps] = useState<Partial<AdminRouterConfirmedIps>>({});
+  const [routerRequestId, setRouterRequestId] = useState<string | null>(null);
+  const [oneClickInlineRaw, setOneClickInlineRaw] = useState("");
+  const [oneClickInlineRegion, setOneClickInlineRegion] = useState("");
+  const [oneClickNodeIds, setOneClickNodeIds] = useState<number[]>([]);
+  const [oneClickPreset, setOneClickPreset] =
+    useState<AdminOneClickProvisionPreset>("daily_ai");
+  const [oneClickAttachAccountId, setOneClickAttachAccountId] =
+    useState<number>(0);
+  const [oneClickDisplayName, setOneClickDisplayName] = useState("");
+  const [oneClickQuotaGiB, setOneClickQuotaGiB] = useState("500");
+  const [oneClickCycleDays, setOneClickCycleDays] = useState("30");
+  const [oneClickNote, setOneClickNote] = useState("");
+  const [oneClickSkipPreProbe, setOneClickSkipPreProbe] = useState(false);
+  const [oneClickAutoStageAfterPairing, setOneClickAutoStageAfterPairing] = useState(false);
+  const [oneClickInventoryDeviceId, setOneClickInventoryDeviceId] = useState("");
+  const [oneClickFeishuAppSha, setOneClickFeishuAppSha] = useState("");
+  const [pendingStage2Request, setPendingStage2Request] = useState<Stage2PendingOneClickRecord | null>(() =>
+    typeof window !== "undefined" ? loadPendingStage2OneClick() : null,
+  );
+  const [stage2ClaimCmdByAcct, setStage2ClaimCmdByAcct] = useState<Record<number, string | null>>({});
+  const [oneClickSubmitting, setOneClickSubmitting] = useState(false);
+  const [oneClickError, setOneClickError] = useState<string | null>(null);
+  const [oneClickResult, setOneClickResult] =
+    useState<AdminOneClickProvisionResponse | null>(null);
+  const routerActivationConfirmed = isRouterActivationConfirmed(
+    oneClickResult?.routerHandoff?.activation, oneClickResult?.account?.id, overview?.accounts ?? [],
+  );
+  const oneClickErrorId = useId();
+  const oneClickResultRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (oneClickResult !== null) oneClickResultRef.current?.focus();
+  }, [oneClickResult]);
+  useEffect(() => {
+    if (!pendingStage2Request || !overview?.accounts) return;
+    const matched = overview.accounts.find(
+      (acct) => acct.routerDelivery?.stage2Delivery?.requestId === pendingStage2Request.requestId,
+    );
+    if (matched) {
+      setExpandedAcctIds((prev) => ({ ...prev, [matched.id]: true }));
+      clearPendingStage2OneClick();
+      setPendingStage2Request(null);
+      setRouterRequestId(null);
+    }
+  }, [overview, pendingStage2Request]);
+  const [copiedOneClickSub, setCopiedOneClickSub] = useState(false);
+  const [copiedOneClickClash, setCopiedOneClickClash] = useState(false);
+  const [copiedOneClickLegId, setCopiedOneClickLegId] = useState<number | null>(
+    null,
+  );
   const [importRawText, setImportRawText] = useState("");
   const [importRegion, setImportRegion] = useState("");
   const [importIsp, setImportIsp] = useState("");
@@ -800,6 +924,13 @@ export function AdminTrafficPanel({
   const [settingsWebhookInput, setSettingsWebhookInput] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
 
+  // Sanitized fleet inventory & passive black-box receipt drawers (zero remote calls)
+  const [showFleetImportDrawer, setShowFleetImportDrawer] = useState(false);
+  const [fleetImportJson, setFleetImportJson] = useState("");
+  const [showFleetReceiptsDrawer, setShowFleetReceiptsDrawer] = useState(false);
+  const [fleetReceiptsJson, setFleetReceiptsJson] = useState("");
+  const [fleetSubmitting, setFleetSubmitting] = useState(false);
+
   const translateError = useCallback(
     (err: unknown): string => {
       if (!(err instanceof TrafficAdminApiError)) {
@@ -867,6 +998,57 @@ export function AdminTrafficPanel({
           return copy.errors.socksEgressProbeFailed;
         case "direct_egress_detect_requires_socks":
           return copy.errors.directDetectRequiresSocks;
+        case "exit_preprobe_failed":
+        case "residential_selected_egress_mismatch":
+          return copy.errors.exitPreprobeFailed;
+        case "residential_exit_sibling_ambiguous":
+        case "residential_exit_sibling_unverified":
+          return copy.oneClick.exitSiblingUnconfirmed;
+        case "exit_preprobe_required":
+        case "exit_preprobe_unavailable":
+          return copy.errors.exitPreprobeUnavailable;
+        case "exit_already_in_pool":
+          return copy.errors.exitAlreadyInPool;
+        case "residential_upgrade_host_mismatch":
+        case "residential_upgrade_account_conflict":
+          return copy.errors.exitUpgradeConflict;
+        case "residential_upgrade_sync_pending":
+          return copy.errors.exitUpgradeSyncPending;
+        case "router_wg_requires_wg_carrier":
+          return copy.errors.routerWgRequiresCarrier;
+        case "router_path_evidence_unavailable":
+          return copy.oneClick.routerUnavailable;
+        case "router_selection_changed":
+          return copy.oneClick.routerSelectionChanged;
+        case "router_plan_manual_recovery":
+        case "router_plan_result_unavailable":
+        case "router_request_already_used":
+        case "router_plan_in_progress":
+          return copy.oneClick.routerManualRecovery;
+        case "router_plan_rolled_back":
+          return copy.oneClick.routerRolledBack;
+        case "invalid_router_topology":
+        case "router_exit_identity_unproven":
+        case "router_carrier_unproven":
+        case "router_exits_must_be_independent":
+        case "router_relays_must_be_independent":
+        case "router_relay_unavailable":
+        case "router_relay_not_safe":
+        case "router_blackhole_required":
+        case "router_reality_inbound_unproven":
+        case "router_outbound_drift":
+        case "router_mount_state_unproven":
+        case "router_path_binding_unproven":
+        case "router_wireguard_path_unverified":
+        case "router_daily_path_unverified":
+        case "router_resource_changed":
+          return copy.oneClick.routerInvalidSelection;
+        case "unencrypted_inbound_rejected":
+          return copy.errors.unencryptedInboundRejected;
+        case "no_encrypted_inbound_available":
+          return copy.errors.noEncryptedInboundAvailable;
+        case "relay_streaming_cannot_mount_new_outbound":
+          return copy.errors.relayStreamingCannotMountNew;
         case "inbound_not_found_or_disabled":
           return copy.errors.inboundMissingOrDisabled;
         case "remote_client_not_found_on_enabled_inbound":
@@ -883,6 +1065,10 @@ export function AdminTrafficPanel({
         case "service_already_linked":
         case "grant_already_linked":
           return copy.errors.duplicateKey;
+        case "enable_confirmation_pending":
+          return copy.console.enablePendingDetails;
+        case "shutdown_confirmation_pending":
+          return copy.console.uncertainDisable;
         case "remote_sync_failed":
         case "upstream_error":
         case "network_error":
@@ -900,6 +1086,15 @@ export function AdminTrafficPanel({
         case "invalid_ends_at":
         case "invalid_poll_interval":
           return copy.errors.invalidInput;
+        case "remote_writes_disabled":
+          return copy.errors.remoteWritesDisabled;
+        case "fleet_sanitization_violation":
+        case "unsanitized_relay_label":
+        case "unsanitized_residential_label":
+        case "unsanitized_management_port_label":
+        case "unsanitized_endpoint_group_id":
+        case "unsanitized_management_endpoint_id":
+          return copy.errors.unsanitizedFleetInventory;
         default:
           return copy.errors.generic;
       }
@@ -1100,25 +1295,36 @@ export function AdminTrafficPanel({
     setSettingsInterval(String(data.settings.pollIntervalSec));
   }
 
+  function nodeExitUpstreamExpired(exitKey: string): boolean {
+    const key = exitKey.trim().toLowerCase();
+    const exits = overview?.residentialPool?.exits ?? [];
+    const exact = exits.find((exit) => exit.exitKey.toLowerCase() === key);
+    const legacy = exact || key.includes(":") ? [] : exits.filter((exit) =>
+      exit.exitClass === "proxy" && exit.connectHost.toLowerCase() === key);
+    const matched = exact ?? (legacy.length === 1 ? legacy[0] : undefined);
+    return matched !== undefined && exitUpstreamExpired(matched);
+  }
+
   function pickDefaultExitKey(
     exitGroups: readonly AdminXuiNodeExitSummary[],
     preferredKey?: string | null,
     avoidKey?: string | null,
   ): string {
-    if (exitGroups.length === 0) return "__manual__";
+    const selectable = exitGroups.filter((exit) => !nodeExitUpstreamExpired(exit.exitKey));
+    if (selectable.length === 0) return "__manual__";
     if (preferredKey !== undefined && preferredKey !== null && preferredKey !== "") {
-      const matched = exitGroups.find(
+      const matched = selectable.find(
         (g) => g.exitKey.toLowerCase() === preferredKey.toLowerCase(),
       );
       if (matched !== undefined) return matched.exitKey;
     }
     const candidates =
       avoidKey !== undefined && avoidKey !== null && avoidKey !== ""
-        ? exitGroups.filter((g) => g.exitKey.toLowerCase() !== avoidKey.toLowerCase())
-        : exitGroups;
-    const pool = candidates.length > 0 ? candidates : exitGroups;
-    const idle = pool.find((g) => g.primaryAccountCount === 0);
-    return (idle ?? pool[0])!.exitKey;
+        ? selectable.filter((g) => g.exitKey.toLowerCase() !== avoidKey.toLowerCase())
+        : selectable;
+    const pool = candidates.length > 0 ? candidates : selectable;
+    const withoutLocalPrimary = pool.find((g) => g.primaryAccountCount === 0);
+    return (withoutLocalPrimary ?? pool[0])!.exitKey;
   }
 
   function resolveNodeIdentityById(
@@ -1163,6 +1369,24 @@ export function AdminTrafficPanel({
     fallback?: string | null,
   ): string | null {
     return resolveNodeIdentityById(nodeId, { relayHost: fallback }).relayHost;
+  }
+
+  function localExitBadge(primary: number, standby: number): string {
+    const use = localExitMountUse(primary, standby);
+    if (use === "unknown") return copy.console.unconfirmed;
+    if (use === "standbyOnly") return copy.console.localStandbyOnly;
+    return use === "noLocalPrimary" ? copy.accountCard.exitIdleBadge : copy.accountCard.exitPrimarySummary(primary);
+  }
+
+  function nodeExitPickerText(exit: AdminXuiNodeExitSummary): string {
+    const label = formatExitPickerLabel(exit);
+    if (nodeExitUpstreamExpired(exit.exitKey)) return `${label} — ${copy.console.upstreamExpired}`;
+    const use = localExitMountUse(exit.primaryAccountCount, exit.backupAccountCount);
+    if (use === "unknown") return `${label} — ${copy.console.unconfirmed}`;
+    if (use === "noLocalPrimary") return copy.provision.targetExitIdleOption(label);
+    return copy.provision.targetExitUsedOption(
+      label, exit.primaryAccountCount, exit.primaryAccountNames.join(listSep), exit.backupAccountCount,
+    );
   }
 
   function formatExitPickerLabel(ex: {
@@ -1540,6 +1764,8 @@ export function AdminTrafficPanel({
   }
 
   async function reloadAll(signal?: AbortSignal) {
+    const sequence = ++overviewRequestSequence.current;
+    setOverview(invalidateRouterActivationReadbacks);
     setLoading(true);
     setError(null);
     try {
@@ -1547,6 +1773,7 @@ export function AdminTrafficPanel({
         getAdminTrafficOverview(signal),
         getAdminTrafficLinkableTargets(signal).catch(() => null),
       ]);
+      if (sequence !== overviewRequestSequence.current || signal?.aborted) return;
       void ensureBuyerDirectoryLoaded(buyerSearchText);
       setOverview(ov);
       syncSettingsDraft(ov);
@@ -1573,11 +1800,17 @@ export function AdminTrafficPanel({
         }
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (sequence !== overviewRequestSequence.current || signal?.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")) return;
       setError(translateError(err));
     } finally {
-      setLoading(false);
+      if (sequence === overviewRequestSequence.current) setLoading(false);
     }
+  }
+
+  function updateRouterDelivery(accountId: number, delivery: AdminRouterDelivery) {
+    setOverview((current) => current ? {...current,accounts:current.accounts.map((account) =>
+      account.id === accountId ? {...account,routerDelivery:delivery} : account)} : current);
   }
 
   useEffect(() => {
@@ -1836,6 +2069,10 @@ export function AdminTrafficPanel({
         newLegTargetExitKey !== "__manual__"
           ? newLegTargetExitKey
           : null;
+      if (chosenExitKey !== null && nodeExitUpstreamExpired(chosenExitKey)) {
+        setError(copy.console.upstreamExpired);
+        return;
+      }
       if (
         selectedNewInbound?.requiresRoutingConfirm &&
         chosenExitKey === null &&
@@ -2059,6 +2296,10 @@ export function AdminTrafficPanel({
         addLegTargetExitKey !== "__manual__"
           ? addLegTargetExitKey
           : null;
+      if (chosenExitKey !== null && nodeExitUpstreamExpired(chosenExitKey)) {
+        setError(copy.console.upstreamExpired);
+        return;
+      }
       if (
         selectedAddInbound?.requiresRoutingConfirm &&
         chosenExitKey === null &&
@@ -2410,6 +2651,7 @@ export function AdminTrafficPanel({
     accountId: number,
     op: () => Promise<{ readonly account: AdminTrafficAccount }>,
     buildSuccessNotice?: (updated: AdminTrafficAccount) => string,
+    refreshOnFailure = false,
   ) {
     if (csrfToken === null) {
       setError(copy.errors.csrfNotReady);
@@ -2426,6 +2668,14 @@ export function AdminTrafficPanel({
         setNotice(buildSuccessNotice(res.account));
       }
     } catch (err) {
+      if (refreshOnFailure) {
+        try {
+          const updated = (await getAdminTrafficOverview()).accounts.find((account) => account.id === accountId);
+          if (updated) updateSingleAccountInState(updated);
+        } catch {
+          // Keep the failure visible when its refresh does not complete.
+        }
+      }
       setError(translateError(err));
     } finally {
       setBusyAccountId(null);
@@ -2648,7 +2898,7 @@ export function AdminTrafficPanel({
           selected: !hasConflictWarning,
           accountKey: cand.suggestedAccountKey,
           displayName: cand.suggestedDisplayName,
-          quotaGiB: bytesToGiBString(cand.suggestedQuota2xBytes),
+          quotaGiB: cand.suggestedQuota2xBytes === null ? "" : bytesToGiBString(cand.suggestedQuota2xBytes),
           role: cand.suggestedRole,
           isLiveProtected: cand.suggestedIsLiveProtected,
         };
@@ -2754,29 +3004,50 @@ export function AdminTrafficPanel({
 
   const residentialExits = overview?.residentialExits ?? [];
   const accounts = overview?.accounts ?? [];
+  const [evidenceNow, setEvidenceNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setEvidenceNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
+  const nodesById = useMemo(() => new Map((overview?.nodes ?? []).map((node) => [node.id, node])), [overview?.nodes]);
+  const activityById = useMemo(() => new Map(accounts.map((account) =>
+    [account.id, adminAccountActivity(account, nodesById, evidenceNow)])),
+    [accounts, nodesById, evidenceNow]);
+  const enforcementLabel = (account: AdminTrafficAccount) => {
+    const state = getAccountEnforcement(overview?.settings, account.autoEnforce);
+    return state === "auto" ? copy.console.effectiveAuto : state === "breaker" ? copy.console.circuitHold :
+      state === "off" ? copy.console.accountDisabled : copy.console.effectiveObserve;
+  };
+  const activityLabel = (kind: ReturnType<typeof adminAccountActivity>) => kind === "streaming" ? copy.console.stream :
+    kind === "grace" ? copy.console.protected : kind === "stale" ? copy.console.snapshotStale : copy.console.trafficQuiet;
+
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const nowMs = Date.now();
     const list = accounts.filter((a) => {
+      const effectiveStatus = a.enableConfirmationPending ? "enable_pending" :
+        a.disableConfirmationPending ? "pending_offair_disable" : a.status;
       if (statusFilter === "streaming_now") {
-        if (!a.isCurrentlyStreaming) return false;
+        if (activityById.get(a.id) !== "streaming") return false;
+      } else if (statusFilter === "grace_now" || statusFilter === "stale_now") {
+        if (activityById.get(a.id) !== (statusFilter === "grace_now" ? "grace" : "stale")) return false;
       } else if (statusFilter === "nearing_limit") {
         const highQuota = a.usageRatio !== null && a.usageRatio >= 0.85;
         const nearExpiry =
           a.effectiveEndsAt !== null &&
           Date.parse(a.effectiveEndsAt) - nowMs <= THREE_DAYS_MS;
-        if (!highQuota && !nearExpiry && a.status !== "pending_offair_disable") {
+        if (!highQuota && !nearExpiry && effectiveStatus !== "pending_offair_disable") {
           return false;
         }
       } else if (statusFilter === "disabled_all") {
         if (
-          a.status !== "disabled_quota" &&
-          a.status !== "disabled_expired" &&
-          a.status !== "disabled_manual"
+          effectiveStatus !== "disabled_quota" &&
+          effectiveStatus !== "disabled_expired" &&
+          effectiveStatus !== "disabled_manual"
         ) {
           return false;
         }
-      } else if (statusFilter !== "all" && a.status !== statusFilter) {
+      } else if (statusFilter !== "all" && effectiveStatus !== statusFilter) {
         return false;
       }
       if (nodeFilter !== "all") {
@@ -2817,7 +3088,7 @@ export function AdminTrafficPanel({
           const intelHay = pEx
             ? `${pEx.asnNumber ?? ""} ${pEx.asnName ?? ""} ${pEx.asnOrg ?? ""} ${pEx.isp ?? ""} ${pEx.geoCountryCode ?? ""} ${pEx.geoCountry ?? ""} ${pEx.geoRegion ?? ""} ${pEx.geoCity ?? ""} ${pEx.ipUsageType ?? ""}`
             : "";
-          return `${b.nodeCode} ${b.nodeLabel} ${b.nodeRegion ?? ""} ${b.nodeDomain ?? ""} ${b.nodeIp ?? ""} ${b.clientEmail} ${b.subId} ${b.clientUuid} ${b.inboundRemark} ${b.clientComment} ${b.exitGroupKey ?? ""} ${b.exitLabel ?? ""} ${b.exitRegion ?? ""} ${b.exitDomain ?? ""} ${b.exitIp ?? ""} ${b.outboundTag ?? ""} ${intelHay}`;
+          return `${b.nodeCode} ${b.nodeLabel} ${b.nodeRegion ?? ""} ${b.nodeDomain ?? ""} ${b.nodeIp ?? ""} ${b.clientEmail} ${b.subId ?? ""} ${b.clientUuid ?? ""} ${b.inboundRemark} ${b.clientComment} ${b.exitGroupKey ?? ""} ${b.exitLabel ?? ""} ${b.exitRegion ?? ""} ${b.exitDomain ?? ""} ${b.exitIp ?? ""} ${b.outboundTag ?? ""} ${intelHay}`;
         }),
       ]
         .join(" ")
@@ -2825,8 +3096,8 @@ export function AdminTrafficPanel({
       return (
         haystack.includes(q) ||
         a.bindings.some((b) => {
-          const sid = b.subId.trim().toLowerCase();
-          const uid = b.clientUuid.trim().toLowerCase();
+          const sid = b.subId?.trim().toLowerCase() ?? "";
+          const uid = b.clientUuid?.trim().toLowerCase() ?? "";
           return (
             (sid.length >= 4 && q.includes(sid)) ||
             (uid.length >= 8 && q.includes(uid))
@@ -2881,7 +3152,7 @@ export function AdminTrafficPanel({
         if (a.bindings.some((b) => b.routeStatus === "pending_idle_apply")) s += 1800;
         if (a.linkedDeliveryStatus === "pending_open") s += 1500;
         if (a.usageRatio !== null) s += Math.min(1000, Math.round(a.usageRatio * 500));
-        if (a.isCurrentlyStreaming) s += 200;
+        if (activityById.get(a.id) === "streaming") s += 200;
         return s;
       };
       const diff = riskScore(y) - riskScore(x);
@@ -2889,27 +3160,31 @@ export function AdminTrafficPanel({
       return x.accountKey.localeCompare(y.accountKey);
     });
     return sorted;
-  }, [accounts, searchQuery, statusFilter, nodeFilter, exitFilter, sortMode]);
+  }, [accounts, searchQuery, statusFilter, nodeFilter, exitFilter, sortMode, activityById]);
 
   const stats = useMemo(() => {
     let autoCount = 0;
     let streamingCount = 0;
     let pendingOffairCount = 0;
+    let graceCount = 0;
+    let staleCount = 0;
     let disabledCount = 0;
     for (const a of accounts) {
-      if (a.autoEnforce) autoCount += 1;
-      if (a.isCurrentlyStreaming) streamingCount += 1;
-      if (a.status === "pending_offair_disable") pendingOffairCount += 1;
-      if (
+      if (getAccountEnforcement(overview?.settings, a.autoEnforce) === "auto") autoCount += 1;
+      if (activityById.get(a.id) === "streaming") streamingCount += 1;
+      if (activityById.get(a.id) === "grace") graceCount += 1;
+      if (activityById.get(a.id) === "stale") staleCount += 1;
+      if (a.status === "pending_offair_disable" || a.disableConfirmationPending) pendingOffairCount += 1;
+      if (!a.disableConfirmationPending && !a.enableConfirmationPending && (
         a.status === "disabled_quota" ||
         a.status === "disabled_expired" ||
         a.status === "disabled_manual"
-      ) {
+      )) {
         disabledCount += 1;
       }
     }
-    return { autoCount, streamingCount, pendingOffairCount, disabledCount };
-  }, [accounts]);
+    return { autoCount, streamingCount, pendingOffairCount, graceCount, staleCount, disabledCount };
+  }, [accounts, activityById, overview?.settings]);
 
   const residentialPool = overview?.residentialPool ?? {
     hosts: [],
@@ -2917,51 +3192,39 @@ export function AdminTrafficPanel({
     driftWarnings: [],
   };
 
+  const exitUpstreamExpired = (exit: AdminResidentialPoolExit) =>
+    exit.upstreamExpiresAt !== null && !(Date.parse(exit.upstreamExpiresAt) > Date.now());
   const poolProxyExits = useMemo(
-    () => residentialPool.exits.filter((e) => e.exitClass === "proxy"),
-    [residentialPool.exits],
+    () => residentialPool.exits.filter((e) => e.exitClass === "proxy" &&
+      (e.upstreamExpiresAt === null || Date.parse(e.upstreamExpiresAt) > evidenceNow)),
+    [residentialPool.exits, evidenceNow],
   );
 
-  const resPoolStats = useMemo(() => {
-    const totalExits = residentialPool.exits.length;
-    const totalHosts = residentialPool.hosts.length;
-    let healthyCount = 0;
-    let untestedCount = 0;
-    let assignableIdleCount = 0;
-    let exclusiveCount = 0;
-    let downOrPollutedCount = 0;
-    for (const ex of residentialPool.exits) {
-      if (ex.healthStatus === "ok") healthyCount += 1;
-      if (ex.healthStatus === "untested") untestedCount += 1;
-      if (ex.isAssignable && ex.activePrimaryAccounts.length === 0) {
-        assignableIdleCount += 1;
-      }
-      if (ex.allocationMode === "exclusive") exclusiveCount += 1;
-      if (
-        ex.healthStatus === "down" ||
-        ex.healthStatus === "degraded" ||
-        ex.purityStatus === "polluted_disabled"
-      ) {
-        downOrPollutedCount += 1;
-      }
-    }
-    const expiringHostsCount = residentialPool.hosts.filter(
-      (h) => h.isExpiringSoonWithActiveUsers,
-    ).length;
-    const alertTotal =
-      residentialPool.driftWarnings.length +
-      downOrPollutedCount +
-      expiringHostsCount;
-    return {
-      totalExits,
-      totalHosts,
-      healthyCount,
-      untestedCount,
-      assignableIdleCount,
-      exclusiveCount,
-      alertTotal,
-    };
-  }, [residentialPool]);
+  const measuredExitGroups = useMemo(() => groupResidentialEvidence(residentialPool.exits, evidenceNow),
+    [residentialPool.exits, evidenceNow]);
+  const carrierEvidence = useMemo(() => adminCarrierRouteEvidence(residentialPool.exits), [residentialPool.exits]);
+  const poolGroupByExitId = useMemo(() => new Map(measuredExitGroups.flatMap((group) =>
+    group.exits.map((exit) => [exit.id, group] as const))), [measuredExitGroups]);
+  const poolHostById = useMemo(() => new Map(residentialPool.hosts.map((host) => [host.id, host])), [residentialPool.hosts]);
+  const driftExitIds = useMemo(() => new Set(residentialPool.driftWarnings.map((warning) => warning.exitId)),
+    [residentialPool.driftWarnings]);
+  function exitNeedsAttention(exit: AdminResidentialPoolExit): boolean {
+    return exit.healthStatus === "down" || exit.healthStatus === "degraded" ||
+      exit.purityStatus === "polluted_disabled" || exit.ipUsageType === "hosting_dc" ||
+      driftExitIds.has(exit.id) || exit.nodeMounts.some((mount) => mount.syncStatus !== "synced") ||
+      (exit.upstreamExpiresAt !== null && Date.parse(exit.upstreamExpiresAt) <= evidenceNow + THREE_DAYS_MS) ||
+      (exit.hostId !== null && poolHostById.get(exit.hostId)?.isExpiringSoonWithActiveUsers === true);
+  }
+  const resPoolStats = {
+    totalExits: measuredExitGroups.length,
+    totalHosts: residentialPool.hosts.length,
+    healthyCount: measuredExitGroups.filter((group) => group.exits.some((exit) => exit.healthStatus === "ok") &&
+      !group.exits.some(exitNeedsAttention)).length,
+    untestedCount: measuredExitGroups.filter((group) => group.exits.every((exit) => exit.healthStatus === "untested")).length,
+    assignableIdleCount: measuredExitGroups.filter((group) => group.availability === "free").length,
+    exclusiveCount: measuredExitGroups.filter((group) => group.exits.some((exit) => exit.allocationMode === "exclusive")).length,
+    alertTotal: measuredExitGroups.filter((group) => group.exits.some(exitNeedsAttention)).length,
+  };
 
   const resPoolRegions = useMemo(() => {
     const set = new Set<string>();
@@ -2974,97 +3237,34 @@ export function AdminTrafficPanel({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [residentialPool]);
 
-  const filteredPoolHosts = useMemo(() => {
-    const q = resPoolSearch.trim().toLowerCase();
-    const driftExitIdSet = new Set<number>(
-      residentialPool.driftWarnings
-        .map((w) => w.exitId)
-        .filter((id): id is number => typeof id === "number"),
-    );
-    const matchesExit = (
-      ex: AdminResidentialPoolExit,
-      host: AdminResidentialPoolHost | null,
-    ): boolean => {
-      const reg = ex.region ?? host?.region ?? "";
-      if (resPoolRegionFilter !== "all" && reg !== resPoolRegionFilter) {
-        return false;
-      }
-      if (resPoolStateFilter === "idle") {
-        if (!ex.isAssignable || ex.activePrimaryAccounts.length > 0) return false;
-      } else if (resPoolStateFilter === "exclusive") {
-        if (ex.allocationMode !== "exclusive") return false;
-      } else if (resPoolStateFilter === "native_isp") {
-        if (
-          ex.ipUsageType !== "residential_isp" &&
-          ex.ipUsageType !== "mobile_isp"
-        ) {
-          return false;
-        }
-      } else if (resPoolStateFilter === "hosting_geo") {
-        if (
-          ex.ipUsageType !== "hosting_dc" &&
-          !ex.isProxyFlagged &&
-          !driftExitIdSet.has(ex.id)
-        ) {
-          return false;
-        }
-      } else if (resPoolStateFilter === "alert") {
-        const hasPendingMount = ex.nodeMounts.some(
-          (m) => m.syncStatus !== "synced",
-        );
-        if (
-          ex.healthStatus !== "down" &&
-          ex.healthStatus !== "degraded" &&
-          ex.purityStatus !== "polluted_disabled" &&
-          ex.ipUsageType !== "hosting_dc" &&
-          !driftExitIdSet.has(ex.id) &&
-          !hasPendingMount &&
-          !host?.isExpiringSoonWithActiveUsers
-        ) {
-          return false;
-        }
-      }
-      if (q !== "") {
-        const hay = [
-          ex.label,
-          ex.exitKey,
-          ex.connectHost,
-          String(ex.connectPort),
-          ex.egressIp ?? "",
-          reg,
-          ex.isp ?? "",
-          ex.asnNumber ?? "",
-          ex.asnName ?? "",
-          ex.asnOrg ?? "",
-          ex.geoCountryCode ?? "",
-          ex.geoCountry ?? "",
-          ex.geoRegion ?? "",
-          ex.geoCity ?? "",
-          ex.ipUsageType ?? "",
-          host?.label ?? "",
-          host?.vendorName ?? "",
-          ...ex.activePrimaryAccounts.map((a) => `${a.displayName} ${a.accountKey}`),
-          ...ex.nodeMounts.map((m) => `${m.nodeCode} ${m.outboundTag}`),
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    };
-
-    const result: Array<{
-      readonly host: AdminResidentialPoolHost;
-      readonly exits: readonly AdminResidentialPoolExit[];
-    }> = [];
-    for (const h of residentialPool.hosts) {
-      const matched = h.exits.filter((ex) => matchesExit(ex, h));
-      if (matched.length > 0) {
-        result.push({ host: h, exits: matched });
-      }
-    }
-    return result;
-  }, [residentialPool, resPoolSearch, resPoolRegionFilter, resPoolStateFilter]);
+  const poolSearch = resPoolSearch.trim().toLowerCase();
+  const filteredPoolGroups = measuredExitGroups.filter((group) => {
+    if (resPoolStateFilter === "idle" && group.availability !== "free") return false;
+    if (resPoolStateFilter === "exclusive" && !group.exits.some((exit) => exit.allocationMode === "exclusive")) return false;
+    if (resPoolStateFilter === "native_isp" && !group.exits.some((exit) =>
+      exit.ipUsageType === "residential_isp" || exit.ipUsageType === "mobile_isp")) return false;
+    if (resPoolStateFilter === "hosting_geo" && !group.exits.some((exit) =>
+      exit.ipUsageType === "hosting_dc" || exit.isProxyFlagged || driftExitIds.has(exit.id))) return false;
+    if (resPoolStateFilter === "alert" && !group.exits.some(exitNeedsAttention)) return false;
+    return group.exits.some((exit) => {
+      const host = exit.hostId === null ? undefined : poolHostById.get(exit.hostId);
+      const region = exit.region ?? host?.region ?? "";
+      if (resPoolRegionFilter !== "all" && region !== resPoolRegionFilter) return false;
+      return !poolSearch || [
+        exit.label, exit.exitKey, exit.connectHost, exit.connectPort, exit.egressIp, region, exit.isp,
+        exit.asnNumber, exit.asnName, exit.asnOrg, exit.geoCountryCode, exit.geoCountry, exit.geoRegion,
+        exit.geoCity, exit.ipUsageType, host?.label, host?.vendorName,
+        ...[...exit.activePrimaryAccounts, ...exit.activeBackupAccounts].map((account) => `${account.displayName} ${account.accountKey}`),
+        ...exit.nodeMounts.map((mount) => `${mount.nodeCode} ${mount.outboundTag}`),
+      ].join(" ").toLowerCase().includes(poolSearch);
+    });
+  });
+  const visibleExitIds = new Set(filteredPoolGroups.filter((group) =>
+    resPoolControlGroup === null || group.key === resPoolControlGroup).flatMap((group) =>
+    group.exits.map((exit) => exit.id)));
+  const filteredPoolHosts = residentialPool.hosts
+    .map((host) => ({ host, exits: host.exits.filter((exit) => visibleExitIds.has(exit.id)) }))
+    .filter(({ exits }) => exits.length > 0);
 
   async function handleExtractResidentialPool() {
     if (csrfToken === null) {
@@ -3168,6 +3368,9 @@ export function AdminTrafficPanel({
         isp: initIsp.trim() || null,
         ...(Number.isSafeInteger(sPort) ? { startPort: sPort } : {}),
         ...(Number.isSafeInteger(ePort) ? { endPort: ePort } : {}),
+        enableWireguardLive: initEnableWg,
+        autoWhitelistRelays: initAutoWhitelist,
+        whitelistIps: initCustomWhitelist.trim() || null,
       });
       setGeneratedInitScript(res.script);
       setCopiedInitScript(false);
@@ -3175,6 +3378,320 @@ export function AdminTrafficPanel({
       setError(translateError(err));
     } finally {
       setGeneratingInitScript(false);
+    }
+  }
+
+  async function handleUpgradeHostWithBundle(e: FormEvent, hostId: number) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    if (!upgradeBundleDraft.trim().includes("NSP-EXIT://")) {
+      setError(copy.errors.invalidNspExitBundle);
+      return;
+    }
+    setUpgradingHostSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await upgradeAdminResidentialHostBundle(csrfToken, hostId, {
+        rawBundle: upgradeBundleDraft.trim(),
+      });
+      setOverview(res);
+      setUpgradingHostId(null);
+      setUpgradeBundleDraft("");
+      setNotice(
+        copy.residentialPool.upgradeHostDoneNotice(
+          res.consolidatedDuplicateCount,
+          res.syncedNodes.length,
+          res.queuedIdleNodes.length,
+        ),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setUpgradingHostSubmitting(false);
+    }
+  }
+
+  function inferGeoZone(
+    countryCode?: string | null,
+    regionText?: string | null,
+    labelText?: string | null,
+  ): "US" | "ASIA" | "EU" | "OTHER" {
+    const cc = (countryCode ?? "").trim().toUpperCase();
+    if (cc === "US" || cc === "CA" || cc === "MX") return "US";
+    if (
+      ["TW", "HK", "SG", "MY", "JP", "KR", "VN", "TH", "PH", "ID"].includes(cc)
+    ) {
+      return "ASIA";
+    }
+    if (["GB", "DE", "FR", "NL", "TR"].includes(cc)) return "EU";
+    const hay = `${regionText ?? ""} ${labelText ?? ""}`.toLowerCase();
+    if (
+      /(美国|美西|洛杉矶|加州|拉斯维加斯|\bus\b|united states)/.test(hay)
+    ) {
+      return "US";
+    }
+    if (
+      /(香港|新加坡|马来|台湾|日本|韩国|越南|泰国|菲律宾|印尼|\bhk\b|\bsg\b|\bmy\b|\btw\b|\bjp\b)/.test(
+        hay,
+      )
+    ) {
+      return "ASIA";
+    }
+    if (/(英国|德国|法国|欧洲|土耳其|\bgb\b|\bde\b)/.test(hay)) return "EU";
+    return "OTHER";
+  }
+
+  function openOneClickWizard(preselectedExit?: AdminResidentialPoolExit) {
+    setOneClickResult(null);
+    setOneClickError(null);
+    setError(null);
+    setOneClickMode("new_account");
+    setOneClickPreset("daily_ai");
+    setOneClickExitSource("pool");
+    setOneClickExitId(preselectedExit?.id ?? 0);
+    setOneClickNodeIds([]);
+    clearRouterSelection();
+    setOneClickAttachAccountId(0);
+    setShowOneClickWizard(true);
+  }
+
+  function clearRouterSelection() {
+    setRouterStandbyExitId(0);
+    setRouterRelayIds([0, 0]);
+    setRouterPreviewIps({});
+    setRouterRequestId(null);
+  }
+
+  async function handleSubmitOneClickProvision(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (oneClickSubmitting) return;
+    setOneClickError(null);
+    const isRouter = oneClickPreset === "router_wg_live";
+    const nodeIds = isRouter ? routerRelayIds : oneClickNodeIds;
+    const { primaryRelay, secondaryRelay, primaryExit, standbyExit } = routerPreviewIps;
+    const confirmedIps = primaryRelay && secondaryRelay && primaryExit && standbyExit
+      ? { primaryRelay, secondaryRelay, primaryExit, standbyExit } : null;
+    if (csrfToken === null) {
+      setOneClickError(copy.errors.csrfNotReady);
+      return;
+    }
+    const submitRouterExits = residentialPool.exits.filter(
+      (ex) =>
+        ex.exitClass === "proxy" &&
+        ex.protocol !== "wireguard" &&
+        wizardRecordedExitIp(ex) !== null &&
+        residentialPool.hosts.some(
+          (host) =>
+            host.id === ex.hostId &&
+            host.sourceType === "managed_host" &&
+            host.exits.filter((item) => item.exitClass === "wg_carrier").length === 1,
+        ),
+    );
+    const submitStockSample = resolveStockSampleRouterWizard({
+      noRemoteWrites: overview?.noRemoteWrites === true,
+      stockSampleWizardScope: overview?.stockSampleWizardScope ?? null,
+      nodes: overview?.nodes ?? [],
+      hosts: residentialPool.hosts,
+      exits: residentialPool.exits,
+      baseRouterExits: submitRouterExits,
+      baseRouterNodes: (overview?.nodes ?? []).filter((n) => n.isEnabled),
+      preset: oneClickPreset,
+      mode: oneClickMode,
+      exitSource: oneClickExitSource,
+      routerRelayIds,
+      primaryExitId: oneClickExitId,
+      standbyExitId: routerStandbyExitId,
+    });
+    if (oneClickExitSource !== "direct_node" && !submitStockSample.isExactSampleSelection && nodeIds.some((id) => id > 0 &&
+      !relayReady(overview?.nodes.find((node) => node.id === id)))) {
+      setOneClickError(copy.console.guardedChange);
+      return;
+    }
+    if (nodeIds.length === 0 || (isRouter && (
+      oneClickExitSource !== "pool" || oneClickMode !== "new_account" ||
+      routerRelayIds.some((id) => id <= 0) || routerRelayIds[0] === routerRelayIds[1] ||
+      routerStandbyExitId <= 0 || routerStandbyExitId === oneClickExitId || confirmedIps === null
+    ))) {
+      setOneClickError(copy.oneClick.invalidResourceSelection);
+      return;
+    }
+    if (oneClickExitSource === "pool" && residentialPool.exits.some((exit) =>
+      (exit.id === oneClickExitId || isRouter && exit.id === routerStandbyExitId) && exitUpstreamExpired(exit))) {
+      setOneClickError(copy.console.upstreamExpired);
+      return;
+    }
+    if (isRouter && confirmedIps !== null && (
+      !overview?.nodes.some((node) => node.id === routerRelayIds[0] && wizardRecordedRelayIp(node) === confirmedIps.primaryRelay) ||
+      !overview.nodes.some((node) => node.id === routerRelayIds[1] && wizardRecordedRelayIp(node) === confirmedIps.secondaryRelay) ||
+      !residentialPool.exits.some((exit) => exit.id === oneClickExitId && wizardRecordedExitIp(exit) === confirmedIps.primaryExit) ||
+      !residentialPool.exits.some((exit) => exit.id === routerStandbyExitId && wizardRecordedExitIp(exit) === confirmedIps.standbyExit)
+    )) {
+      setOneClickExitId(0);
+      clearRouterSelection();
+      setOneClickError(copy.oneClick.routerSelectionChanged);
+      return;
+    }
+    if (oneClickMode === "new_account" && oneClickDisplayName.trim() === "") {
+      setOneClickError(copy.oneClick.customerNameRequired);
+      return;
+    }
+    if (oneClickMode === "attach_account" && oneClickAttachAccountId <= 0) {
+      setOneClickError(copy.oneClick.attachAccountRequired);
+      return;
+    }
+    if (oneClickExitSource === "pool" && oneClickExitId <= 0) {
+      setOneClickError(copy.oneClick.noExitSelected);
+      return;
+    }
+    if (
+      oneClickExitSource === "inline_import" &&
+      oneClickInlineRaw.trim() === ""
+    ) {
+      setOneClickError(copy.oneClick.inlineExitRequired);
+      return;
+    }
+
+    const quotaNum = Number.parseFloat(oneClickQuotaGiB);
+    const cycleNum = Number.parseInt(oneClickCycleDays, 10);
+    if (
+      oneClickMode === "new_account" &&
+      (!Number.isFinite(quotaNum) ||
+        quotaNum < 0 ||
+        !Number.isSafeInteger(cycleNum) ||
+        cycleNum < 0 ||
+        cycleNum > 366)
+    ) {
+      setOneClickError(copy.oneClick.invalidQuotaOrCycle);
+      return;
+    }
+    const invalidField = e.currentTarget.querySelector<
+      HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
+    >(":invalid");
+    if (invalidField) {
+      setOneClickError(invalidField.validationMessage || copy.errors.invalidInput);
+      return;
+    }
+
+    setOneClickSubmitting(true);
+    setOneClickResult(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const payloadFingerprint = isRouter
+        ? JSON.stringify([
+            routerRelayIds[0],
+            routerRelayIds[1],
+            oneClickExitId,
+            routerStandbyExitId,
+            oneClickDisplayName.trim(),
+            quotaNum,
+            cycleNum,
+            oneClickNote.trim() || null,
+            oneClickInventoryDeviceId || null,
+            oneClickFeishuAppSha || null,
+          ])
+        : null;
+      const existingPending = isRouter ? loadPendingStage2OneClick() : null;
+      const requestId = isRouter
+        ? (existingPending && existingPending.payloadFingerprint === payloadFingerprint
+            ? existingPending.requestId
+            : routerRequestId ?? crypto.randomUUID())
+        : null;
+      if (requestId !== null && payloadFingerprint !== null) {
+        setRouterRequestId(requestId);
+        const rec: Stage2PendingOneClickRecord = {
+          requestId,
+          payloadFingerprint,
+          displayName: oneClickDisplayName.trim(),
+          createdAt: new Date().toISOString(),
+        };
+        savePendingStage2OneClick(rec);
+        setPendingStage2Request(rec);
+      }
+      const res = await oneClickProvisionAdminTrafficLine(csrfToken, {
+        mode: oneClickMode,
+        exitSource: oneClickExitSource,
+        preset: oneClickPreset,
+        nodeIds,
+        ...(oneClickExitSource === "pool" ? { exitId: oneClickExitId } : {}),
+        ...(requestId === null || confirmedIps === null ? {} : { routerTopology: {
+          primaryRelayId: routerRelayIds[0],
+          secondaryRelayId: routerRelayIds[1],
+          primaryExitId: oneClickExitId,
+          standbyExitId: routerStandbyExitId,
+          requestId,
+          confirmedIps,
+        } }),
+        ...(isRouter && oneClickInventoryDeviceId ? { inventoryDeviceId: oneClickInventoryDeviceId } : {}),
+        ...(isRouter && oneClickFeishuAppSha ? { feishuAppIdSha256: oneClickFeishuAppSha } : {}),
+        ...(oneClickExitSource === "inline_import"
+          ? {
+              inlineRawText: oneClickInlineRaw.trim(),
+              inlineRegion: oneClickInlineRegion.trim() || null,
+              inlineAllocationMode: "exclusive",
+            }
+          : {}),
+        ...(oneClickMode === "attach_account"
+          ? { accountId: oneClickAttachAccountId }
+          : {}),
+        ...(oneClickMode === "new_account"
+          ? {
+              displayName: oneClickDisplayName.trim(),
+              monthlyQuotaBytes:
+                quotaNum > 0 ? gibToBytes(quotaNum) : 0,
+              cycleDays: cycleNum,
+              autoEnforce: true,
+              note: oneClickNote.trim() || null,
+            }
+          : {}),
+        skipPreProbe: oneClickMode === "mount_only" && oneClickSkipPreProbe,
+        ...(submitStockSample.isExactSampleSelection && oneClickAutoStageAfterPairing
+          ? { autoStageAfterPairing: true }
+          : {}),
+      });
+      setOverview(res);
+      setOneClickResult(res);
+      setRouterRequestId(null);
+      clearPendingStage2OneClick();
+      setPendingStage2Request(null);
+      setOneClickAutoStageAfterPairing(false);
+      setOneClickInventoryDeviceId("");
+      setOneClickFeishuAppSha("");
+      setShowOneClickWizard(false);
+      setCopiedOneClickSub(false);
+      setCopiedOneClickClash(false);
+      setCopiedOneClickLegId(null);
+      if (res.account) {
+        setExpandedAcctIds((prev) => ({ ...prev, [res.account!.id]: true }));
+        setStage2ClaimCmdByAcct((prev) => ({
+          ...prev,
+          [res.account!.id]: res.stage2OneTimeClaimCommand ?? null,
+        }));
+        if (res.subscriptionUrl && canDeliverOneClickSubscription(res)) {
+          setGeneratedSubByAcct((prev) => ({
+            ...prev,
+            [res.account!.id]: res.subscriptionUrl!,
+          }));
+        }
+      }
+      setOneClickDisplayName("");
+      setOneClickInlineRaw("");
+    } catch (err) {
+      if (isRouter && err instanceof TrafficAdminApiError && err.code === "router_selection_changed") {
+        setOneClickExitId(0);
+        clearRouterSelection();
+        clearPendingStage2OneClick();
+        setPendingStage2Request(null);
+        const latest = await getAdminTrafficOverview().catch(() => null);
+        if (latest) setOverview(latest);
+      }
+      setOneClickError(translateError(err));
+    } finally {
+      setOneClickSubmitting(false);
     }
   }
 
@@ -3447,6 +3964,202 @@ export function AdminTrafficPanel({
     }
   }
 
+  async function handleImportFleetInventory(e: FormEvent) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fleetImportJson);
+    } catch {
+      setError(copy.errors.invalidInput);
+      return;
+    }
+    setFleetSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await importAdminFleetInventory(csrfToken, parsed);
+      setOverview(res);
+      setFleetImportJson("");
+      setShowFleetImportDrawer(false);
+      setNotice(
+        copy.fleet.importInventoryDoneNotice(
+          res.imported.relayCount,
+          res.imported.residentialCount,
+        ),
+      );
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setFleetSubmitting(false);
+    }
+  }
+
+  async function handleIngestFleetReceipts(e: FormEvent) {
+    e.preventDefault();
+    if (csrfToken === null) {
+      setError(copy.errors.csrfNotReady);
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fleetReceiptsJson);
+    } catch {
+      setError(copy.errors.invalidInput);
+      return;
+    }
+    setFleetSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await ingestAdminFleetReceipts(csrfToken, parsed);
+      setOverview(res);
+      setFleetReceiptsJson("");
+      setShowFleetReceiptsDrawer(false);
+      setNotice(copy.fleet.importReceiptsDoneNotice(res.ingestedCount));
+    } catch (err) {
+      setError(translateError(err));
+    } finally {
+      setFleetSubmitting(false);
+    }
+  }
+
+  function relayReady(node: AdminXuiNode | undefined): boolean {
+    return isFreshRelayEvidence(node, Date.now());
+  }
+
+  function openConsoleDetails(view: "accounts" | "nodes" | "residentialPool", id: number) {
+    setSubview(view);
+    if (view === "accounts") {
+      setStatusFilter("all");
+      setNodeFilter("all");
+      setExitFilter("all");
+      setSearchQuery("");
+      setExpandedAcctIds((previous) => ({ ...previous, [id]: true }));
+    }
+    const target = view === "residentialPool"
+      ? measuredExitGroups.find((group) => group.exits.some((exit) => exit.id === id))?.exits[0]?.id ?? id : id;
+    if (view === "residentialPool") {
+      setResPoolSearch("");
+      setResPoolRegionFilter("all");
+      setResPoolStateFilter("all");
+    }
+    requestAnimationFrame(() => document.getElementById(`dash-traffic-${view}-${target}`)?.scrollIntoView({ block: "start" }));
+  }
+
+  function quarantinedUsageLabel(account: AdminTrafficAccount): string {
+    const sample = account.latestUnattributedSample;
+    if (!sample) return copy.console.unattributedUsage;
+    return copy.console.unattributedSample(
+      sample.from ? formatDateTime(sample.from, dateLocale) : copy.console.unconfirmed,
+      sample.to ? formatDateTime(sample.to, dateLocale) : copy.console.unconfirmed,
+      formatBytesGiB(sample.rawBytes),
+      formatBytesGiB(sample.weightedBytes),
+    );
+  }
+  const accountIssues = accounts.filter((a) => a.pendingRemoteQuotaSync || a.hasUnattributedCycleUsage || a.disableConfirmationPending || a.enableConfirmationPending ||
+    activityById.get(a.id) === "stale" ||
+    (a.effectiveEndsAt !== null && Date.parse(a.effectiveEndsAt) <= evidenceNow + THREE_DAYS_MS) ||
+    a.bindings.some((b) => b.routeStatus === "blackhole_blocked" || b.routeStatus === "pending_idle_apply"));
+  const nodeIssues = (overview?.nodes ?? []).filter((node) => node.isEnabled && !isFreshRelayEvidence(node, evidenceNow));
+  const relayEvidenceLabel = (node: AdminXuiNode) => copy.console.routingEvidence[
+    node.lastSyncStatus === "error" ? "failed" :
+      node.routingEvidence === "ready" && !isFreshRelayEvidence(node, evidenceNow) ? "stale" : node.routingEvidence ?? "never"
+  ];
+  const exitIssues = [
+    ...residentialPool.driftWarnings,
+    ...residentialPool.exits.filter((exit) => !driftExitIds.has(exit.id) && exitNeedsAttention(exit)).map((exit) => ({
+      exitId: exit.id,
+      nodeCode: exit.label,
+      message: exit.upstreamExpiresAt !== null && Date.parse(exit.upstreamExpiresAt) <= evidenceNow + THREE_DAYS_MS
+        ? copy.console.expiryIssue : exit.nodeMounts.some((mount) => mount.syncStatus !== "synced")
+          ? copy.console.pendingRoute : copy.console.routeIssueSync,
+    })),
+  ];
+  const noRemoteWrites = overview?.noRemoteWrites === true;
+  const fleetOverview = overview?.fleetOverview;
+  const fleetIssues = useMemo(
+    () => collectFleetAttentionItems(fleetOverview),
+    [fleetOverview],
+  );
+  const renderFleetImportForms = () => (
+    <>
+      {showFleetImportDrawer && (
+        <form
+          className="dash-traffic-form-card"
+          style={{ marginBottom: 14 }}
+          onSubmit={(e) => void handleImportFleetInventory(e)}
+        >
+          <div className="dash-traffic-form-head">
+            <h3>{copy.fleet.importInventoryTitle}</h3>
+          </div>
+          <label className="dash-traffic-field">
+            <textarea
+              className="dash-respool-textarea"
+              value={fleetImportJson}
+              placeholder={copy.fleet.importInventoryPlaceholder}
+              onChange={(e) => setFleetImportJson(e.target.value)}
+            />
+          </label>
+          <div className="dash-usvc-foot">
+            <button
+              type="submit"
+              className="dash-primary-link"
+              disabled={fleetSubmitting || csrfToken === null || fleetImportJson.trim() === ""}
+            >
+              {fleetSubmitting ? copy.fleet.submittingBtn : copy.fleet.submitImportInventoryBtn}
+            </button>
+            <button
+              type="button"
+              className="dash-usvc-ghost"
+              onClick={() => setShowFleetImportDrawer(false)}
+            >
+              {copy.accountCard.cancelAction}
+            </button>
+          </div>
+        </form>
+      )}
+      {showFleetReceiptsDrawer && (
+        <form
+          className="dash-traffic-form-card"
+          style={{ marginBottom: 14 }}
+          onSubmit={(e) => void handleIngestFleetReceipts(e)}
+        >
+          <div className="dash-traffic-form-head">
+            <h3>{copy.fleet.importReceiptsTitle}</h3>
+          </div>
+          <label className="dash-traffic-field">
+            <textarea
+              className="dash-respool-textarea"
+              value={fleetReceiptsJson}
+              placeholder={copy.fleet.importReceiptsPlaceholder}
+              onChange={(e) => setFleetReceiptsJson(e.target.value)}
+            />
+          </label>
+          <div className="dash-usvc-foot">
+            <button
+              type="submit"
+              className="dash-primary-link"
+              disabled={fleetSubmitting || csrfToken === null || fleetReceiptsJson.trim() === ""}
+            >
+              {fleetSubmitting ? copy.fleet.submittingBtn : copy.fleet.submitImportReceiptsBtn}
+            </button>
+            <button
+              type="button"
+              className="dash-usvc-ghost"
+              onClick={() => setShowFleetReceiptsDrawer(false)}
+            >
+              {copy.accountCard.cancelAction}
+            </button>
+          </div>
+        </form>
+      )}
+    </>
+  );
+
   return (
     <section className="dash-panel dash-traffic-panel" aria-labelledby="dash-admin-traffic-title">
       <h2 id="dash-admin-traffic-title">
@@ -3477,6 +4190,7 @@ export function AdminTrafficPanel({
             type="button"
             className="dash-usvc-ghost"
             disabled={loading || polling}
+            title={copy.console.refreshDescription}
             onClick={() => void reloadAll()}
           >
             {copy.reload}
@@ -3484,13 +4198,21 @@ export function AdminTrafficPanel({
           <button
             type="button"
             className="dash-usvc-ghost"
-            disabled={loading || polling || csrfToken === null}
+            disabled={loading || polling || csrfToken === null || noRemoteWrites}
+            title={noRemoteWrites ? copy.errors.remoteWritesDisabled : copy.console.pollDescription}
             onClick={() => void handlePollNow()}
           >
             {polling ? copy.polling : copy.pollNow}
           </button>
         </span>
       </h2>
+
+      {noRemoteWrites && (
+        <div className="dash-traffic-safe-box" role="status" style={{ marginBottom: 12 }}>
+          <strong>{copy.fleet.passiveBadge}</strong>
+          <div>{copy.fleet.noRemoteWritesBanner}</div>
+        </div>
+      )}
 
       {qrView !== null && (
         <div className="dash-traffic-qr-box" role="dialog" aria-label={qrView.title}>
@@ -3529,7 +4251,7 @@ export function AdminTrafficPanel({
         aria-label={copy.title}
       >
         {(
-          ["accounts", "residentialPool", "nodes", "import", "audit"] as const
+          ["accounts", "nodes", "residentialPool", "exceptions"] as const
         ).map((key) => {
           const count =
             overview === null
@@ -3537,10 +4259,12 @@ export function AdminTrafficPanel({
               : key === "accounts"
                 ? accounts.length
                 : key === "residentialPool"
-                  ? residentialPool.exits.length
+                  ? Math.max(measuredExitGroups.length, fleetOverview?.counts.residentialCount ?? 0)
                   : key === "nodes"
-                    ? overview.nodes.length
-                    : null;
+                    ? Math.max(overview.nodes.length, fleetOverview?.counts.relayCount ?? 0)
+                    : accountIssues.length + nodeIssues.length + exitIssues.length + fleetIssues.length > 0
+                      ? accountIssues.length + nodeIssues.length + exitIssues.length + fleetIssues.length
+                      : null;
           return (
             <button
               key={key}
@@ -3564,6 +4288,16 @@ export function AdminTrafficPanel({
           );
         })}
       </div>
+
+      <details className="dash-traffic-console-advanced">
+        <summary>{copy.console.advanced}</summary>
+        <div className="dash-traffic-inline-row">
+          <button type="button" className="dash-traffic-btn-secondary"
+            aria-pressed={subview === "import"} onClick={() => setSubview("import")}>{copy.subviews.import}</button>
+          <button type="button" className="dash-traffic-btn-secondary"
+            aria-pressed={subview === "audit"} onClick={() => setSubview("audit")}>{copy.subviews.audit}</button>
+        </div>
+      </details>
 
       {overview !== null && overview.settings.circuitBreakerTrippedAt !== null && (
         <div className="dash-traffic-banner is-danger" role="alert">
@@ -3596,6 +4330,1061 @@ export function AdminTrafficPanel({
         <p className="dash-plan-empty">{copy.loading}</p>
       ) : (
         <>
+          {oneClickResult !== null && (
+            <div
+              className="dash-traffic-form-card"
+              role="region"
+              ref={oneClickResultRef}
+              tabIndex={-1}
+              style={{
+                marginBottom: 18,
+                borderColor: "rgba(52, 211, 153, 0.45)",
+              }}
+            >
+              <div className="dash-traffic-form-head">
+                <div>
+                  <h3>
+                    {oneClickResult.routerHandoff
+                      ? routerActivationConfirmed ? copy.oneClick.routerConfirmed : copy.oneClick.routerPending
+                      : oneClickResult.queuedIdleNodes.length > 0 ||
+                          (oneClickResult.deliveryStatus !== "ready" && oneClickResult.deliveryStatus !== "mount_only")
+                        ? copy.oneClick.resultTitlePending
+                        : oneClickResult.mode === "mount_only"
+                          ? copy.oneClick.resultTitleMountOnly
+                          : canDeliverOneClickSubscription(oneClickResult)
+                            ? copy.oneClick.resultTitleSuccess
+                            : copy.oneClick.resultTitleRouter}
+                  </h3>
+                  {oneClickResult.routerHandoff && (
+                    <div className="dash-traffic-router-result">
+                      {oneClickResult.account?.routerDelivery && (
+                        <RouterDeliveryControls key={oneClickResult.account.id} accountId={oneClickResult.account.id}
+                          delivery={overview?.accounts.find((account) => account.id === oneClickResult.account?.id)?.routerDelivery ??
+                            oneClickResult.account.routerDelivery}
+                          csrfToken={csrfToken} available={overview?.routerOnboardingAvailable === true ||
+                            oneClickResult.routerOnboardingAvailable === true}
+                          canExecute={overview?.routerOnboardingCanExecute === true || oneClickResult.routerOnboardingCanExecute === true}
+                          noRemoteWrites={noRemoteWrites || oneClickResult.noRemoteWrites === true}
+                          chinese={lang.startsWith("zh")}
+                          xr30DeviceInventory={overview?.xr30DeviceInventory ?? oneClickResult.xr30DeviceInventory ?? []}
+                          feishuAppPool={overview?.feishuAppPool ?? oneClickResult.feishuAppPool ?? []}
+                          oneTimeClaimCommand={
+                            oneClickResult.account.id in stage2ClaimCmdByAcct
+                              ? stage2ClaimCmdByAcct[oneClickResult.account.id] ?? null
+                              : oneClickResult.stage2OneTimeClaimCommand ?? null
+                          }
+                          onOneTimeClaimCommand={(cmd) => {
+                            if (oneClickResult.account) {
+                              setStage2ClaimCmdByAcct((prev) => ({ ...prev, [oneClickResult.account!.id]: cmd }));
+                            }
+                          }}
+                          onPoolsUpdated={(pools) => {
+                            setOverview((prev) => (prev ? { ...prev, ...pools } : prev));
+                          }}
+                          onUpdated={(delivery) => updateRouterDelivery(oneClickResult.account!.id,delivery)} />
+                      )}
+                      {oneClickResult.routerHandoff.blueprint && <p>{copy.oneClick.routerBlueprintSource}</p>}
+                      {!routerActivationConfirmed && (
+                        <p>{oneClickResult.routerHandoff.blueprint
+                          ? copy.oneClick.routerBlueprintPending
+                          : copy.oneClick.routerHandoffHint}</p>
+                      )}
+                      {oneClickResult.routerHandoff.blueprint?.templateExport && (
+                        <details className="dash-traffic-router-template">
+                          <summary>{copy.oneClick.routerTemplateDetails}</summary>
+                          <p>{copy.oneClick.routerTemplateNotice}</p>
+                          <ul>
+                            {oneClickResult.routerHandoff.blueprint.templateExport.files.map((file) => (
+                              <li key={file.name}>
+                                <code>{file.name}</code>
+                                {file.missingBindings.length > 0 && <p>{file.missingBindings.join(", ")}</p>}
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                      {isLocalPreview && <p className="dash-usvc-meta">{copy.oneClick.routerDemoHint}</p>}
+                      {renderRouterPlan(
+                        oneClickResult.routerHandoff.live.map(({ path }) => path),
+                        oneClickResult.routerHandoff.dailyOverseas.map(({ path }) => path),
+                      )}
+                      <button type="button" className="dash-traffic-mini-btn"
+                        onClick={() => void navigator.clipboard?.writeText(JSON.stringify(oneClickResult.routerHandoff, null, 2))}>
+                        {copy.oneClick.copyRouterHandoff}
+                      </button>
+                    </div>
+                  )}
+                  {oneClickResult.preflightStatus !== "verified" && (
+                    <p className="dash-usvc-meta">
+                      {oneClickResult.preflightStatus === "skipped"
+                        ? copy.oneClick.resultPreflightSkipped
+                        : copy.oneClick.resultPreflightNotApplicable}
+                    </p>
+                  )}
+                  {oneClickResult.queuedIdleNodes.length > 0 && (
+                    <p className="dash-usvc-meta">
+                      {copy.oneClick.resultMountQueued(oneClickResult.queuedIdleNodes.join(", "))}
+                    </p>
+                  )}
+                  {!oneClickResult.routerHandoff && oneClickResult.probeResults.length > 0 && (
+                    <div
+                      className="dash-respool-badges"
+                      style={{ marginTop: 6 }}
+                    >
+                      {oneClickResult.probeResults.filter((pr) => pr.success).map((pr, index) => (
+                        <span
+                          key={`${pr.nodeId}-${index}`}
+                          className="dash-respool-pill is-ok"
+                        >
+                          {copy.oneClick.resultProbeSummary(
+                            pr.nodeCode,
+                            pr.delayMs,
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="dash-traffic-mini-btn"
+                  onClick={() => setOneClickResult(null)}
+                >
+                  {copy.oneClick.resultDismissBtn}
+                </button>
+              </div>
+
+              {oneClickResult.subscriptionUrl && canDeliverOneClickSubscription(oneClickResult) && (
+                <div
+                  className="dash-traffic-sub-drawer"
+                  style={{ marginTop: 10 }}
+                >
+                  <span className="dash-usvc-meta">
+                    {copy.oneClick.resultSubUrlLabel}
+                  </span>
+                  <code
+                    style={{
+                      display: "block",
+                      marginTop: 6,
+                      wordBreak: "break-all",
+                      fontSize: 13,
+                    }}
+                  >
+                    {oneClickResult.subscriptionUrl}
+                  </code>
+                  <div
+                    className="dash-traffic-inline-row"
+                    style={{ marginTop: 10 }}
+                  >
+                    <button
+                      type="button"
+                      className="dash-primary-link"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(
+                          oneClickResult.subscriptionUrl!,
+                        );
+                        setCopiedOneClickSub(true);
+                      }}
+                    >
+                      {copiedOneClickSub
+                        ? copy.accountCard.copied
+                        : copy.oneClick.resultCopySubBtn}
+                    </button>
+                    {oneClickResult.clashSubscriptionUrl && (
+                      <button
+                        type="button"
+                        className="dash-traffic-btn-secondary"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(
+                            oneClickResult.clashSubscriptionUrl!,
+                          );
+                          setCopiedOneClickClash(true);
+                        }}
+                      >
+                        {copiedOneClickClash
+                          ? copy.accountCard.copied
+                          : copy.oneClick.resultCopyClashBtn}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="dash-traffic-btn-secondary"
+                      onClick={() =>
+                        setQrView({
+                          title: copy.accountCard.qrModalTitleSub,
+                          label:
+                            oneClickResult.account?.displayName ??
+                            oneClickResult.subscriptionUrl!,
+                          value: oneClickResult.subscriptionUrl!,
+                        })
+                      }
+                    >
+                      {copy.oneClick.resultQrBtn}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {oneClickResult.createdLegs.some(
+                (l) => l.routeStatus === "pending_idle_apply",
+              ) && (
+                <p className="dash-usvc-meta" style={{ marginTop: 10 }}>
+                  {copy.oneClick.resultDeferredHint(
+                    Array.from(
+                      new Set(
+                        oneClickResult.createdLegs
+                          .filter((l) => l.routeStatus === "pending_idle_apply")
+                          .map((l) => l.nodeCode),
+                      ),
+                    ).join(", "),
+                  )}
+                </p>
+              )}
+
+              {oneClickResult.createdLegs.length > 0 && (
+                <div style={{ marginTop: 12 }}>
+                  <strong className="dash-traffic-section-title">
+                    {copy.oneClick.resultLegsHeading(
+                      oneClickResult.createdLegs.length,
+                    )}
+                  </strong>
+                  <div
+                    className="dash-traffic-inline-row"
+                    style={{ marginTop: 8, flexWrap: "wrap", gap: 8 }}
+                  >
+                    {oneClickResult.createdLegs.map((leg) => (
+                      <div
+                        key={leg.bindingId}
+                        className="dash-respool-pill"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "6px 10px",
+                        }}
+                      >
+                        <span>
+                          <strong>{`${leg.nodeCode}:${leg.inboundPort}`}</strong>
+                          {` · ${leg.clientEmail}`}
+                          {leg.exitLabel ? ` → ${leg.exitLabel}` : ""}
+                        </span>
+                        {oneClickResult.deliveryStatus === "ready" && !leg.excludeFromSub && leg.shareLinks.length > 0 && (
+                          <button
+                            type="button"
+                            className="dash-traffic-mini-btn"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(
+                                leg.shareLinks.join("\n"),
+                              );
+                              setCopiedOneClickLegId(leg.bindingId);
+                            }}
+                          >
+                            {copiedOneClickLegId === leg.bindingId
+                              ? copy.accountCard.copied
+                              : copy.oneClick.resultCopySingleLegBtn}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {showOneClickWizard && (() => {
+            const selectableExits = residentialPool.exits.filter(
+              (ex) => ex.exitClass === "proxy" && ex.protocol !== "wireguard",
+            );
+            const selectedPoolExit =
+              oneClickExitSource === "pool"
+                ? selectableExits.find((ex) => ex.id === oneClickExitId) ?? null
+                : null;
+            const routerMode = oneClickPreset === "router_wg_live";
+            const routerExits = selectableExits.filter((exit) =>
+              wizardRecordedExitIp(exit) !== null && residentialPool.hosts.some((host) =>
+                host.id === exit.hostId && host.sourceType === "managed_host" &&
+                host.exits.filter((item) => item.exitClass === "wg_carrier").length === 1,
+              ),
+            );
+            const activeWizardNodes = routerMode ? routerRelayIds : oneClickNodeIds;
+            function selectBusiness(preset: AdminOneClickProvisionPreset) {
+              setOneClickPreset(preset);
+              setOneClickAutoStageAfterPairing(false);
+              if (preset === "router_wg_live") {
+                setOneClickMode("new_account");
+                setOneClickExitSource("pool");
+                setOneClickExitId(0);
+                clearRouterSelection();
+              }
+            }
+            const exitZone =
+              oneClickExitSource === "pool" && selectedPoolExit
+                ? inferGeoZone(
+                    selectedPoolExit.geoCountryCode,
+                    selectedPoolExit.region,
+                    selectedPoolExit.label,
+                  )
+                : oneClickExitSource === "inline_import"
+                  ? inferGeoZone(null, oneClickInlineRegion, oneClickInlineRaw)
+                  : "OTHER";
+            const enabledNodes = (overview?.nodes ?? []).filter(
+              (n) => n.isEnabled,
+            );
+            const sortedWizardNodes = [...enabledNodes].sort((a, b) => {
+              const aRec =
+                exitZone !== "OTHER" &&
+                inferGeoZone(null, a.region, `${a.code} ${a.label}`) === exitZone
+                  ? 0
+                  : 1;
+              const bRec =
+                exitZone !== "OTHER" &&
+                inferGeoZone(null, b.region, `${b.code} ${b.label}`) === exitZone
+                  ? 0
+                  : 1;
+              if (aRec !== bRec) return aRec - bRec;
+              return a.code.localeCompare(b.code);
+            });
+            const stockSampleWizard = resolveStockSampleRouterWizard({
+              noRemoteWrites,
+              stockSampleWizardScope: overview?.stockSampleWizardScope ?? null,
+              nodes: overview?.nodes ?? [],
+              hosts: residentialPool.hosts,
+              exits: residentialPool.exits,
+              baseRouterExits: routerExits,
+              baseRouterNodes: sortedWizardNodes,
+              preset: oneClickPreset,
+              mode: oneClickMode,
+              exitSource: oneClickExitSource,
+              routerRelayIds,
+              primaryExitId: oneClickExitId,
+              standbyExitId: routerStandbyExitId,
+            });
+            const pureWgStandbyExits = residentialPool.exits.filter(
+              (exit) =>
+                exit.exitClass === "wg_carrier" &&
+                exit.protocol === "freedom_redirect" &&
+                exit.connectPort === 51820 &&
+                wizardRecordedExitIp(exit) !== null &&
+                !routerExits.some((re) => re.id === exit.id || re.hostId === exit.hostId) &&
+                residentialPool.hosts.some(
+                  (host) =>
+                    host.id === exit.hostId &&
+                    host.sourceType === "managed_host" &&
+                    host.exits.filter((item) => item.exitClass === "wg_carrier").length === 1,
+                ),
+            );
+            const routerStandbyExits = [
+              ...stockSampleWizard.standbyExits,
+              ...pureWgStandbyExits.filter((ex) => !stockSampleWizard.standbyExits.some((s) => s.id === ex.id)),
+            ];
+            const routerWizardNodes = routerMode ? stockSampleWizard.routerNodes : sortedWizardNodes;
+            const routerStandby = routerStandbyExits.find((exit) => exit.id === routerStandbyExitId);
+            const relayOccupancy = wizardRelayOccupancy(routerWizardNodes, overview?.accounts);
+            const selectedRelays = activeWizardNodes.flatMap((id) => {
+              const node = routerWizardNodes.find((candidate) => candidate.id === id);
+              return node ? [node] : [];
+            });
+            const exitIpText = (exit: AdminResidentialPoolExit) =>
+              copy.oneClick.recordedExitIp(wizardRecordedExitIp(exit) ?? copy.oneClick.unconfirmedValue);
+            const exitStatusText = (exit: AdminResidentialPoolExit) => {
+              if (exitUpstreamExpired(exit)) return copy.console.upstreamExpired;
+              if (!exit.isAssignable) return exit.unassignableReason ?? copy.oneClick.exitUnavailable;
+              const group = poolGroupByExitId.get(exit.id);
+              if (group?.availability === "free") return copy.oneClick.exitUnoccupied;
+              if (group?.availability === "occupied") return group.verifiedIp
+                ? copy.console.sharedIpOccupied : copy.console.notFree;
+              return copy.console.cannotTellFree;
+            };
+            const exitFacts = (exit: AdminResidentialPoolExit) => (
+              <span className="dash-traffic-wizard-facts">
+                <span>{exitIpText(exit)}</span>
+                <span>{copy.oneClick.exitAssignmentStatus(exitStatusText(exit))}</span>
+              </span>
+            );
+            const relayFacts = (node: AdminXuiNode) => {
+              const ip = wizardRecordedRelayIp(node);
+              const count = relayOccupancy.get(node.id);
+              return (
+                <span className="dash-traffic-wizard-facts">
+                  <span>{copy.oneClick.recordedRelayIp(ip ?? copy.oneClick.unconfirmedValue)}</span>
+                  <span>{count == null
+                    ? copy.oneClick.relayOccupancyUnknown
+                    : copy.oneClick.relayOccupancy(count)}</span>
+                </span>
+              );
+            };
+            const hasDetourRelay =
+              exitZone !== "OTHER" &&
+              oneClickExitSource !== "direct_node" &&
+              oneClickNodeIds.some((nid) => {
+                const n = enabledNodes.find((x) => x.id === nid);
+                if (!n) return false;
+                const nz = inferGeoZone(null, n.region, `${n.code} ${n.label}`);
+                return nz !== "OTHER" && nz !== exitZone;
+              });
+
+            return (
+              <form
+                className="dash-traffic-form-card"
+                style={{ marginBottom: 18 }}
+                noValidate
+                aria-busy={oneClickSubmitting}
+                onSubmit={(e) => void handleSubmitOneClickProvision(e)}
+              >
+                <div className="dash-traffic-form-head">
+                  <div>
+                    <h3>{copy.oneClick.title}</h3>
+                    <p>{copy.oneClick.subtitle}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="dash-traffic-mini-btn"
+                    onClick={() => setShowOneClickWizard(false)}
+                  >
+                    {copy.oneClick.closeBtn}
+                  </button>
+                </div>
+
+                <fieldset className="dash-traffic-form-section dash-traffic-business">
+                  <legend className="dash-traffic-section-title">{copy.oneClick.businessHeading}</legend>
+                  <div className="dash-traffic-business-options">
+                    {([
+                      ["daily_ai", copy.oneClick.mainDaily, copy.oneClick.mainDailyHelp],
+                      ["mobile_live", copy.oneClick.mainPhone, copy.oneClick.mainPhoneHelp],
+                      ["router_wg_live", copy.oneClick.mainRouter, copy.oneClick.mainRouterHelp],
+                    ] as const).map(([key, label, help]) => (
+                      <label className="dash-traffic-field" key={key}>
+                        <span className="dash-traffic-wizard-preset-title">
+                          <input type="radio" name="oneClickPreset" value={key}
+                            checked={oneClickPreset === key} onChange={() => selectBusiness(key)} />
+                          <strong>{label}</strong>
+                        </span>
+                        <small className="dash-usvc-meta">{help}</small>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <details className="dash-traffic-form-section dash-traffic-wizard-advanced">
+                  <summary>{copy.oneClick.advancedHeading}</summary>
+                  <div
+                    className="dash-traffic-inline-row"
+                    style={{ marginTop: 8, flexWrap: "wrap", gap: 8 }}
+                  >
+                    {(
+                      [
+                        ["new_account", copy.oneClick.modeNewAccount],
+                        ["attach_account", copy.oneClick.modeAttachAccount],
+                        ["mount_only", copy.oneClick.modeMountOnly],
+                      ] as const
+                    ).map(([mKey, mLabel]) => (
+                      <button
+                        key={mKey}
+                        type="button"
+                        className={
+                          oneClickMode === mKey
+                            ? "dash-primary-link"
+                            : "dash-traffic-btn-secondary"
+                        }
+                        onClick={() => {
+                          setOneClickMode(mKey);
+                          if (routerMode && mKey !== "new_account") setOneClickPreset("daily_ai");
+                          if (
+                            mKey === "mount_only" &&
+                            oneClickExitSource === "direct_node"
+                          ) {
+                            setOneClickExitSource("pool");
+                          }
+                        }}
+                      >
+                        {mLabel}
+                      </button>
+                    ))}
+                  </div>
+                  {!routerMode && oneClickMode !== "mount_only" && (
+                    <div className="dash-traffic-inline-row">
+                      {([["combo_live_and_ai", copy.oneClick.presetCombo], ["backup_line", copy.oneClick.presetBackup]] as const)
+                        .map(([key, label]) => (
+                          <button key={key} type="button" aria-pressed={oneClickPreset === key}
+                            className={oneClickPreset === key ? "dash-primary-link" : "dash-traffic-btn-secondary"}
+                            onClick={() => setOneClickPreset(key)}>{label}</button>
+                        ))}
+                    </div>
+                  )}
+                </details>
+
+                <div className="dash-traffic-form-section">
+                  <strong className="dash-traffic-section-title">
+                    {copy.oneClick.step2ExitLabel}
+                  </strong>
+                  {!routerMode && <details className="dash-traffic-wizard-advanced">
+                  <summary>{copy.oneClick.otherExitSources}</summary>
+                  <div
+                    className="dash-traffic-inline-row"
+                    style={{ marginTop: 8, marginBottom: 10, flexWrap: "wrap" }}
+                  >
+                    <button
+                      type="button"
+                      className={
+                        oneClickExitSource === "pool"
+                          ? "dash-primary-link"
+                          : "dash-traffic-btn-secondary"
+                      }
+                      onClick={() => setOneClickExitSource("pool")}
+                    >
+                      {copy.oneClick.exitSourcePool}
+                    </button>
+                    <button
+                      type="button"
+                      className={
+                        oneClickExitSource === "inline_import"
+                          ? "dash-primary-link"
+                          : "dash-traffic-btn-secondary"
+                      }
+                      onClick={() => setOneClickExitSource("inline_import")}
+                    >
+                      {copy.oneClick.exitSourceInline}
+                    </button>
+                    {oneClickMode !== "mount_only" && (
+                      <button
+                        type="button"
+                        className={
+                          oneClickExitSource === "direct_node"
+                            ? "dash-primary-link"
+                            : "dash-traffic-btn-secondary"
+                        }
+                        onClick={() => setOneClickExitSource("direct_node")}
+                      >
+                        {copy.oneClick.exitSourceDirect}
+                      </button>
+                    )}
+                  </div></details>}
+
+                  {oneClickExitSource === "pool" && (
+                    <label className="dash-traffic-field">
+                      <span className="dash-traffic-field-label">
+                        {routerMode ? copy.oneClick.primaryExitRole : copy.oneClick.selectPoolExitLabel}
+                      </span>
+                      <select
+                        value={oneClickExitId}
+                        onChange={(e) => {
+                          const id = Number(e.target.value);
+                          setOneClickExitId(id);
+                          if (routerMode) {
+                            const exit = routerExits.find((candidate) => candidate.id === id);
+                            setRouterPreviewIps((previous) => ({
+                              ...previous, primaryExit: (exit && wizardRecordedExitIp(exit)) || undefined,
+                            }));
+                          }
+                        }}
+                      >
+                        <option value={0} disabled>{copy.oneClick.noExitSelected}</option>
+                        {(routerMode ? routerExits : selectableExits).map((ex) => {
+                          const geo = [ex.geoCountry, ex.geoCity]
+                            .filter(Boolean)
+                            .join("·");
+                          const asn = ex.asnNumber
+                            ? `${ex.asnNumber} ${ex.asnOrg ?? ex.isp ?? ""}`.trim()
+                            : ex.isp ?? "";
+                          return (
+                            <option
+                              key={ex.id}
+                              value={ex.id}
+                              disabled={
+                                exitUpstreamExpired(ex) ||
+                                !ex.isAssignable &&
+                                oneClickMode !== "mount_only" &&
+                                oneClickPreset !== "backup_line" &&
+                                !(
+                                  oneClickMode === "attach_account" &&
+                                  ex.activePrimaryAccounts.some(
+                                    (a) =>
+                                      a.accountId === oneClickAttachAccountId,
+                                  )
+                                )
+                              }
+                            >
+                              {[exitIpText(ex), ex.label, geo, asn, exitStatusText(ex)].filter(Boolean).join(" · ")}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      {selectedPoolExit && <span className="dash-traffic-wizard-mobile-facts" aria-hidden="true">{exitFacts(selectedPoolExit)}</span>}
+                    </label>
+                  )}
+
+                  {routerMode && (
+                    <label className="dash-traffic-field dash-traffic-wizard-role">
+                      <span className="dash-traffic-field-label">{copy.oneClick.standbyExitRole}</span>
+                      <select value={routerStandbyExitId} onChange={(event) => {
+                        const id = Number(event.target.value);
+                        setRouterStandbyExitId(id);
+                        const exit = routerStandbyExits.find((candidate) => candidate.id === id);
+                        setRouterPreviewIps((previous) => ({
+                          ...previous, standbyExit: (exit && wizardRecordedExitIp(exit)) || undefined,
+                        }));
+                      }}>
+                        <option value={0} disabled>{copy.oneClick.noExitSelected}</option>
+                        {routerStandbyExits.map((exit) => (
+                          <option key={exit.id} value={exit.id}
+                            disabled={exitUpstreamExpired(exit) || exit.hostId === selectedPoolExit?.hostId || wizardRecordedExitIp(exit) === (selectedPoolExit && wizardRecordedExitIp(selectedPoolExit))}>
+                            {exitIpText(exit)} · {exit.label} · {stockSampleWizard.isSampleStandbyExit(exit.id)
+                              ? stockSampleWizard.sampleBadgeLabel(lang.startsWith("zh"))
+                              : copy.oneClick.exitAssignmentStatus(exitStatusText(exit))}
+                          </option>
+                        ))}
+                      </select>
+                      {routerStandby && <span className="dash-traffic-wizard-mobile-facts" aria-hidden="true">{exitFacts(routerStandby)}</span>}
+                    </label>
+                  )}
+
+                  {oneClickExitSource === "inline_import" && (
+                    <div className="dash-traffic-grid-12">
+                      <label className="dash-traffic-field dash-traffic-span-9">
+                        <span className="dash-traffic-field-label">
+                          {copy.oneClick.inlineRawLabel}
+                        </span>
+                        <textarea
+                          className="dash-respool-textarea"
+                          style={{ minHeight: 62 }}
+                          value={oneClickInlineRaw}
+                          placeholder={copy.oneClick.inlineRawPlaceholder}
+                          onChange={(e) => setOneClickInlineRaw(e.target.value)}
+                        />
+                      </label>
+                      <label className="dash-traffic-field dash-traffic-span-3">
+                        <span className="dash-traffic-field-label">
+                          {copy.residentialPool.importRegionLabel}
+                        </span>
+                        <input
+                          type="text"
+                          value={oneClickInlineRegion}
+                          placeholder={copy.oneClick.inlineRegionPlaceholder}
+                          onChange={(e) =>
+                            setOneClickInlineRegion(e.target.value)
+                          }
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                <div className="dash-traffic-form-section">
+                  <strong className="dash-traffic-section-title">
+                    {routerMode ? copy.oneClick.routerRelaysHeading : copy.oneClick.step3RelaysLabel}
+                  </strong>
+                  {routerMode ? (
+                    <div className="dash-traffic-router-roles">
+                      {([copy.oneClick.primaryRelayRole, copy.oneClick.secondaryRelayRole] as const).map((role, index) => {
+                        const selected = routerWizardNodes.find((node) => node.id === routerRelayIds[index]);
+                        const other = routerWizardNodes.find((node) => node.id === routerRelayIds[index === 0 ? 1 : 0]);
+                        return <label className="dash-traffic-field" key={role}>
+                          <span className="dash-traffic-field-label">{role}</span>
+                          <select value={routerRelayIds[index]} onChange={(event) => {
+                            const id = Number(event.target.value);
+                            setRouterRelayIds((previous) => index === 0 ? [id, previous[1]] : [previous[0], id]);
+                            const node = routerWizardNodes.find((relay) => relay.id === id);
+                            setRouterPreviewIps((previous) => ({
+                              ...previous, [index === 0 ? "primaryRelay" : "secondaryRelay"]:
+                                (node && wizardRecordedRelayIp(node)) || undefined,
+                            }));
+                          }}>
+                            <option value={0} disabled>{copy.oneClick.noRelaysSelected}</option>
+                            {routerWizardNodes.map((node) => {
+                              const ip = wizardRecordedRelayIp(node);
+                              const count = relayOccupancy.get(node.id);
+                              const isSampleNode = stockSampleWizard.isSampleRelayNode(node.id);
+                              return (
+                                <option key={node.id} value={node.id} disabled={!ip || !!node.hasActiveStream ||
+                                  node.id === other?.id || (!!other && ip === wizardRecordedRelayIp(other))}>
+                                  {copy.oneClick.recordedRelayIp(ip ?? copy.oneClick.unconfirmedValue)} · {node.code} · {isSampleNode
+                                    ? stockSampleWizard.sampleBadgeLabel(lang.startsWith("zh"))
+                                    : count == null
+                                      ? copy.oneClick.relayOccupancyUnknown : copy.oneClick.relayOccupancy(count)}
+                                </option>
+                              );
+                            })}
+                          </select>
+                          {selected && <span className="dash-traffic-wizard-mobile-facts" aria-hidden="true">{relayFacts(selected)}</span>}
+                        </label>;
+                      })}
+                    </div>
+                  ) : (                  <div
+                    className="dash-traffic-inline-row"
+                    style={{ marginTop: 8, flexWrap: "wrap", gap: 8 }}
+                  >
+                    {sortedWizardNodes.map((n) => {
+                      const checked = oneClickNodeIds.includes(n.id);
+                      const isRec =
+                        exitZone !== "OTHER" &&
+                        oneClickExitSource !== "direct_node" &&
+                        inferGeoZone(
+                          null,
+                          n.region,
+                          `${n.code} ${n.label}`,
+                        ) === exitZone;
+                      return (
+                        <label
+                          key={n.id}
+                          className={`dash-respool-pill dash-traffic-wizard-relay ${
+                            checked ? "is-blue" : ""
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setOneClickNodeIds((prev) =>
+                                  prev.includes(n.id) ? prev : [...prev, n.id],
+                                );
+                              } else {
+                                setOneClickNodeIds((prev) =>
+                                  prev.filter((id) => id !== n.id),
+                                );
+                              }
+                            }}
+                          />
+                          <span className="dash-traffic-wizard-relay-details">
+                            <span className="dash-traffic-wizard-facts">
+                              <span><strong>{n.code}</strong>{` (${n.region ?? n.label})`}</span>
+                              {isRec && <span className="dash-respool-pill is-ok">
+                                {copy.oneClick.relayRecommendedTag}
+                              </span>}
+                              {n.hasActiveStream && <span className="dash-respool-pill is-warn">
+                                {copy.oneClick.relayStreamingTag}
+                              </span>}
+                            </span>
+                            {relayFacts(n)}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>)}
+                  <p className="dash-usvc-meta">{copy.oneClick.wizardCoverage}</p>
+                  {hasDetourRelay && (
+                    <p className="dash-usvc-meta" style={{ marginTop: 6 }}>
+                      {copy.oneClick.relayDetourHint}
+                    </p>
+                  )}
+                </div>
+
+                {oneClickMode !== "mount_only" && (
+                  <>
+                    <div className="dash-traffic-form-section">
+                      <strong className="dash-traffic-section-title">
+                        {copy.oneClick.customerSectionLabel}
+                      </strong>
+                      {oneClickMode === "attach_account" ? (
+                        <label
+                          className="dash-traffic-field"
+                          style={{ marginTop: 8 }}
+                        >
+                          <span className="dash-traffic-field-label">
+                            {copy.oneClick.attachAccountSelectLabel}
+                          </span>
+                          <select
+                            value={oneClickAttachAccountId}
+                            onChange={(e) =>
+                              setOneClickAttachAccountId(
+                                Number.parseInt(e.target.value, 10),
+                              )
+                            }
+                          >
+                            {accounts.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {`${a.displayName} (${a.accountKey} · ${formatBytesGiB(a.cycleUsed2xBytes)} / ${a.totalQuotaBytes > 0 ? formatBytesGiB(a.totalQuotaBytes) : "∞"})`}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : (
+                        <div
+                          className="dash-traffic-grid-12"
+                          style={{ marginTop: 8 }}
+                        >
+                          <label className="dash-traffic-field dash-traffic-span-5">
+                            <span className="dash-traffic-field-label">
+                              {copy.oneClick.customerNameLabel}
+                            </span>
+                            <input
+                              type="text"
+                              value={oneClickDisplayName}
+                              maxLength={120}
+                              required
+                              placeholder={
+                                copy.oneClick.customerNamePlaceholder
+                              }
+                              onChange={(e) =>
+                                setOneClickDisplayName(e.target.value)
+                              }
+                            />
+                          </label>
+                          <label className="dash-traffic-field dash-traffic-span-3">
+                            <span className="dash-traffic-field-label">
+                              {copy.oneClick.quotaGiBLabel}
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={oneClickQuotaGiB}
+                              onChange={(e) =>
+                                setOneClickQuotaGiB(e.target.value)
+                              }
+                            />
+                          </label>
+                          <label className="dash-traffic-field dash-traffic-span-2">
+                            <span className="dash-traffic-field-label">
+                              {copy.oneClick.cycleDaysLabel}
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={366}
+                              value={oneClickCycleDays}
+                              onChange={(e) =>
+                                setOneClickCycleDays(e.target.value)
+                              }
+                            />
+                          </label>
+                          <label className="dash-traffic-field dash-traffic-span-2">
+                            <span className="dash-traffic-field-label">
+                              {copy.oneClick.noteLabel}
+                            </span>
+                            <input
+                              type="text"
+                              value={oneClickNote}
+                              placeholder={copy.oneClick.notePlaceholder}
+                              onChange={(e) => setOneClickNote(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                      )}
+                      {routerMode && oneClickMode === "new_account" && (
+                        <div className="dash-traffic-grid-12" style={{ marginTop: 10 }}>
+                          <label className="dash-traffic-field dash-traffic-span-6">
+                            <span className="dash-traffic-field-label">
+                              {lang.startsWith("zh") ? "待领 XR30 设备（可选）" : "Pre-registered XR30 (optional)"}
+                            </span>
+                            <select
+                              data-testid="oneclick-xr30-device-select"
+                              value={oneClickInventoryDeviceId}
+                              onChange={(e) => setOneClickInventoryDeviceId(e.target.value)}
+                            >
+                              <option value="">
+                                {lang.startsWith("zh")
+                                  ? "暂不选设备（先建单，稍后同单补选配对）"
+                                  : "Skip for now (bind device later on same order)"}
+                              </option>
+                              {(overview?.xr30DeviceInventory ?? [])
+                                .filter((d) => d.status === "available" && d.assignedAccountId === null)
+                                .map((d) => (
+                                  <option key={d.deviceId} value={d.deviceId}>
+                                    {d.label} · {d.deviceId}
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                          <label className="dash-traffic-field dash-traffic-span-6">
+                            <span className="dash-traffic-field-label">
+                              {lang.startsWith("zh") ? "飞书客服机器人（可选）" : "Feishu Support Bot (optional)"}
+                            </span>
+                            <select
+                              data-testid="oneclick-feishu-bot-select"
+                              value={oneClickFeishuAppSha}
+                              onChange={(e) => setOneClickFeishuAppSha(e.target.value)}
+                            >
+                              <option value="">
+                                {lang.startsWith("zh")
+                                  ? "暂不选机器人（记录待补机器人，不启动客服）"
+                                  : "Skip for now (pending Feishu bot; do not start)"}
+                              </option>
+                              {(overview?.feishuAppPool ?? [])
+                                .filter((a) => a.status === "available" && a.assignedAccountId === null)
+                                .map((a) => (
+                                  <option key={a.appIdSha256} value={a.appIdSha256}>
+                                    {a.botName} · {a.enterpriseTenantKey} ({a.adminCount}{lang.startsWith("zh") ? "位管理员" : " admins"})
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                          {pendingStage2Request && (
+                            <p className="dash-usvc-meta dash-traffic-span-12" role="status" data-testid="stage2-pending-recovery-hint">
+                              {lang.startsWith("zh")
+                                ? `检测到未确认的同单提交 (${pendingStage2Request.displayName || pendingStage2Request.requestId.slice(0, 8)})：重新提交相同资料将原单幂等续接，不会重复建单。`
+                                : `Pending one-click submission detected (${pendingStage2Request.requestId.slice(0, 8)}): re-submitting identical details resumes the same order without duplicates.`}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                <div className="dash-traffic-form-section dash-traffic-wizard-selection">
+                  <strong className="dash-traffic-section-title">{copy.oneClick.selectionHeading(oneClickMode === "mount_only")}</strong>
+                  <p>{selectedPoolExit
+                    ? [routerMode && copy.oneClick.primaryExitRole, selectedPoolExit.label,
+                        exitIpText(selectedPoolExit)].filter(Boolean).join(" · ")
+                    : oneClickExitSource === "direct_node"
+                      ? copy.oneClick.exitSourceDirect
+                      : oneClickExitSource === "inline_import"
+                        ? copy.oneClick.recordedExitIp(copy.oneClick.unconfirmedValue)
+                        : copy.oneClick.noExitSelected}</p>
+                  {routerMode && routerStandby && (
+                    <p>{copy.oneClick.standbyExitRole} · {routerStandby.label} · {exitIpText(routerStandby)}</p>
+                  )}
+                  {selectedRelays.length > 0 ? (
+                    <ul>{selectedRelays.map((node) => (
+                      <li key={node.id}><strong>{routerMode
+                        ? `${node.id === routerRelayIds[0] ? copy.oneClick.primaryRelayRole : copy.oneClick.secondaryRelayRole} · ` : ""}
+                        {node.code}</strong>{relayFacts(node)}</li>
+                    ))}</ul>
+                  ) : <p>{copy.oneClick.noRelaysSelected}</p>}
+                  {routerMode && renderRouterPlan(["R1→E1", "R2→E1", "R1→E2", "R2→E2"], ["R2→E1", "R1→E1"])}
+                </div>
+
+                {oneClickMode === "mount_only" && <label
+                  className="dash-traffic-inline-row"
+                  style={{ marginTop: 8, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={oneClickSkipPreProbe}
+                    onChange={(e) => setOneClickSkipPreProbe(e.target.checked)}
+                  />
+                  <span className="dash-usvc-meta">
+                    {copy.oneClick.skipPreProbeLabel}
+                  </span>
+                </label>}
+
+                {stockSampleWizard.isExactSampleSelection && (
+                  <label
+                    className="dash-traffic-inline-row"
+                    style={{ marginTop: 8, cursor: "pointer" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={oneClickAutoStageAfterPairing}
+                      onChange={(e) => setOneClickAutoStageAfterPairing(e.target.checked)}
+                    />
+                    <span className="dash-usvc-meta">
+                      {lang.startsWith("zh")
+                        ? "仅本封存样机：提交后自动绑定预置设备承诺，并在设备完成三钥配对后自动续接 7+15 与客服工作区（默认关闭，不自动激活/不计费）"
+                        : "Sealed sample only: bind pre-approved device commitment on submit and auto-continue 7+15 + Live-Guardian after device 3-key PoP (off by default; no activation/billing)"}
+                    </span>
+                  </label>
+                )}
+
+                {oneClickError && (
+                  <p className="dash-inline-error dash-traffic-form-notice" id={oneClickErrorId} role="alert">
+                    {oneClickError}
+                  </p>
+                )}
+                <div className="dash-usvc-foot" style={{ marginTop: 12 }}>
+                  {stockSampleWizard.isExactSampleSelection && (
+                    <small className="dash-usvc-meta" role="status">
+                      {stockSampleWizard.sampleBadgeLabel(lang.startsWith("zh"))}
+                    </small>
+                  )}
+                  {routerMode && isLocalPreview && <small className="dash-usvc-meta">{copy.oneClick.routerDemoHint}</small>}
+                  {oneClickExitSource !== "direct_node" && !stockSampleWizard.isExactSampleSelection && activeWizardNodes.some((id) =>
+                    id > 0 && !relayReady(routerWizardNodes.find((node) => node.id === id))) &&
+                    <small className="dash-usvc-meta">{copy.console.guardedChange}</small>}
+                  <button
+                    type="submit"
+                    className="dash-primary-link"
+                    aria-describedby={oneClickError ? oneClickErrorId : undefined}
+                    disabled={oneClickSubmitting || (oneClickExitSource !== "direct_node" && !stockSampleWizard.isExactSampleSelection &&
+                      activeWizardNodes.some((id) => id > 0 && !relayReady(routerWizardNodes.find((node) => node.id === id)))) || (routerMode ? activeWizardNodes.some((id) => id <= 0) || !selectedPoolExit ||
+                      !routerStandby || selectedPoolExit.hostId === routerStandby.hostId ||
+                      wizardRecordedExitIp(selectedPoolExit) === wizardRecordedExitIp(routerStandby)
+                      : activeWizardNodes.length === 0 || (oneClickExitSource === "pool" && oneClickExitId === 0))}
+                  >
+                    {oneClickSubmitting
+                      ? copy.oneClick.submittingBtn
+                      : routerMode
+                        ? copy.oneClick.submitRouterBtn
+                        : oneClickMode === "mount_only"
+                        ? copy.oneClick.submitMountBtn
+                        : oneClickMode === "attach_account"
+                          ? copy.oneClick.submitAttachBtn
+                          : copy.oneClick.submitNewBtn}
+                  </button>
+                </div>
+              </form>
+            );
+          })()}
+
+          {subview === "exceptions" && overview !== null && (
+            <div className="dash-traffic-console-issues">
+              {accountIssues.map((account) => (
+                <article key={`a-${account.id}`}>
+                  <div><small>{copy.console.accountIssue}</small><strong>{account.displayName}</strong>
+                    <p>{[account.hasUnattributedCycleUsage && quarantinedUsageLabel(account),
+                      account.disableConfirmationPending && copy.console.uncertainDisable,
+                      account.enableConfirmationPending && copy.console.enablePendingDetails,
+                      account.pendingRemoteQuotaSync && copy.console.pendingQuota,
+                      account.bindings.some((b) => b.routeStatus === "pending_idle_apply") && copy.console.pendingRoute,
+                      account.bindings.some((b) => b.routeStatus === "blackhole_blocked") && copy.console.blockedRoute,
+                      activityById.get(account.id) === "stale" && copy.console.snapshotStale,
+                      account.effectiveEndsAt !== null && Date.parse(account.effectiveEndsAt) <= evidenceNow + THREE_DAYS_MS && copy.console.expiryIssue]
+                        .filter(Boolean).join(" · ")}</p></div>
+                  <button type="button" className="dash-traffic-btn-secondary"
+                    onClick={() => openConsoleDetails("accounts", account.id)}>{copy.console.viewDetails}</button>
+                </article>
+              ))}
+              {nodeIssues.map((node) => (
+                <article key={`n-${node.id}`}>
+                  <div><small>{copy.console.relayIssue}</small><strong>{node.label}</strong>
+                    <p>{relayEvidenceLabel(node)}</p></div>
+                  <button type="button" className="dash-traffic-btn-secondary"
+                    onClick={() => openConsoleDetails("nodes", node.id)}>{copy.console.viewDetails}</button>
+                </article>
+              ))}
+              {exitIssues.map((issue, i) => (
+                <article key={`e-${i}`}>
+                  <div><small>{copy.console.exitIssue}</small><strong>{issue.nodeCode}</strong><p>{issue.message}</p></div>
+                  <button type="button" className="dash-traffic-btn-secondary"
+                    onClick={() => openConsoleDetails("residentialPool", issue.exitId ?? 0)}>{copy.console.viewDetails}</button>
+                </article>
+              ))}
+              {fleetIssues.map((item) => (
+                <article key={`f-${item.roleKind}-${item.roleId}`}>
+                  <div>
+                    <small>{copy.fleet.issueHeading} · {item.roleId} · {item.managementEndpointId}</small>
+                    <strong>{item.label}</strong>
+                    <p>
+                      {item.reasons
+                        .map((reason) => copy.fleet.issueReasons[reason] ?? reason)
+                        .join(" · ")}
+                      {item.jumpReasonCode ? ` (${item.jumpReasonCode})` : ""}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    onClick={() => {
+                      const targetView = item.roleKind === "relay" ? "nodes" : "residentialPool";
+                      setSubview(targetView);
+                      requestAnimationFrame(() =>
+                        document
+                          .getElementById(`dash-fleet-role-${item.roleId}`)
+                          ?.scrollIntoView({ block: "start" }),
+                      );
+                    }}
+                  >
+                    {copy.console.viewDetails}
+                  </button>
+                </article>
+              ))}
+              {accountIssues.length + nodeIssues.length + exitIssues.length + fleetIssues.length === 0 &&
+                <p className="dash-plan-empty">{copy.console.noIssues}</p>}
+            </div>
+          )}
+
           {subview === "accounts" && (
             <div>
               {(unboundPendingServices.length > 0 || unboundPendingGrants.length > 0) && (
@@ -3639,6 +5428,19 @@ export function AdminTrafficPanel({
                   </div>
                 </div>
               )}
+
+              <details className="dash-traffic-console-advanced">
+                <summary>{copy.stats.accounts}</summary>
+                <div className="dash-traffic-inline-row">
+                  <button type="button" className="dash-traffic-mini-btn" aria-pressed={statusFilter === "grace_now"}
+                    onClick={() => setStatusFilter((value) => value === "grace_now" ? "all" : "grace_now")}>
+                    {copy.console.protected} · {stats.graceCount}
+                  </button>
+                  <button type="button" className="dash-traffic-mini-btn" aria-pressed={statusFilter === "stale_now"}
+                    onClick={() => setStatusFilter((value) => value === "stale_now" ? "all" : "stale_now")}>
+                    {copy.console.snapshotStale} · {stats.staleCount}
+                  </button>
+                </div>
 
               <div className="dash-stat-grid dash-traffic-kpis">
                 <button
@@ -3732,6 +5534,8 @@ export function AdminTrafficPanel({
                 </button>
               </div>
 
+              </details>
+
               <div className="dash-traffic-toolbar">
                 <div className="dash-traffic-toolbar-top">
                   <input
@@ -3741,6 +5545,22 @@ export function AdminTrafficPanel({
                     aria-label={copy.filters.searchPlaceholder}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
+                    <button
+                      type="button"
+                      className="dash-primary-link"
+                      onClick={() =>
+                        showOneClickWizard
+                          ? setShowOneClickWizard(false)
+                          : openOneClickWizard()
+                      }
+                    >
+                      {showOneClickWizard
+                        ? copy.oneClick.closeBtn
+                        : copy.oneClick.openBtn}
+                    </button>
+                </div>
+                <details className="dash-traffic-console-advanced dash-traffic-customer-filters">
+                  <summary>{copy.console.advancedFilters}</summary>
                   <div className="dash-traffic-toolbar-btns">
                     {filteredAccounts.length > 0 && (() => {
                       const allExpanded = filteredAccounts.every((a) =>
@@ -3787,9 +5607,10 @@ export function AdminTrafficPanel({
                         ? copy.filters.closeCrossSearchBtn
                         : copy.filters.crossSearchBtn}
                     </button>
+
                     <button
                       type="button"
-                      className="dash-primary-link"
+                      className="dash-traffic-btn-secondary"
                       onClick={() =>
                         showCreateAccount
                           ? setShowCreateAccount(false)
@@ -3801,8 +5622,6 @@ export function AdminTrafficPanel({
                         : copy.accountCard.newAccountBtn}
                     </button>
                   </div>
-                </div>
-
                 <div className="dash-traffic-toolbar-filters">
                   <select
                     value={nodeFilter}
@@ -3837,12 +5656,15 @@ export function AdminTrafficPanel({
                     onChange={(e) => setStatusFilter(e.target.value)}
                   >
                     <option value="all">{copy.filters.allStatuses}</option>
-                    <option value="streaming_now">{copy.filters.quickStreaming}</option>
+                    <option value="streaming_now">{copy.console.liveHouseholds}</option>
+                    <option value="grace_now">{copy.console.protected}</option>
+                    <option value="stale_now">{copy.console.snapshotStale}</option>
                     <option value="nearing_limit">{copy.filters.quickNearing}</option>
                     <option value="disabled_all">{copy.filters.quickDisabled}</option>
+                    <option value="enable_pending">{copy.console.enablePending}</option>
                     {Object.entries(copy.statuses).map(([code, label]) => (
                       <option key={code} value={code}>
-                        {label}
+                        {code === "pending_offair_disable" ? copy.stats.pendingOffair : label}
                       </option>
                     ))}
                   </select>
@@ -3856,6 +5678,7 @@ export function AdminTrafficPanel({
                     <option value="updated">{copy.filters.sortUpdated}</option>
                   </select>
                 </div>
+                </details>
               </div>
 
               {showCrossLocator && (
@@ -4141,13 +5964,13 @@ export function AdminTrafficPanel({
                 const relayGroups = Array.from(relayGroupMap.values());
 
                 return (
-                  <div className="dash-traffic-exit-panel" role="region">
+                  <details className="dash-traffic-console-advanced dash-traffic-exit-panel">
+                    <summary>{copy.accountCard.exitStripHeading}</summary>
                     <div
                       className={`dash-traffic-exit-panel-head ${
                         collapseExitOverview ? "" : "has-body"
                       }`}
                     >
-                      <strong>{copy.accountCard.exitStripHeading}</strong>
                       <div className="dash-traffic-inline-row">
                         {nodeFilter !== "all" && (
                           <button
@@ -4346,9 +6169,11 @@ export function AdminTrafficPanel({
                                     ex.exitKey.toLowerCase();
                                   const isEditingExitNote =
                                     editingExitNoteKey === ex.exitKey;
-                                  const isIdle = ex.primaryAccounts.length === 0;
+                                  const primaryMounts = ex.primaryAccounts.filter((account) => account.nodeCodes.includes(grp.nodeCode));
+                                  const standbyMounts = ex.backupAccounts.filter((account) => account.nodeCodes.includes(grp.nodeCode));
+                                  const hasLocalPrimary = primaryMounts.length > 0;
                                   const isSharedPrimary =
-                                    ex.primaryAccounts.length >= 2;
+                                    primaryMounts.length >= 2;
                                   return (
                                     <div
                                       key={`${grp.groupKey}:${ex.exitKey}`}
@@ -4367,21 +6192,12 @@ export function AdminTrafficPanel({
                                         </strong>
                                         <span
                                           className={`dash-tag ${
-                                            isIdle
-                                              ? "is-handled"
-                                              : isSharedPrimary
-                                                ? "is-warn"
-                                                : "is-accent"
+                                            isSharedPrimary ? "is-warn" : hasLocalPrimary ? "is-accent" : ""
                                           }`}
                                         >
-                                          {isIdle
-                                            ? copy.accountCard.exitIdleBadge
-                                            : isSharedPrimary
-                                              ? copy.accountCard
-                                                  .exitPrimarySharedWarn
-                                              : copy.accountCard.exitPrimarySummary(
-                                                  ex.primaryAccounts.length,
-                                                )}
+                                          {isSharedPrimary
+                                            ? copy.accountCard.exitPrimarySharedWarn
+                                            : localExitBadge(primaryMounts.length, standbyMounts.length)}
                                         </span>
                                       </div>
                                       <dl className="dash-traffic-kv-rows">
@@ -4415,39 +6231,39 @@ export function AdminTrafficPanel({
                                         </dd>
                                       </dl>
                                       <div className="dash-traffic-exit-mounts">
-                                        {ex.primaryAccounts.length === 0 &&
-                                        ex.backupAccounts.length === 0 ? (
+                                        {primaryMounts.length === 0 &&
+                                        standbyMounts.length === 0 ? (
                                           <span className="dash-traffic-exit-mount-idle">
                                             {copy.accountCard.exitIdleMountHint}
                                           </span>
                                         ) : (
                                           <>
-                                            {ex.primaryAccounts.length > 0 && (
+                                            {primaryMounts.length > 0 && (
                                               <div
                                                 className="dash-traffic-exit-mount-line"
-                                                title={ex.primaryAccounts
+                                                title={primaryMounts
                                                   .map((m) => m.displayName)
                                                   .join(listSep)}
                                               >
                                                 <strong>
                                                   {`${copy.accountCard.exitPrimaryShort}: `}
                                                 </strong>
-                                                {ex.primaryAccounts
+                                                {primaryMounts
                                                   .map((m) => m.displayName)
                                                   .join(listSep)}
                                               </div>
                                             )}
-                                            {ex.backupAccounts.length > 0 && (
+                                            {standbyMounts.length > 0 && (
                                               <div
                                                 className="dash-traffic-exit-mount-line"
-                                                title={ex.backupAccounts
+                                                title={standbyMounts
                                                   .map((m) => m.displayName)
                                                   .join(listSep)}
                                               >
                                                 <strong>
                                                   {`${copy.accountCard.exitBackupShort}: `}
                                                 </strong>
-                                                {ex.backupAccounts
+                                                {standbyMounts
                                                   .map((m) => m.displayName)
                                                   .join(listSep)}
                                               </div>
@@ -4458,8 +6274,8 @@ export function AdminTrafficPanel({
                                       <div className="dash-traffic-exit-card-meta">
                                         <span>
                                           {copy.accountCard.exitCountCompact(
-                                            ex.primaryAccounts.length,
-                                            ex.backupAccounts.length,
+                                            primaryMounts.length,
+                                            standbyMounts.length,
                                           )}
                                         </span>
                                         <button
@@ -4581,7 +6397,7 @@ export function AdminTrafficPanel({
                         </>
                       );
                     })()}
-                  </div>
+                  </details>
                 );
               })()}
 
@@ -5045,17 +6861,9 @@ export function AdminTrafficPanel({
                                         <option
                                           key={ex.exitKey}
                                           value={ex.exitKey}
+                                          disabled={nodeExitUpstreamExpired(ex.exitKey)}
                                         >
-                                          {ex.primaryAccountCount === 0
-                                            ? copy.provision.targetExitIdleOption(
-                                                formatExitPickerLabel(ex),
-                                              )
-                                            : copy.provision.targetExitUsedOption(
-                                                formatExitPickerLabel(ex),
-                                                ex.primaryAccountCount,
-                                                ex.primaryAccountNames.join(listSep),
-                                                ex.backupAccountCount,
-                                              )}
+                                          {nodeExitPickerText(ex)}
                                         </option>
                                       ),
                                     )}
@@ -5090,7 +6898,7 @@ export function AdminTrafficPanel({
                                     key={`${c.inboundId}:${c.clientEmail}`}
                                     value={c.clientEmail}
                                   >
-                                    {`:${c.inboundPort} · ${c.clientEmail}${c.comment ? ` (${c.comment})` : c.inboundRemark ? ` [${c.inboundRemark}]` : ""}${c.exitLabel ? ` ➔ ${c.exitLabel}` : ""} · 2X ${formatBytesGiB(c.currentUsed2xBytes)}`}
+                                    {`:${c.inboundPort} · ${c.clientEmail}${c.comment ? ` (${c.comment})` : c.inboundRemark ? ` [${c.inboundRemark}]` : ""}${c.exitLabel ? ` ➔ ${c.exitLabel}` : ""} · ${copy.console.billedSample} ${formatBytesGiB(c.currentUsed2xBytes)}`}
                                   </option>
                                 ))}
                               </select>
@@ -5134,6 +6942,9 @@ export function AdminTrafficPanel({
                           effectiveExitKey !== "__manual__" &&
                           selectedExitObj !== undefined
                         ) {
+                          if (!relayReady(overview?.nodes.find((node) => node.id === newLegNodeId))) {
+                            return <div className="dash-traffic-guard-box" role="status">{copy.console.guardedChange}</div>;
+                          }
                           return newAccountNodeOpts?.hasActiveStream ? (
                             <div className="dash-traffic-guard-box" role="status">
                               {copy.provision.port443AutoStreamingDeferNotice(
@@ -5331,6 +7142,9 @@ export function AdminTrafficPanel({
               ) : (
                 <div className="dash-admin-list">
                   {filteredAccounts.map((acct) => {
+                    const routerPhase = acct.routerDelivery?.phase;
+                    const billingUnstarted = acct.routerDelivery !== undefined && acct.routerDelivery.activatedAt === null;
+                    const unstartedLabel = lang.startsWith("zh") ? "计费未起算" : "Billing has not started";
                     const pctNumber =
                       acct.usageRatio === null
                         ? 0
@@ -5354,7 +7168,15 @@ export function AdminTrafficPanel({
                       acct.status === "disabled_quota" ||
                       acct.status === "disabled_expired" ||
                       acct.status === "disabled_manual";
-                    const createdSubUrl = generatedSubByAcct[acct.id];
+                    const eligibleMobile = !acct.enableConfirmationPending && !acct.disableConfirmationPending &&
+                      (acct.status === "active" || acct.status === "pending_offair_disable") &&
+                      acct.bindings.some((binding) => !binding.excludeFromSub && binding.remoteEnabled &&
+                        binding.routeStatus !== "blackhole_blocked" &&
+                        (binding.routeStatus !== "pending_idle_apply" || !!binding.exitGroupKey));
+                    const business = copy.console.scenario[adminBusinessScenario(acct.bindings, carrierEvidence)];
+                    const activity = activityById.get(acct.id) ?? "stale";
+                    const hasFault = acct.bindings.some((binding) => binding.routeStatus === "blackhole_blocked");
+                    const createdSubUrl = eligibleMobile ? generatedSubByAcct[acct.id] : undefined;
                     const acctTopo = summarizeAccountTopology(acct);
                     const compactRoute = summarizeCompactRouteLine(acct);
                     const hasOpenAcctPanel =
@@ -5408,7 +7230,7 @@ export function AdminTrafficPanel({
                     const uniqueSubIds = Array.from(
                       new Set(
                         acct.bindings
-                          .map((b) => b.subId.trim())
+                          .map((b) => b.subId?.trim() ?? "")
                           .filter((s) => s !== ""),
                       ),
                     );
@@ -5483,6 +7305,7 @@ export function AdminTrafficPanel({
                     return (
                       <article
                         key={acct.id}
+                        id={`dash-traffic-accounts-${acct.id}`}
                         className={`dash-service dash-traffic-card ${
                           isAcctExpanded ? "is-expanded" : "is-collapsed"
                         }`}
@@ -5502,6 +7325,12 @@ export function AdminTrafficPanel({
                               <strong title={acct.displayName}>
                                 {acct.displayName}
                               </strong>
+                              {acct.routerActivation && (
+                                <small className="dash-usvc-meta">
+                                  {acct.routerActivation.status === "confirmed"
+                                    ? copy.oneClick.routerConfirmed : copy.oneClick.routerDevicePending}
+                                </small>
+                              )}
                               <button
                                 type="button"
                                 className={`dash-traffic-rename-trigger ${
@@ -5521,6 +7350,7 @@ export function AdminTrafficPanel({
                                 {copy.accountCard.quickRenameBtn}
                               </button>
                             </div>
+                            <small>{business}</small>
                             {sublineParts.length > 0 && (
                               <small title={sublineParts.join(" · ")}>
                                 {sublineParts.join(" · ")}
@@ -5583,6 +7413,11 @@ export function AdminTrafficPanel({
                           </div>
 
                           <div className="dash-traffic-col-quota">
+                            {billingUnstarted ? <>
+                              <strong>{lang.startsWith("zh") ? "计划配额" : "Planned quota"} · {acct.totalQuotaBytes === 0
+                                ? copy.console.unlimited : formatBytesGiB(acct.totalQuotaBytes)}</strong>
+                              <small className="dash-traffic-col-expiry">{unstartedLabel}</small>
+                            </> : <>
                             <div className="dash-traffic-col-quota-top">
                               <strong>
                                 {acct.totalQuotaBytes > 0
@@ -5618,45 +7453,43 @@ export function AdminTrafficPanel({
                             <small
                               className={`dash-traffic-col-expiry ${expiryMeta.tone}`}
                             >
+                              {copy.console.billedRemaining} {acct.totalQuotaBytes === 0 ? copy.console.unlimited :
+                                formatBytesGiB(Math.max(0, acct.totalQuotaBytes - acct.cycleUsed2xBytes))} ·
                               {expiryMeta.text}
                               {acct.extraQuotaBytes > 0
                                 ? ` · +${formatBytesGiB(acct.extraQuotaBytes)}`
                                 : ""}
                             </small>
+                            </>}
                           </div>
 
                           <div
                             className="dash-traffic-col-actions"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {acct.isCurrentlyStreaming ? (
-                              <span className="dash-tag is-live-pulse">
-                                {copy.accountCard.liveStreamingBadge}
+                            {routerPhase !== undefined && routerPhase !== "active"
+                              ? <span className="dash-tag is-warn">{routerDeliveryPhaseLabel(routerPhase,lang.startsWith("zh"))}</span> :
+                              acct.enableConfirmationPending ? <span className="dash-tag is-warn">{copy.console.enablePending}</span> :
+                              acct.disableConfirmationPending ? <span className="dash-tag is-warn">{copy.console.shutdownPending}</span> :
+                              hasFault ? <span className="dash-tag is-warn">{copy.console.blockedRoute}</span> :
+                              acct.status !== "active" ? <span className="dash-tag is-warn">{copy.statuses[acct.status] ?? acct.status}</span> :
+                              acct.linkedDeliveryStatus === "pending_open" ? <span className="dash-tag is-warn">{copy.accountCard.deliveryPendingBadge}</span> :
+                              activity === "stale" ? <span className="dash-tag is-warn">{copy.console.snapshotStale}</span> :
+                              <span className="dash-tag is-handled">{copy.statuses.active}</span>}
+                            {activity === "streaming" || activity === "grace" ? (
+                              <span className={`dash-tag ${activity === "streaming" ? "is-live-pulse" : "is-warn"}`}>
+                                {activityLabel(activity)}
                               </span>
-                            ) : acct.status !== "active" ? (
-                              <span
-                                className={`dash-tag ${
-                                  acct.status === "pending_offair_disable"
-                                    ? "is-warn"
-                                    : ""
-                                }`}
-                              >
-                                {copy.statuses[acct.status] ?? acct.status}
-                              </span>
-                            ) : acct.linkedDeliveryStatus === "pending_open" ? (
-                              <span className="dash-tag is-warn">
-                                {copy.accountCard.deliveryPendingBadge}
-                              </span>
-                            ) : (
-                              <span className="dash-tag is-handled">
-                                {copy.statuses.active}
-                              </span>
+                            ) : null}
+                            <span className="dash-tag">{enforcementLabel(acct)}</span>
+                            {routerPhase === undefined && acct.enableRetryMode === "manual" && (
+                              <button type="button" className="dash-traffic-row-btn" disabled={isBusy}
+                                onClick={() => void handleAccountQuickAction(acct.id, () =>
+                                  setAdminTrafficAccountEnable(csrfToken!, acct.id, true), undefined, true)}>
+                                {copy.console.retryEnable}
+                              </button>
                             )}
-                            {acct.autoEnforce && (
-                              <span className="dash-tag is-accent">
-                                {copy.accountCard.autoEnforceOnBadge}
-                              </span>
-                            )}
+                            {eligibleMobile && (
                             <button
                               type="button"
                               className="dash-traffic-row-btn"
@@ -5669,6 +7502,7 @@ export function AdminTrafficPanel({
                                 ? copy.accountCard.copied
                                 : copy.accountCard.copySubShortBtn}
                             </button>
+                            )}
                             <button
                               type="button"
                               className={`dash-traffic-row-btn ${
@@ -5817,6 +7651,54 @@ export function AdminTrafficPanel({
 
                         {isAcctExpanded && (
                           <div className="dash-traffic-acct-body">
+                            {acct.routerDelivery && (
+                              <RouterDeliveryControls accountId={acct.id} delivery={acct.routerDelivery} csrfToken={csrfToken}
+                                available={overview?.routerOnboardingAvailable === true} chinese={lang.startsWith("zh")}
+                                canExecute={overview?.routerOnboardingCanExecute === true}
+                                noRemoteWrites={noRemoteWrites}
+                                xr30DeviceInventory={overview?.xr30DeviceInventory ?? []}
+                                feishuAppPool={overview?.feishuAppPool ?? []}
+                                oneTimeClaimCommand={stage2ClaimCmdByAcct[acct.id] ?? null}
+                                onOneTimeClaimCommand={(cmd) => {
+                                  setStage2ClaimCmdByAcct((prev) => ({ ...prev, [acct.id]: cmd }));
+                                }}
+                                onPoolsUpdated={(pools) => {
+                                  setOverview((prev) => (prev ? { ...prev, ...pools } : prev));
+                                }}
+                                onUpdated={(delivery) => updateRouterDelivery(acct.id,delivery)} />
+                            )}
+                            {acct.bindings.length > 0 && (
+                              <ul className="dash-traffic-console-bindings">
+                                {acct.bindings.map((binding) => {
+                                  const node = overview?.nodes.find((item) => item.id === binding.nodeId);
+                                  const sampleFresh = isFreshTrafficBinding(binding, nodesById, evidenceNow);
+                                  const actual = sampleFresh && binding.currentUpKbps >= 300 && binding.routeStatus === "routed";
+                                  const enableState = acct.enableConfirmationPending
+                                    ? acct.pendingEnableLegs?.find((leg) => leg.bindingId === binding.id)?.state ?? "unconfirmed"
+                                    : null;
+                                  const disableState = acct.disableConfirmationPending
+                                    ? acct.pendingDisableLegs?.find((leg) => leg.bindingId === binding.id)?.state ?? "unconfirmed"
+                                    : null;
+                                  return (
+                                    <li key={binding.id}>
+                                      <strong>{binding.role === "backup" || binding.isBackupExit ? copy.console.backupUsage : copy.console.primaryUsage}</strong>
+                                      <span>{copy.console.configuredTarget} · {node?.label ?? binding.nodeCode} → {binding.desiredExitLabel ?? binding.exitLabel ?? copy.console.unconfirmed}</span>
+                                      <span>{actual ? `${copy.console.observedTraffic} · ${node?.label ?? binding.nodeCode} · ${copy.console.actualEgressNotProven}` : copy.console.unconfirmed}</span>
+                                      {enableState !== null && <small>{copy.console.enableLeg[enableState]}</small>}
+                                      {disableState !== null && <small>{copy.console.disableLeg[disableState]}</small>}
+                                      <small>{copy.console.rawUpDown} · {sampleFresh
+                                        ? `${formatBytesGiB(binding.lastRawUp)} / ${formatBytesGiB(binding.lastRawDown)}`
+                                        : copy.console.unconfirmed}</small>
+                                      {sampleFresh && <small>{copy.accountCard.legUsageSummary(
+                                        formatBytesGiB(binding.legUsed2xBytes), formatBytesGiB(binding.lastRawUp),
+                                        formatBytesGiB(binding.lastRawDown), binding.billingMultiplier,
+                                      )}</small>}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+
                             <div className="dash-traffic-expanded-meta">
                               <div className="dash-traffic-expanded-meta-text">
                                 <span>
@@ -5826,6 +7708,7 @@ export function AdminTrafficPanel({
                                     )}
                                   </code>
                                 </span>
+                                {billingUnstarted ? <span>{unstartedLabel}</span> : <>
                                 <span>
                                   {acct.cycleResetAt !== null && acct.cycleDays > 0
                                     ? copy.accountCard.cycleReset(
@@ -5842,12 +7725,22 @@ export function AdminTrafficPanel({
                                     ? `${copy.accountCard.effectiveExpiry(formatDateTime(acct.effectiveEndsAt, dateLocale))} (${copy.expirySources[acct.expirySource] ?? acct.expirySource})`
                                     : copy.accountCard.noExpiry}
                                 </span>
+                                </>}
                               </div>
                               <div className="dash-traffic-card-badges">
                                 {acct.linkedDeliveryStatus === "open" && (
                                   <span className="dash-tag is-handled">
                                     {copy.accountCard.deliveryOpenBadge}
                                   </span>
+                                )}
+                                {acct.hasUnattributedCycleUsage && (
+                                  <span className="dash-tag is-warn">{quarantinedUsageLabel(acct)}</span>
+                                )}
+                                {acct.enableConfirmationPending && (
+                                  <span className="dash-tag is-warn">{copy.console.enablePendingDetails}</span>
+                                )}
+                                {acct.disableConfirmationPending && (
+                                  <span className="dash-tag is-warn">{copy.console.uncertainDisable}</span>
                                 )}
                                 {acct.pendingRemoteQuotaSync && (
                                   <span className="dash-tag is-warn">
@@ -5859,15 +7752,7 @@ export function AdminTrafficPanel({
                                     {copy.accountCard.liveProtectedBadge}
                                   </span>
                                 )}
-                                <span
-                                  className={`dash-tag ${
-                                    acct.autoEnforce ? "is-accent" : ""
-                                  }`}
-                                >
-                                  {acct.autoEnforce
-                                    ? copy.accountCard.autoEnforceOnBadge
-                                    : copy.accountCard.autoEnforceOffBadge}
-                                </span>
+                                <span className="dash-tag">{enforcementLabel(acct)}</span>
                               </div>
                             </div>
 
@@ -5893,7 +7778,7 @@ export function AdminTrafficPanel({
                                     acct.bindings.length,
                                   )}
                                 </small>
-                                <button
+                                {!billingUnstarted && <button
                                   type="button"
                                   className="dash-traffic-mini-btn"
                                   disabled={isBusy}
@@ -5906,7 +7791,7 @@ export function AdminTrafficPanel({
                                   {isAddingLeg
                                     ? copy.accountCard.closeAddLeg
                                     : copy.accountCard.addLegToggle}
-                                </button>
+                                </button>}
                               </div>
 
                               {acct.bindings.length === 0 ? (
@@ -5916,6 +7801,7 @@ export function AdminTrafficPanel({
                               ) : (
                                 <ul>
                                   {acct.bindings.map((leg) => {
+                                    const legSubId = leg.subId?.trim() ?? "";
                                     const fetchedLinks = legLinksByBinding[leg.id];
                                     const isEditingLegComment =
                                       editingCommentBindingId === leg.id;
@@ -6032,7 +7918,7 @@ export function AdminTrafficPanel({
                                                     .subExcludedWgTag
                                                 : copy.accountCard.subIncludedTag}
                                             </span>
-                                            {leg.subId.trim() !== "" && (
+                                            {legSubId !== "" && (
                                               <button
                                                 type="button"
                                                 className={`dash-traffic-subid-chip ${
@@ -6042,12 +7928,12 @@ export function AdminTrafficPanel({
                                                     : ""
                                                 }`}
                                                 title={copy.accountCard.subIdCopyHint(
-                                                  leg.subId.trim(),
+                                                  legSubId,
                                                 )}
                                                 onClick={() => {
                                                   void navigator.clipboard
                                                     ?.writeText(
-                                                      leg.subId.trim(),
+                                                      legSubId,
                                                     )
                                                     .then(() =>
                                                       setCopiedSubIdBindingId(
@@ -6059,10 +7945,10 @@ export function AdminTrafficPanel({
                                               >
                                                 {copiedSubIdBindingId === leg.id
                                                   ? copy.accountCard.subIdCopiedTag(
-                                                      leg.subId.trim(),
+                                                      legSubId,
                                                     )
                                                   : copy.accountCard.subIdTag(
-                                                      leg.subId.trim(),
+                                                      legSubId,
                                                     )}
                                               </button>
                                             )}
@@ -6093,9 +7979,10 @@ export function AdminTrafficPanel({
                                                 ),
                                                 formatBytesGiB(leg.lastRawUp),
                                                 formatBytesGiB(leg.lastRawDown),
+                                                leg.billingMultiplier,
                                               )} · ↑ ${leg.currentUpKbps} / ↓ ${leg.currentDownKbps} kbps`}
                                             >
-                                              {`2X ${formatBytesGiB(leg.legUsed2xBytes)}`}
+                                              {`${leg.billingMultiplier}× ${formatBytesGiB(leg.legUsed2xBytes)}`}
                                               {hasActiveSpeed
                                                 ? ` · ↑${leg.currentUpKbps} / ↓${leg.currentDownKbps} kbps`
                                                 : ""}
@@ -6180,7 +8067,8 @@ export function AdminTrafficPanel({
                                                     }
                                                   </button>
                                                 )}
-                                              <button
+                                              {eligibleMobile && !leg.excludeFromSub && leg.remoteEnabled && leg.routeStatus !== "blackhole_blocked" && (
+<button
                                                 type="button"
                                                 className="dash-traffic-mini-btn"
                                                 disabled={isBusy}
@@ -6195,6 +8083,7 @@ export function AdminTrafficPanel({
                                                   ? copy.accountCard.copied
                                                   : copy.accountCard.copyLegLink}
                                               </button>
+)}
                                               <button
                                                 type="button"
                                                 className={`dash-traffic-mini-btn ${
@@ -6657,19 +8546,9 @@ export function AdminTrafficPanel({
                                               <option
                                                 key={ex.exitKey}
                                                 value={ex.exitKey}
+                                                disabled={nodeExitUpstreamExpired(ex.exitKey)}
                                               >
-                                                {ex.primaryAccountCount === 0
-                                                  ? copy.provision.targetExitIdleOption(
-                                                      formatExitPickerLabel(ex),
-                                                    )
-                                                  : copy.provision.targetExitUsedOption(
-                                                      formatExitPickerLabel(ex),
-                                                      ex.primaryAccountCount,
-                                                      ex.primaryAccountNames.join(
-                                                        listSep,
-                                                      ),
-                                                      ex.backupAccountCount,
-                                                    )}
+                                                {nodeExitPickerText(ex)}
                                               </option>
                                             ))}
                                           </select>
@@ -6750,7 +8629,8 @@ export function AdminTrafficPanel({
                                               className="dash-traffic-mini-btn"
                                               disabled={
                                                 isBusy ||
-                                                switchPortTargetExitId <= 0
+                                                switchPortTargetExitId <= 0 ||
+                                                !relayReady(overview?.nodes.find((node) => node.id === leg.nodeId))
                                               }
                                               onClick={() =>
                                                 void handleSwitchNon443PortExit(
@@ -7108,19 +8988,9 @@ export function AdminTrafficPanel({
                                             <option
                                               key={ex.exitKey}
                                               value={ex.exitKey}
+                                              disabled={nodeExitUpstreamExpired(ex.exitKey)}
                                             >
-                                              {ex.primaryAccountCount === 0
-                                                ? copy.provision.targetExitIdleOption(
-                                                    formatExitPickerLabel(ex),
-                                                  )
-                                                : copy.provision.targetExitUsedOption(
-                                                    formatExitPickerLabel(ex),
-                                                    ex.primaryAccountCount,
-                                                    ex.primaryAccountNames.join(
-                                                      listSep,
-                                                    ),
-                                                    ex.backupAccountCount,
-                                                  )}
+                                              {nodeExitPickerText(ex)}
                                             </option>
                                           ))}
                                           <option value="__manual__">
@@ -7155,7 +9025,7 @@ export function AdminTrafficPanel({
                                           key={`${c.inboundId}:${c.clientEmail}`}
                                           value={c.clientEmail}
                                         >
-                                          {`:${c.inboundPort} · ${c.clientEmail}${c.comment ? ` (${c.comment})` : c.inboundRemark ? ` [${c.inboundRemark}]` : ""}${c.exitLabel ? ` ➔ ${c.exitLabel}` : ""} · 2X ${formatBytesGiB(c.currentUsed2xBytes)}`}
+                                          {`:${c.inboundPort} · ${c.clientEmail}${c.comment ? ` (${c.comment})` : c.inboundRemark ? ` [${c.inboundRemark}]` : ""}${c.exitLabel ? ` ➔ ${c.exitLabel}` : ""} · ${copy.console.billedSample} ${formatBytesGiB(c.currentUsed2xBytes)}`}
                                         </option>
                                       ))}
                                     </select>
@@ -7198,6 +9068,9 @@ export function AdminTrafficPanel({
                                     effectiveExitKey !== "__manual__" &&
                                     selectedExitObj !== undefined
                                   ) {
+                                    if (!relayReady(overview?.nodes.find((node) => node.id === addLegNodeId))) {
+                                      return <div className="dash-traffic-guard-box" role="status">{copy.console.guardedChange}</div>;
+                                    }
                                     return addLegNodeOpts?.hasActiveStream ? (
                                       <div
                                         className="dash-traffic-guard-box"
@@ -7301,6 +9174,7 @@ export function AdminTrafficPanel({
 
                           <div className="dash-traffic-actions-bar is-clean">
                             <div className="dash-traffic-actions-group">
+                              {!billingUnstarted && <>
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -7319,7 +9193,9 @@ export function AdminTrafficPanel({
                               >
                                 {copy.accountCard.extendToggleBtn}
                               </button>
-                              <button
+                              </>}
+                              {eligibleMobile && (
+<button
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => {
@@ -7348,7 +9224,8 @@ export function AdminTrafficPanel({
                               >
                                 {copy.accountCard.deliverToBuyerBtn}
                               </button>
-                              <button
+)}
+                              {!billingUnstarted && <button
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() =>
@@ -7360,8 +9237,8 @@ export function AdminTrafficPanel({
                                 {isEditing
                                   ? copy.accountCard.closeEdit
                                   : copy.accountCard.editToggle}
-                              </button>
-                              {isDisabledStatus && (
+                              </button>}
+                              {routerPhase === undefined && isDisabledStatus && !acct.enableConfirmationPending && (
                                 <button
                                   type="button"
                                   disabled={isBusy}
@@ -7383,7 +9260,7 @@ export function AdminTrafficPanel({
                             <div className="dash-traffic-actions-group">
                               {showMoreAcctActions && (
                                 <>
-                                  {acct.hasAggregatedSubToken && (
+                                  {eligibleMobile && acct.hasAggregatedSubToken && (
                                     <button
                                       type="button"
                                       disabled={isBusy}
@@ -7397,7 +9274,7 @@ export function AdminTrafficPanel({
                                       {copy.accountCard.rotateSubUrlBtn}
                                     </button>
                                   )}
-                                  <button
+                                  {!billingUnstarted && <button
                                     type="button"
                                     disabled={isBusy}
                                     onClick={() =>
@@ -7408,8 +9285,8 @@ export function AdminTrafficPanel({
                                     }
                                   >
                                     {copy.accountCard.resetCycle}
-                                  </button>
-                                  {!isDisabledStatus && (
+                                  </button>}
+                                  {routerPhase === undefined && !isDisabledStatus && (
                                     <button
                                       type="button"
                                       className="is-danger-outline"
@@ -7653,7 +9530,7 @@ export function AdminTrafficPanel({
                         {activeDrawer === "confirm_reset" && (
                           <div className="dash-traffic-danger-box" role="alert">
                             <p>{copy.accountCard.resetCycleConfirmPrompt}</p>
-                            {acct.isCurrentlyStreaming && (
+                            {activity === "streaming" && (
                               <p>
                                 <strong>
                                   {copy.accountCard.resetCycleStreamingWarn}
@@ -7690,7 +9567,7 @@ export function AdminTrafficPanel({
                         {activeDrawer === "confirm_disable" && (
                           <div className="dash-traffic-danger-box" role="alert">
                             <p>{copy.accountCard.hotDisableConfirmPrompt}</p>
-                            {acct.isCurrentlyStreaming && (
+                            {activity === "streaming" && (
                               <p>
                                 <strong>
                                   {copy.accountCard.hotDisableStreamingWarn}
@@ -7709,6 +9586,8 @@ export function AdminTrafficPanel({
                                       acct.id,
                                       false,
                                     ),
+                                    undefined,
+                                    true,
                                   )
                                 }
                               >
@@ -7725,7 +9604,7 @@ export function AdminTrafficPanel({
                           </div>
                         )}
 
-                        {activeDrawer === "confirm_rotate_sub" && (
+                        {eligibleMobile && activeDrawer === "confirm_rotate_sub" && (
                           <div className="dash-traffic-danger-box" role="alert">
                             <p>{copy.accountCard.rotateSubConfirmPrompt}</p>
                             <div className="dash-traffic-inline-row">
@@ -7750,7 +9629,7 @@ export function AdminTrafficPanel({
                           </div>
                         )}
 
-                        {activeDrawer === "deliver" && (
+                        {eligibleMobile && activeDrawer === "deliver" && (
                           <div className="dash-traffic-deliver-box">
                             <strong>{copy.accountCard.deliverDrawerTitle}</strong>
                             <p
@@ -8280,7 +10159,7 @@ export function AdminTrafficPanel({
                   <button
                     type="button"
                     className="dash-traffic-btn-secondary"
-                    disabled={resPoolExtracting || csrfToken === null}
+                    disabled={resPoolExtracting || csrfToken === null || noRemoteWrites}
                     onClick={() => void handleExtractResidentialPool()}
                   >
                     {resPoolExtracting
@@ -8293,6 +10172,7 @@ export function AdminTrafficPanel({
                     disabled={
                       resPoolProbing ||
                       csrfToken === null ||
+                      noRemoteWrites ||
                       poolProxyExits.length === 0
                     }
                     onClick={() => void handleProbeResidentialPool()}
@@ -8307,6 +10187,7 @@ export function AdminTrafficPanel({
                     disabled={
                       resPoolInspectingIp ||
                       csrfToken === null ||
+                      noRemoteWrites ||
                       residentialPool.exits.length === 0
                     }
                     onClick={() =>
@@ -8323,6 +10204,30 @@ export function AdminTrafficPanel({
                     type="button"
                     className="dash-traffic-btn-secondary"
                     onClick={() => {
+                      setShowFleetImportDrawer((v) => !v);
+                      setShowFleetReceiptsDrawer(false);
+                    }}
+                  >
+                    {showFleetImportDrawer
+                      ? copy.fleet.closeImportInventoryBtn
+                      : copy.fleet.openImportInventoryBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    onClick={() => {
+                      setShowFleetReceiptsDrawer((v) => !v);
+                      setShowFleetImportDrawer(false);
+                    }}
+                  >
+                    {showFleetReceiptsDrawer
+                      ? copy.fleet.closeImportReceiptsBtn
+                      : copy.fleet.openImportReceiptsBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    onClick={() => {
                       setShowResInitDrawer((v) => !v);
                       setShowResImportDrawer(false);
                     }}
@@ -8333,10 +10238,23 @@ export function AdminTrafficPanel({
                   </button>
                   <button
                     type="button"
+                    className="dash-primary-link"
+                    onClick={() =>
+                      showOneClickWizard
+                        ? setShowOneClickWizard(false)
+                        : openOneClickWizard()
+                    }
+                  >
+                    {showOneClickWizard
+                      ? copy.oneClick.closeBtn
+                      : copy.oneClick.openBtn}
+                  </button>
+                  <button
+                    type="button"
                     className={
                       showResImportDrawer
                         ? "dash-traffic-btn-secondary"
-                        : "dash-primary-link"
+                        : "dash-traffic-btn-secondary"
                     }
                     onClick={() => {
                       setShowResImportDrawer((v) => !v);
@@ -8349,6 +10267,220 @@ export function AdminTrafficPanel({
                   </button>
                 </div>
               </div>
+
+              {renderFleetImportForms()}
+
+              {fleetOverview && (
+                <div className="dash-traffic-form-card" style={{ marginBottom: 16 }}>
+                  <div className="dash-traffic-form-head">
+                    <div>
+                      <h3>
+                        {copy.fleet.residentialsHeading(
+                          fleetOverview.counts.residentialCount,
+                          fleetOverview.residentials.filter(
+                            (r) => r.blackBoxInstallation === "preinstalled_external",
+                          ).length,
+                        )}
+                      </h3>
+                      <p className="dash-usvc-meta" style={{ marginTop: 4 }}>
+                        {copy.fleet.jumpAuthorityHeading}
+                      </p>
+                      <div className="dash-respool-badges" style={{ marginTop: 6 }}>
+                        <span className="dash-respool-pill is-blue">{copy.fleet.passiveBadge}</span>
+                        <span className="dash-respool-pill">
+                          {copy.fleet.jumpPrimaryLabel(
+                            fleetOverview.jumpAuthoritySummary.primaryJumpLabel?.trim()
+                              ? fleetOverview.jumpAuthoritySummary.primaryJumpLabel
+                              : fleetOverview.jumpAuthoritySummary.primaryJumpId,
+                            noRemoteWrites
+                              ? null
+                              : fleetOverview.jumpAuthoritySummary.primaryReachable,
+                          )}
+                        </span>
+                        <span className="dash-respool-pill">
+                          {copy.fleet.jumpBackupLabel(
+                            fleetOverview.jumpAuthoritySummary.backupJumpLabel?.trim()
+                              ? fleetOverview.jumpAuthoritySummary.backupJumpLabel
+                              : fleetOverview.jumpAuthoritySummary.backupJumpId,
+                            noRemoteWrites
+                              ? null
+                              : fleetOverview.jumpAuthoritySummary.backupReachable,
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  {fleetOverview.residentials.length === 0 ? (
+                    <p className="dash-usvc-meta">{copy.fleet.emptyInventory}</p>
+                  ) : (
+                    <div className="dash-respool-exit-grid">
+                      {fleetOverview.residentials.map((role) => {
+                        const jumpTone =
+                          role.managementJump.status === "blocked"
+                            ? "is-danger"
+                            : role.managementJump.status === "backup_jump_verified"
+                              ? "is-warn"
+                              : "is-ok";
+                        const recTone =
+                          role.recorderState === "running"
+                            ? "is-ok"
+                            : role.recorderState === "unknown"
+                              ? "is-warn"
+                              : "is-danger";
+                        return (
+                          <article
+                            key={role.roleId}
+                            id={`dash-fleet-role-${role.roleId}`}
+                            className={`dash-respool-exit-card ${
+                              role.managementJump.status === "blocked" ? "is-down" : ""
+                            }`}
+                          >
+                            <div className="dash-respool-exit-top">
+                              <strong>
+                                <code>{role.roleId}</code> · {role.label}
+                              </strong>
+                              <span className="dash-respool-pill is-blue">
+                                {role.authoritativeRegion ?? copy.fleet.unknownRegionLabel}
+                              </span>
+                            </div>
+                            <div className="dash-respool-badges">
+                              <span className={`dash-respool-pill ${jumpTone}`}>
+                                {copy.fleet.jumpStatus[role.managementJump.status] ??
+                                  role.managementJump.status}
+                                {role.managementJump.jumpId ? ` (${role.managementJump.jumpId})` : ""}
+                              </span>
+                              <span className="dash-respool-pill">
+                                {role.blackBoxInstallation === "preinstalled_external"
+                                  ? copy.fleet.blackBoxPreinstalledBadge
+                                  : copy.fleet.blackBoxUnrecordedBadge}
+                              </span>
+                              {role.sharedAddressGroup && (
+                                <span className="dash-respool-pill is-warn">
+                                  {copy.fleet.sharedEndpointBadge(
+                                    role.sharedAddressPeerCount,
+                                    role.sharedAddressRoleIds.join(listSep),
+                                  )}
+                                </span>
+                              )}
+                              {role.capacity.status === "low_headroom" && (
+                                <span className="dash-respool-pill is-danger">
+                                  {copy.fleet.capacityLowHeadroomTag}
+                                </span>
+                              )}
+                            </div>
+                            <dl className="dash-respool-kv">
+                              <dt>{copy.residentialPool.connectAddrLabel}</dt>
+                              <dd>
+                                <code>
+                                  {copy.fleet.endpointMeta(
+                                    role.endpointGroupId,
+                                    role.managementEndpointId,
+                                    role.managementPortLabel,
+                                  )}
+                                </code>
+                              </dd>
+                              <dt>{copy.fleet.recorderLabel}</dt>
+                              <dd>
+                                <span className={`dash-respool-pill ${recTone}`}>
+                                  {copy.fleet.recorderState[role.recorderState] ??
+                                    copy.fleet.unknownValue}
+                                </span>
+                              </dd>
+                              {role.historicalRecorderEvidence && (
+                                <>
+                                  <dt>{copy.fleet.historicalRecorderLabel}</dt>
+                                  <dd>
+                                    <span className="dash-usvc-meta">
+                                      {copy.fleet.historicalRecorderSummary(
+                                        role.historicalRecorderEvidence.recorderState === "unknown"
+                                          ? copy.fleet.historicalRuntimeUnknown
+                                          : copy.fleet.recorderState[
+                                              role.historicalRecorderEvidence.recorderState
+                                            ] ?? copy.fleet.historicalRuntimeUnknown,
+                                        formatDateTime(
+                                          role.historicalRecorderEvidence.checkedAt,
+                                          dateLocale,
+                                        ),
+                                        role.historicalRecorderEvidence.provenance,
+                                        role.historicalRecorderEvidence.startupVerified,
+                                      )}
+                                    </span>
+                                  </dd>
+                                </>
+                              )}
+                              {role.historicalManagementEvidence && (
+                                <>
+                                  <dt>{copy.fleet.historicalManagementLabel}</dt>
+                                  <dd>
+                                    <span className="dash-usvc-meta">
+                                      {copy.fleet.historicalManagementMeta(
+                                        copy.fleet.historicalManagementStatus[
+                                          role.historicalManagementEvidence.status
+                                        ] ?? role.historicalManagementEvidence.status,
+                                        [
+                                          role.historicalManagementEvidence.primaryJumpKeyVerified === true
+                                            ? copy.fleet.historicalManagementFlagPrimaryKey
+                                            : null,
+                                          role.historicalManagementEvidence.backupJumpKeyVerified === true
+                                            ? copy.fleet.historicalManagementFlagBackupKey
+                                            : null,
+                                          role.historicalManagementEvidence.persisted === true
+                                            ? copy.fleet.historicalManagementFlagPersisted
+                                            : null,
+                                          role.historicalManagementEvidence.existingRecorderUnchanged === true
+                                            ? copy.fleet.historicalManagementFlagRecorderUnchanged
+                                            : null,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" · "),
+                                        formatDateTime(
+                                          role.historicalManagementEvidence.checkedAt,
+                                          dateLocale,
+                                        ),
+                                        role.historicalManagementEvidence.provenance,
+                                      )}
+                                    </span>
+                                  </dd>
+                                </>
+                              )}
+                              <dt>{copy.fleet.capacityLabel}</dt>
+                              <dd>
+                                {formatFleetCapacitySummary(
+                                  role.capacity,
+                                  copy.fleet.unknownValue,
+                                )}
+                              </dd>
+                              <dt>{copy.fleet.customerUsageLabel}</dt>
+                              <dd>
+                                {formatFleetCustomerAggregateSummary(
+                                  role.customerAggregate,
+                                  copy.fleet.unknownValue,
+                                  copy.fleet.customerUsageFmt,
+                                )}
+                              </dd>
+                              <dt>{copy.fleet.liveProtectionLabel}</dt>
+                              <dd>
+                                {copy.fleet.liveProtectionState[role.liveProtectionState] ??
+                                  copy.fleet.unknownValue}
+                              </dd>
+                              {role.managementJump.whitelistEntryId && (
+                                <>
+                                  <dt>{copy.fleet.jumpStatusLabel}</dt>
+                                  <dd>
+                                    <code>
+                                      {`${role.managementJump.whitelistSourceId ?? "—"} / ${role.managementJump.whitelistEntryId}`}
+                                    </code>
+                                  </dd>
+                                </>
+                              )}
+                            </dl>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="dash-stat-grid dash-traffic-kpis">
                 <button
@@ -8548,6 +10680,55 @@ export function AdminTrafficPanel({
                         max={65535}
                         value={initEndPort}
                         onChange={(e) => setInitEndPort(e.target.value)}
+                      />
+                    </label>
+                    <label
+                      className="dash-traffic-field dash-traffic-span-6"
+                      style={{ marginTop: 4 }}
+                    >
+                      <span
+                        className="dash-traffic-inline-row"
+                        style={{ cursor: "pointer" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={initEnableWg}
+                          onChange={(e) => setInitEnableWg(e.target.checked)}
+                        />
+                        <span>{copy.residentialPool.initEnableWgLabel}</span>
+                      </span>
+                    </label>
+                    <label
+                      className="dash-traffic-field dash-traffic-span-6"
+                      style={{ marginTop: 4 }}
+                    >
+                      <span
+                        className="dash-traffic-inline-row"
+                        style={{ cursor: "pointer" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={initAutoWhitelist}
+                          onChange={(e) =>
+                            setInitAutoWhitelist(e.target.checked)
+                          }
+                        />
+                        <span>
+                          {copy.residentialPool.initAutoWhitelistLabel}
+                        </span>
+                      </span>
+                    </label>
+                    <label className="dash-traffic-field dash-traffic-span-12">
+                      <span className="dash-traffic-field-label">
+                        {copy.residentialPool.initCustomWhitelistLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={initCustomWhitelist}
+                        placeholder={
+                          copy.residentialPool.initCustomWhitelistPlaceholder
+                        }
+                        onChange={(e) => setInitCustomWhitelist(e.target.value)}
                       />
                     </label>
                   </div>
@@ -8782,6 +10963,46 @@ export function AdminTrafficPanel({
                 </div>
               </div>
 
+              <div className="dash-traffic-console-metrics">
+                {filteredPoolGroups.map((group) => (
+                  <article key={group.key} id={`dash-traffic-residentialPool-${group.exits[0]!.id}`}>
+                    <strong>{group.verifiedIp ? `${copy.console.egressGroups} · ${group.verifiedIp}` :
+                      `${group.exits[0]!.label} · ${copy.console.unconfirmed}`}</strong>
+                    <p>{copy.console.primaryUsage} {group.accountsPrimary} · {copy.console.backupUsage} {group.accountsStandby} · {
+                      group.availability === "free" ? copy.console.free : group.availability === "occupied"
+                        ? copy.console.notFree : copy.console.cannotTellFree
+                    }</p>
+                    <details className="dash-traffic-console-advanced">
+                      <summary>{copy.console.protocolsAndActions}</summary>
+                      {group.exits.map((exit) => (
+                        <div key={exit.id}>
+                          <p>{exit.label} · {exit.protocol} · {exit.region ?? copy.console.unconfirmed} · {exit.isp ?? copy.console.unconfirmed}</p>
+                          <small>{exit.allocationMode === "exclusive" ? copy.residentialPool.allocExclusive : copy.residentialPool.allocShared}
+                            {exit.upstreamExpiresAt ? ` · ${formatDateTime(exit.upstreamExpiresAt, dateLocale)}` : ""}</small>
+                          <small>{copy.console.configuredTarget} {exit.connectHost}</small>
+                        </div>
+                      ))}
+                      {group.exits.some((exit) => exit.hostId !== null) && (
+                        <button type="button" className="dash-traffic-mini-btn" onClick={() => {
+                          setResPoolControlGroup(group.key);
+                          setResPoolControlsOpen(true);
+                          requestAnimationFrame(() => document.getElementById("dash-residential-pool-controls")?.scrollIntoView({ block: "start" }));
+                        }}>{copy.console.viewDetails}</button>
+                      )}
+                    </details>
+                  </article>
+                ))}
+              </div>
+              {filteredPoolGroups.length === 0 && <p className="dash-plan-empty">{copy.residentialPool.emptyPool}</p>}
+
+              <details id="dash-residential-pool-controls" className="dash-traffic-console-advanced"
+                open={resPoolControlsOpen} onToggle={(event) => setResPoolControlsOpen(event.currentTarget.open)}>
+                <summary>{copy.console.protocolsAndActions}</summary>
+                {resPoolControlGroup !== null && (
+                  <button type="button" className="dash-traffic-mini-btn" onClick={() => setResPoolControlGroup(null)}>
+                    {copy.residentialPool.filterAllStates}
+                  </button>
+                )}
               {filteredPoolHosts.length === 0 ? (
                 <p className="dash-plan-empty">
                   {copy.residentialPool.emptyPool}
@@ -8885,6 +11106,19 @@ export function AdminTrafficPanel({
                             </div>
                           </div>
 
+                          <div className="dash-traffic-inline-row" style={{ flexWrap: "wrap" }}>
+                          {host.sourceType === "managed_host" && (
+                            <button type="button" className="dash-traffic-mini-btn"
+                              disabled={upgradingHostSubmitting}
+                              onClick={() => {
+                                setUpgradingHostId(upgradingHostId === host.id ? null : host.id);
+                                setUpgradeBundleDraft("");
+                              }}>
+                              {upgradingHostId === host.id
+                                ? copy.residentialPool.closeUpgradeHostBtn
+                                : copy.residentialPool.upgradeHostBtn}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="dash-traffic-mini-btn"
@@ -8898,7 +11132,31 @@ export function AdminTrafficPanel({
                               ? copy.residentialPool.closeEditHostBtn
                               : copy.residentialPool.editHostBtn}
                           </button>
+                          </div>
                         </div>
+
+                        {host.sourceType === "managed_host" && upgradingHostId === host.id && (
+                          <form className="dash-traffic-leg-drawer"
+                            onSubmit={(e) => void handleUpgradeHostWithBundle(e, host.id)}>
+                            <label className="dash-traffic-field">
+                              <span className="dash-traffic-field-label">{copy.residentialPool.upgradeHostTitle}</span>
+                              <textarea rows={3} value={upgradeBundleDraft} required
+                                placeholder={copy.residentialPool.upgradeHostPlaceholder}
+                                onChange={(e) => setUpgradeBundleDraft(e.target.value)} />
+                            </label>
+                            <div className="dash-traffic-inline-row" style={{ flexWrap: "wrap" }}>
+                              <button type="submit" className="dash-traffic-mini-btn"
+                                disabled={upgradingHostSubmitting || upgradeBundleDraft.trim() === ""}>
+                                {upgradingHostSubmitting ? copy.residentialPool.upgradingHostBtn : copy.residentialPool.upgradeHostSubmitBtn}
+                              </button>
+                              <button type="button" className="dash-traffic-mini-btn"
+                                disabled={upgradingHostSubmitting}
+                                onClick={() => { setUpgradingHostId(null); setUpgradeBundleDraft(""); }}>
+                                {copy.residentialPool.closeUpgradeHostBtn}
+                              </button>
+                            </div>
+                          </form>
+                        )}
 
                         {isEditingHost && (
                           <form
@@ -9111,8 +11369,7 @@ export function AdminTrafficPanel({
                                             ? "is-polluted"
                                             : ""
                                         } ${
-                                          ex.isAssignable &&
-                                          ex.activePrimaryAccounts.length === 0
+                                          poolGroupByExitId.get(ex.id)?.availability === "free"
                                             ? "is-idle"
                                             : ""
                                         }`}
@@ -9121,8 +11378,18 @@ export function AdminTrafficPanel({
                                           <div className="dash-respool-exit-top">
                                             <strong>{ex.label}</strong>
                                             <span className="dash-traffic-speed">
-                                              {`2X ${formatBytesGiB(ex.monthlyUsed2xBytes)}`}
+                                              {`${copy.console.billedSample} ${formatBytesGiB(ex.monthlyUsed2xBytes)}`}
                                             </span>
+                                            {ex.exitClass === "proxy" && ex.protocol !== "wireguard" && ex.isAssignable && (
+                                              <button type="button" className="dash-traffic-mini-btn"
+                                                onClick={() => {
+                                                  openOneClickWizard(ex);
+                                                  setOneClickSkipPreProbe(false);
+                                                  setSubview("accounts");
+                                                }}>
+                                                {copy.oneClick.openBtn}
+                                              </button>
+                                            )}
                                           </div>
 
                                           <div
@@ -9303,11 +11570,8 @@ export function AdminTrafficPanel({
                                     <dd>
                                       {ex.activePrimaryAccounts.length === 0 &&
                                       ex.activeBackupAccounts.length === 0 ? (
-                                        <span style={{ color: "#10b981" }}>
-                                          {
-                                            copy.residentialPool
-                                              .noMountedCustomers
-                                          }
+                                        <span className="dash-usvc-meta">
+                                          {copy.residentialPool.noMountedCustomers}
                                         </span>
                                       ) : (
                                         <span className="dash-respool-chip-list">
@@ -9481,6 +11745,7 @@ export function AdminTrafficPanel({
                                             >
                                               <input
                                                 type="checkbox"
+                                                disabled={!checked && !relayReady(n)}
                                                 checked={checked}
                                                 onChange={(e) =>
                                                   setSyncSelectedNodeIds(
@@ -9506,7 +11771,8 @@ export function AdminTrafficPanel({
                                           className="dash-traffic-mini-btn"
                                           disabled={
                                             resPoolBusy ||
-                                            syncSelectedNodeIds.length === 0
+                                            syncSelectedNodeIds.length === 0 ||
+                                            syncSelectedNodeIds.some((id) => !relayReady(overview?.nodes.find((node) => node.id === id)))
                                           }
                                           onClick={() =>
                                             void handleSyncExitNodes(ex.id)
@@ -9884,29 +12150,193 @@ export function AdminTrafficPanel({
                   })}
                 </div>
               )}
+              </details>
             </div>
           )}
 
           {subview === "nodes" && (
             <div>
+              <p className="dash-usvc-meta">{copy.console.nodeServerUsageUnknown}</p>
+
               <div className="dash-traffic-nodes-topbar">
                 <p className="dash-usvc-lead">{copy.nodes.lead}</p>
-                {(overview?.nodes ?? []).length > 0 && (
+                <div className="dash-traffic-inline-row">
                   <button
                     type="button"
-                    className={
-                      showCreateNodeForm
-                        ? "dash-traffic-btn-secondary"
-                        : "dash-primary-link"
-                    }
-                    onClick={() => setShowCreateNodeForm((v) => !v)}
+                    className="dash-traffic-btn-secondary"
+                    onClick={() => {
+                      setShowFleetImportDrawer((v) => !v);
+                      setShowFleetReceiptsDrawer(false);
+                    }}
                   >
-                    {showCreateNodeForm
-                      ? copy.nodes.hideAddNodeBtn
-                      : copy.nodes.showAddNodeBtn}
+                    {showFleetImportDrawer
+                      ? copy.fleet.closeImportInventoryBtn
+                      : copy.fleet.openImportInventoryBtn}
                   </button>
-                )}
+                  <button
+                    type="button"
+                    className="dash-traffic-btn-secondary"
+                    onClick={() => {
+                      setShowFleetReceiptsDrawer((v) => !v);
+                      setShowFleetImportDrawer(false);
+                    }}
+                  >
+                    {showFleetReceiptsDrawer
+                      ? copy.fleet.closeImportReceiptsBtn
+                      : copy.fleet.openImportReceiptsBtn}
+                  </button>
+                  {(overview?.nodes ?? []).length > 0 && (
+                    <button
+                      type="button"
+                      className={
+                        showCreateNodeForm
+                          ? "dash-traffic-btn-secondary"
+                          : "dash-primary-link"
+                      }
+                      onClick={() => setShowCreateNodeForm((v) => !v)}
+                    >
+                      {showCreateNodeForm
+                        ? copy.nodes.hideAddNodeBtn
+                        : copy.nodes.showAddNodeBtn}
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {renderFleetImportForms()}
+
+              {fleetOverview && (
+                <div className="dash-traffic-form-card" style={{ marginBottom: 16 }}>
+                  <div className="dash-traffic-form-head">
+                    <div>
+                      <h3>
+                        {copy.fleet.relaysHeading(
+                          fleetOverview.counts.relayCount,
+                          fleetOverview.relays.filter(
+                            (r) => r.blackBoxInstallation === "preinstalled_external",
+                          ).length,
+                        )}
+                      </h3>
+                      <div className="dash-respool-badges" style={{ marginTop: 6 }}>
+                        <span className="dash-respool-pill is-blue">{copy.fleet.passiveBadge}</span>
+                      </div>
+                    </div>
+                  </div>
+                  {fleetOverview.relays.length === 0 ? (
+                    <p className="dash-usvc-meta">{copy.fleet.emptyInventory}</p>
+                  ) : (
+                    <div className="dash-respool-exit-grid">
+                      {fleetOverview.relays.map((role) => {
+                        const recTone =
+                          role.recorderState === "running"
+                            ? "is-ok"
+                            : role.recorderState === "unknown"
+                              ? "is-warn"
+                              : "is-danger";
+                        return (
+                          <article
+                            key={role.roleId}
+                            id={`dash-fleet-role-${role.roleId}`}
+                            className={`dash-respool-exit-card ${
+                              role.capacity.status === "low_headroom" ? "is-down" : ""
+                            }`}
+                          >
+                            <div className="dash-respool-exit-top">
+                              <strong>
+                                <code>{role.roleId}</code> · {role.label}
+                              </strong>
+                              {role.region && (
+                                <span className="dash-respool-pill is-blue">{role.region}</span>
+                              )}
+                            </div>
+                            <div className="dash-respool-badges">
+                              <span className="dash-respool-pill">
+                                {role.blackBoxInstallation === "preinstalled_external"
+                                  ? copy.fleet.blackBoxPreinstalledBadge
+                                  : copy.fleet.blackBoxUnrecordedBadge}
+                              </span>
+                              {role.sharedAddressGroup && (
+                                <span className="dash-respool-pill is-warn">
+                                  {copy.fleet.sharedEndpointBadge(
+                                    role.sharedAddressPeerCount,
+                                    role.sharedAddressRoleIds.join(listSep),
+                                  )}
+                                </span>
+                              )}
+                              {role.capacity.status === "low_headroom" && (
+                                <span className="dash-respool-pill is-danger">
+                                  {copy.fleet.capacityLowHeadroomTag}
+                                </span>
+                              )}
+                            </div>
+                            <dl className="dash-respool-kv">
+                              <dt>{copy.residentialPool.connectAddrLabel}</dt>
+                              <dd>
+                                <code>
+                                  {copy.fleet.endpointMeta(
+                                    role.endpointGroupId,
+                                    role.managementEndpointId,
+                                    role.managementPortLabel,
+                                  )}
+                                </code>
+                              </dd>
+                              <dt>{copy.fleet.recorderLabel}</dt>
+                              <dd>
+                                <span className={`dash-respool-pill ${recTone}`}>
+                                  {copy.fleet.recorderState[role.recorderState] ??
+                                    copy.fleet.unknownValue}
+                                </span>
+                              </dd>
+                              {role.historicalRecorderEvidence && (
+                                <>
+                                  <dt>{copy.fleet.historicalRecorderLabel}</dt>
+                                  <dd>
+                                    <span className="dash-usvc-meta">
+                                      {copy.fleet.historicalRecorderSummary(
+                                        role.historicalRecorderEvidence.recorderState === "unknown"
+                                          ? copy.fleet.historicalRuntimeUnknown
+                                          : copy.fleet.recorderState[
+                                              role.historicalRecorderEvidence.recorderState
+                                            ] ?? copy.fleet.historicalRuntimeUnknown,
+                                        formatDateTime(
+                                          role.historicalRecorderEvidence.checkedAt,
+                                          dateLocale,
+                                        ),
+                                        role.historicalRecorderEvidence.provenance,
+                                        role.historicalRecorderEvidence.startupVerified,
+                                      )}
+                                    </span>
+                                  </dd>
+                                </>
+                              )}
+                              <dt>{copy.fleet.capacityLabel}</dt>
+                              <dd>
+                                {formatFleetCapacitySummary(
+                                  role.capacity,
+                                  copy.fleet.unknownValue,
+                                )}
+                              </dd>
+                              <dt>{copy.fleet.customerUsageLabel}</dt>
+                              <dd>
+                                {formatFleetCustomerAggregateSummary(
+                                  role.customerAggregate,
+                                  copy.fleet.unknownValue,
+                                  copy.fleet.customerUsageFmt,
+                                )}
+                              </dd>
+                              <dt>{copy.fleet.liveProtectionLabel}</dt>
+                              <dd>
+                                {copy.fleet.liveProtectionState[role.liveProtectionState] ??
+                                  copy.fleet.unknownValue}
+                              </dd>
+                            </dl>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
               {(showCreateNodeForm || (overview?.nodes ?? []).length === 0) && (
                 <form
                   className="dash-traffic-form-card"
@@ -10059,51 +12489,45 @@ export function AdminTrafficPanel({
                     const isNodeRouteBusy = busyNodeRouteId === node.id;
                     const nodeExits = node.exitGroups ?? [];
                     const pendingCount = node.pendingRouteCount ?? 0;
+                    const evidenceFresh = isFreshRelayEvidence(node, evidenceNow);
+                    const idle = evidenceFresh && !node.hasActiveStream;
+                    const count = evidenceFresh ? wizardRelayOccupancy([node], accounts).get(node.id) : null;
+                    const liveHouseholds = accounts.filter((account) => account.bindings.some((binding) =>
+                      binding.nodeId === node.id && binding.remoteEnabled && binding.currentUpKbps >= 300 &&
+                      isFreshTrafficBinding(binding, nodesById, evidenceNow))).length;
+                    const protectedHouseholds = accounts.filter((account) => activityById.get(account.id) === "grace" &&
+                      account.bindings.some((binding) => binding.nodeId === node.id && binding.remoteEnabled)).length;
                     return (
-                      <div key={node.id} className="dash-plan-card">
+                      <div key={node.id} id={`dash-traffic-nodes-${node.id}`} className="dash-plan-card">
                         <div className="dash-plan-card-head">
                           <strong>
                             {node.label} (<code>{node.code}</code>)
                           </strong>
                           <div className="dash-traffic-card-badges">
-                            <span
-                              className={`dash-tag ${
-                                node.hasActiveStream ? "is-warn" : "is-handled"
-                              }`}
-                              title={
-                                node.hasActiveStream
-                                  ? copy.nodes.streamBusyBadge(
-                                      node.activeStreamSummary ?? "Live",
-                                    )
-                                  : copy.nodes.streamIdleBadge
-                              }
-                            >
-                              {node.hasActiveStream
-                                ? copy.nodes.streamBusyCompact
-                                : copy.nodes.streamIdleBadge}
+                            <span className={`dash-tag ${idle ? "is-handled" : "is-warn"}`}>
+                              {!evidenceFresh ? relayEvidenceLabel(node) : node.hasStreamingTraffic ? copy.console.stream :
+                                node.hasGraceProtection ? copy.console.protected : node.hasActiveStream
+                                  ? copy.nodes.streamBusyCompact : copy.nodes.streamIdleBadge}
                             </span>
                             {pendingCount > 0 && (
                               <span className="dash-tag is-warn">
                                 {copy.nodes.pendingRoutesBadge(pendingCount)}
                               </span>
                             )}
-                            <span
-                              className={`dash-tag ${
-                                node.lastSyncStatus === "ok"
-                                  ? "is-handled"
-                                  : node.lastSyncStatus === "error"
-                                    ? "is-warn"
-                                    : ""
-                              }`}
-                            >
-                              {node.lastSyncStatus === "ok"
-                                ? copy.nodes.syncOk
-                                : node.lastSyncStatus === "error"
-                                  ? copy.nodes.syncError
-                                  : copy.nodes.syncNever}
-                            </span>
                           </div>
                         </div>
+                        <p className="dash-usvc-meta">
+                          {copy.console.relayIp} · {wizardRecordedRelayIp(node) ?? copy.console.unconfirmed}
+                          {" · "}{count == null ? copy.oneClick.relayOccupancyUnknown : copy.oneClick.relayOccupancy(count)}
+                        </p>
+                        <p className="dash-usvc-meta">
+                          {copy.console.liveHouseholds} {evidenceFresh ? liveHouseholds : copy.console.unconfirmed}
+                          {" · "}{copy.console.graceHouseholds} {evidenceFresh ? protectedHouseholds : copy.console.unconfirmed}
+                          {" · "}{copy.console.linkSpeeds} {evidenceFresh && node.observedUplinkKbps != null && node.observedDownlinkKbps != null
+                            ? `${node.observedUplinkKbps} / ${node.observedDownlinkKbps} kbps` : copy.console.unconfirmed}
+                        </p>
+                        <p className="dash-usvc-meta">{copy.console.lastGoodSync} · {node.lastSyncedAt
+                          ? formatDateTime(node.lastSyncedAt, dateLocale) : copy.console.unconfirmed}</p>
                         <dl
                           className="dash-traffic-kv-rows"
                           style={{ margin: "8px 0 6px" }}
@@ -10224,8 +12648,8 @@ export function AdminTrafficPanel({
                                     </span>
                                     <span>
                                       {ex.primaryAccountCount === 0 ? (
-                                        <span className="dash-tag is-handled">
-                                          {copy.accountCard.exitIdleBadge}
+                                        <span className="dash-tag">
+                                          {localExitBadge(ex.primaryAccountCount, ex.backupAccountCount)}
                                         </span>
                                       ) : (
                                         <span
@@ -10273,7 +12697,7 @@ export function AdminTrafficPanel({
                             </button>
                             <button
                               type="button"
-                              disabled={testingNodeId === node.id}
+                              disabled={testingNodeId === node.id || noRemoteWrites}
                               onClick={() => void handleTestNode(node.id)}
                             >
                               {testingNodeId === node.id
@@ -10295,7 +12719,7 @@ export function AdminTrafficPanel({
                             {pendingCount > 0 && (
                               <button
                                 type="button"
-                                disabled={isNodeRouteBusy || Boolean(node.hasActiveStream)}
+                                disabled={isNodeRouteBusy || Boolean(node.hasActiveStream) || !relayReady(node)}
                                 onClick={() =>
                                   void handleApplyPendingNodeRoutes(node.id)
                                 }
@@ -10309,7 +12733,7 @@ export function AdminTrafficPanel({
                               node.latestSnapshotAt !== undefined && (
                                 <button
                                   type="button"
-                                  disabled={isNodeRouteBusy || Boolean(node.hasActiveStream)}
+                                  disabled={isNodeRouteBusy || Boolean(node.hasActiveStream) || !relayReady(node)}
                                   onClick={() =>
                                     setConfirmRollbackNodeId(
                                       isConfirmingRollback ? null : node.id,
@@ -10375,7 +12799,7 @@ export function AdminTrafficPanel({
                                 <button
                                   type="button"
                                   className="dash-traffic-danger-btn"
-                                  disabled={isNodeRouteBusy}
+                                  disabled={isNodeRouteBusy || !relayReady(node) || Boolean(node.hasActiveStream)}
                                   onClick={() =>
                                     void handleRollbackNodeRouting(node.id)
                                   }
@@ -10647,6 +13071,11 @@ export function AdminTrafficPanel({
                       {ne.nodeCode}: {ne.error}
                     </p>
                   ))}
+                  {scanResult.candidates.some((candidate) => {
+                    const draft = candidateEdits[candidate.candidateId];
+                    return draft?.selected && candidate.suggestedQuota2xBytes == null &&
+                      (draft.quotaGiB.trim() === "" || !Number.isFinite(Number(draft.quotaGiB)) || Number(draft.quotaGiB) < 0);
+                  }) && <p className="dash-inline-error" role="alert">{copy.console.quotaUnitsUnknown}</p>}
 
                   {scanResult.candidates.length === 0 ? (
                     <p className="dash-plan-empty">{copy.scan.emptyScan}</p>
@@ -10763,7 +13192,7 @@ export function AdminTrafficPanel({
                                     </span>
                                   )}
                                   <span className="dash-tag">
-                                    2X: {formatBytesGiB(cand.currentUsed2xBytes)}
+                                    {cand.billingMultiplier}×: {formatBytesGiB(cand.currentUsed2xBytes)}
                                   </span>
                                   {cand.warnings.map((w) => (
                                     <span key={w} className="dash-tag is-warn">

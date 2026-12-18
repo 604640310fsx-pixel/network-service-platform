@@ -1,3 +1,4 @@
+import type { ServerOptions as HttpsOptions } from "node:https";
 import Fastify, { type FastifyInstance } from "fastify";
 
 import { registerPaymentAdminHttpRoutes } from "./http/admin-routes.js";
@@ -56,6 +57,7 @@ import {
 } from "./http/wallet-routes.js";
 import {
   registerTrafficAdminHttpRoutes,
+  type InstalledReadonlyOrderLock,
   type TrafficAdminHttpDependencies,
 } from "./http/traffic-admin-routes.js";
 
@@ -99,6 +101,7 @@ export interface ReadinessDependencies {
 }
 
 export interface BuildAppOptions {
+  readonly loopbackHttps?: Pick<HttpsOptions, "key" | "cert" | "minVersion" | "maxVersion">;
   readonly auth?: AuthHttpDependencies;
   readonly registration?: RegistrationHttpDependencies;
   readonly inviteAdmin?: InviteAdminHttpDependencies;
@@ -113,15 +116,72 @@ export interface BuildAppOptions {
   readonly referral?: ReferralHttpDependencies;
   readonly wallet?: WalletHttpDependencies;
   readonly trafficAdmin?: TrafficAdminHttpDependencies;
+  readonly installedReadonlyLock?: InstalledReadonlyOrderLock;
   readonly readiness?: ReadinessDependencies;
 }
 
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
-  const app = Fastify({
-    logger: false,
-    trustProxy: (address) => address === "127.0.0.1" || address === "::1",
+  const shared = {
+    logger: false as const,
+    trustProxy: (address: string) => address === "127.0.0.1" || address === "::1",
     ajv: { customOptions: { removeAdditional: false } },
-  });
+  };
+  const app = options.loopbackHttps
+    ? Fastify({...shared,https:options.loopbackHttps}) as unknown as FastifyInstance
+    : Fastify(shared);
+
+  if (options.installedReadonlyLock !== undefined) {
+    const lock = options.installedReadonlyLock;
+    if (
+      !Number.isSafeInteger(lock.accountId) ||
+      lock.accountId < 1 ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(lock.deliveryId) ||
+      !Number.isSafeInteger(lock.generation) ||
+      lock.generation < 1 ||
+      typeof lock.deviceId !== "string" ||
+      lock.deviceId.trim().length === 0 ||
+      lock.deviceId.length > 128 ||
+      !/^[a-z0-9][a-z0-9_-]{1,31}$/.test(lock.clientId)
+    ) {
+      throw new Error("installed_readonly_lock_invalid");
+    }
+    const allowedGetPaths = new Set<string>([
+      "/health",
+      "/ready",
+      "/api/auth/me",
+      "/api/admin/traffic/overview",
+      "/api/admin/traffic/fleet-inventory/overview",
+      "/api/admin/traffic/accounts",
+      "/api/admin/traffic/nodes",
+      "/api/admin/traffic/exits",
+    ]);
+    const allowedPostPaths = new Set<string>([
+      "/api/auth/login",
+      "/api/auth/logout",
+      `/api/admin/traffic/accounts/${lock.accountId}/router-delivery/stage_master_config`,
+    ]);
+    app.addHook("onRequest", async (request, reply) => {
+      const rawUrl = request.url || "/";
+      const pathname = rawUrl.split("?")[0] || "/";
+      const method = request.method.toUpperCase();
+      const lowerPath = pathname.toLowerCase();
+      const hasTraversal =
+        pathname.includes("..") ||
+        lowerPath.includes("%2e") ||
+        lowerPath.includes("%2f") ||
+        pathname.includes("//");
+      const allowed =
+        !hasTraversal &&
+        ((method === "GET" && allowedGetPaths.has(pathname)) ||
+          (method === "POST" && allowedPostPaths.has(pathname)));
+      if (!allowed) {
+        reply.header("Cache-Control", "no-store");
+        return reply
+          .code(403)
+          .send({ error: { code: "installed_readonly_mode_action_forbidden" } });
+      }
+    });
+  }
 
   app.get<{ Reply: HealthResponse }>(
     "/health",

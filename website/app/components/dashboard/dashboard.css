@@ -445,6 +445,23 @@ button.dash-action strong { color: var(--cc-text-3); font-weight: 500; }
 .dash-traffic-field select:focus { border-color: var(--cc-accent-line); outline: none; box-shadow: inset 0 0 0 1px var(--cc-accent-inset); }
 .dash-traffic-field input:disabled,
 .dash-traffic-field select:disabled { opacity: 0.6; cursor: not-allowed; background: var(--cc-inset); }
+.dash-traffic-wizard-preset-title { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.dash-traffic-field .dash-traffic-wizard-preset-title input[type="radio"] {
+  flex: 0 0 16px;
+  width: 16px;
+  min-width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.dash-traffic-field .dash-traffic-wizard-preset-title input[type="radio"]:focus-visible {
+  outline: 2px solid var(--cc-accent-line);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.dash-traffic-wizard-preset-title strong { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .dash-traffic-field-hint { display: block; margin-top: 5px; color: var(--cc-text-4); font-size: 11px; line-height: 1.4; }
 
 .dash-traffic-presets { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 5px; margin-top: 7px; }
@@ -781,6 +798,29 @@ label.dash-traffic-check-row span { flex: 1 1 auto; min-width: 0; color: var(--c
 .dash-respool-pill.is-warn { border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.12); color: #f59e0b; }
 .dash-respool-pill.is-danger { border-color: rgba(224, 87, 91, 0.5); background: rgba(224, 87, 91, 0.12); color: #f87171; }
 .dash-respool-pill.is-blue { border-color: rgba(59, 130, 246, 0.45); background: rgba(59, 130, 246, 0.12); color: #60a5fa; }
+.dash-respool-pill.dash-traffic-wizard-relay { cursor: pointer; max-width: 100%; box-sizing: border-box; align-items: flex-start; gap: 8px; padding: 6px 11px; white-space: normal; }
+.dash-traffic-wizard-relay input { flex: 0 0 auto; margin: 3px 0 0; }
+.dash-traffic-wizard-relay-details { display: grid; gap: 4px; min-width: 0; }
+.dash-traffic-wizard-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; overflow-wrap: anywhere; }
+.dash-traffic-wizard-mobile-facts { display: none; }
+@media (max-width: 680px) {
+  .dash-traffic-wizard-mobile-facts { display: block; margin-top: 6px; color: var(--cc-text-2); font-size: 12px; line-height: 1.45; }
+}
+.dash-traffic-wizard-selection { overflow-wrap: anywhere; }
+.dash-traffic-wizard-selection p { margin: 0; }
+.dash-traffic-wizard-selection ul { display: grid; gap: 8px; margin: 8px 0 0; padding-inline-start: 18px; }
+.dash-traffic-wizard-selection li .dash-traffic-wizard-facts { margin-top: 3px; }
+.dash-traffic-business { min-inline-size: 0; }
+.dash-traffic-business legend { margin-block-end: 0; }
+.dash-traffic-business-options, .dash-traffic-router-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px; }
+.dash-traffic-business-options label { gap: 4px; cursor: pointer; padding: 9px 12px; border: 1px solid var(--cc-line); border-radius: 8px; }
+.dash-traffic-business-options label:has(input:checked) { border-color: var(--cc-accent-line); background: var(--cc-card); }
+.dash-traffic-wizard-advanced summary { color: var(--cc-text-2); cursor: pointer; font-size: 12px; }
+.dash-traffic-wizard-advanced .dash-traffic-inline-row { margin-top: 8px; }
+.dash-traffic-wizard-role, .dash-traffic-router-plan { margin-top: 10px; }
+.dash-traffic-router-plan p { margin-bottom: 6px; }
+.dash-traffic-router-plan details { margin: 8px 0; }
+.dash-traffic-router-plan details p { margin-top: 4px; }
 
 .dash-respool-kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; margin: 0; font-size: 12px; align-items: baseline; }
 .dash-respool-kv dt { color: var(--cc-text-4); white-space: nowrap; }
@@ -792,3 +832,40 @@ label.dash-traffic-check-row span { flex: 1 1 auto; min-width: 0; color: var(--c
 .dash-respool-cust-btn.is-live { border-color: rgba(16, 185, 129, 0.5); color: #10b981; }
 .dash-respool-node-check-grid { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 8px 0; }
 
+
+.dash-traffic-console-advanced { margin: 0 0 12px; color: var(--cc-text-2); font-size: 13px; }
+.dash-traffic-console-advanced > summary { width: fit-content; padding: 5px 0; cursor: pointer; }
+.dash-traffic-console-advanced > .dash-traffic-inline-row { flex-wrap: wrap; margin-top: 6px; }
+.dash-traffic-console-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 218px), 1fr)); gap: 10px; margin-bottom: 10px; }
+.dash-traffic-console-metrics article, .dash-traffic-console-issues article, .dash-traffic-console-bindings li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--cc-line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--cc-card);
+  color: var(--cc-text);
+  scroll-margin-top: 84px;
+}
+.dash-traffic-console-metrics p, .dash-traffic-console-issues p { margin: 5px 0 0; font-size: 12px; line-height: 1.5; }
+.dash-traffic-console-metrics small, .dash-traffic-console-issues small, .dash-traffic-console-bindings small { display: block; margin-top: 5px; color: var(--cc-text-2); font-size: 11px; line-height: 1.5; }
+.dash-traffic-console-issues, .dash-traffic-console-bindings { display: grid; gap: 8px; }
+.dash-traffic-console-issues article { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.dash-traffic-console-issues article strong { display: block; margin-top: 4px; }
+.dash-traffic-console-bindings { padding-left: 0; list-style: none; margin: 0 0 12px; }
+.dash-traffic-console-bindings span { display: block; margin-top: 4px; color: var(--cc-text-2); font-size: 12px; }
+.dash-traffic-card[id] { scroll-margin-top: 84px; }
+@media (max-width: 680px) {
+  .dash-traffic-toolbar-btns, .dash-traffic-toolbar-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    min-width: 0;
+    margin-left: 0;
+  }
+  .dash-traffic-toolbar-btns > button { width: 100%; min-width: 0; white-space: normal; }
+  .dash-traffic-customer-filters .dash-traffic-toolbar-btns { margin-block: 7px; }
+  .dash-traffic-leg-right { flex: 1 1 100%; min-width: 0; max-width: 100%; margin-inline-start: 0; }
+  .dash-traffic-leg-actions { min-width: 0; max-width: 100%; }
+  .dash-traffic-leg-actions > button { max-width: 100%; white-space: normal; }
+}

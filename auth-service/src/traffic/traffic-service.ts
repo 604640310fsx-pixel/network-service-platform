@@ -1,3 +1,9 @@
+import { commitRouterMeter, composeRouterMeter } from "./router-managed-meter.js";
+import {
+  appliedRouterOperations, awaitRouterRuntime, byRouterAccount, canonicalRouterIp, finishRouterRelease, freezeRouterLease, performRouterMutation, readRouterRetirement, requireRouterRetirement,
+  knownRouterFixedEmails, requireRouterFixedRouting, routerBindingPlan, routerManagementTarget, startRouterRelease, RouterSlotError, type RouterRetirementProof, type RouterManagedMeterProof,
+} from "./router-slot-leases.js";
+import { readRouterDelivery } from "./router-onboarding-state.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { lookup as dnsLookupAsync } from "node:dns/promises";
 import { isIP } from "node:net";
@@ -15,15 +21,20 @@ import { addCalendarMonths } from "../payment/service-change.js";
 import type { TokenHmacKeyring } from "../session/session-token.js";
 import {
   decryptTrafficSecret,
+  encryptNoCredentialEnvelope,
   encryptTrafficSecret,
   generateSubscriptionToken,
   hashSubscriptionToken,
+  isVerifiedNoCredentialEnvelope,
   maskSecretUrl,
 } from "./traffic-crypto.js";
 import { assertResidentialExitAssignable } from "./residential-exit-service.js";
 import {
   applySurgicalPort443ClientRoute,
+  hasInboundCatchAllBlackhole,
   hasPort443CatchAllBlackhole,
+  hasVerifiedXuiCounters,
+  indexXuiClients,
   inferExistingPort443ChannelMode,
   normalizeXuiBaseUrl,
   parseXrayResidentialTopology,
@@ -44,6 +55,7 @@ export const PROTECTED_PROBE_PORT = 20001;
 export const LIVE_ACTIVE_UP_KBPS = 300;
 export const OFFAIR_SILENCE_MAX_UP_KBPS = 100;
 export const OFFAIR_GRACE_MS = 10 * 60 * 1_000;
+export const MIN_TRAFFIC_POLL_INTERVAL_SEC = 15;
 export const BATCH_DISABLE_CIRCUIT_BREAKER_THRESHOLD = 3;
 export const MAX_REASONABLE_TICK_RAW_DELTA_BYTES = 500 * 1024 * 1024 * 1024;
 export const EXPIRY_WARNING_WINDOW_MS = 3 * 24 * 60 * 60 * 1_000;
@@ -63,6 +75,7 @@ export type TrafficAccountStatus =
   | "disabled_expired"
   | "disabled_manual";
 export type TrafficBindingRole = "primary" | "live" | "app" | "backup";
+export type NodeRoutingEvidence = "ready" | "never" | "stale" | "failed" | "unreliable";
 
 export class TrafficControlDomainError extends Error {
   constructor(
@@ -190,6 +203,12 @@ export interface XuiNodeView {
   readonly lastSyncStatus: "never" | "ok" | "error";
   readonly lastSyncError: string | null;
   readonly hasActiveStream: boolean;
+  readonly hasStreamingTraffic: boolean;
+  readonly hasGraceProtection: boolean;
+  readonly routingEvidence: NodeRoutingEvidence;
+  readonly routingEvidenceExpiresAt: string | null;
+  readonly observedUplinkKbps: number | null;
+  readonly observedDownlinkKbps: number | null;
   readonly activeStreamSummary: string | null;
   readonly pendingRouteCount: number;
   readonly latestSnapshotAt: string | null;
@@ -264,6 +283,16 @@ export interface TrafficAccountView {
   readonly isLiveProtected: boolean;
   readonly autoEnforce: boolean;
   readonly pendingRemoteQuotaSync: boolean;
+  readonly hasUnattributedCycleUsage: boolean;
+  readonly latestUnattributedSample: {
+    readonly from: string | null; readonly to: string | null;
+    readonly rawBytes: number; readonly weightedBytes: number;
+  } | null;
+  readonly enableConfirmationPending: boolean;
+  readonly enableRetryMode: "automatic" | "manual" | null;
+  readonly pendingEnableLegs: readonly EnableReadback[];
+  readonly disableConfirmationPending: boolean;
+  readonly pendingDisableLegs: readonly { readonly bindingId: number; readonly state: "disabled" | "enabled" | "unconfirmed" }[];
   readonly status: TrafficAccountStatus;
   readonly pendingDisableReason: "quota" | "expired" | null;
   readonly lastLiveActivityAt: string | null;
@@ -310,7 +339,7 @@ export interface ScanImportCandidate {
   readonly rawUp: number;
   readonly rawDown: number;
   readonly currentUsed2xBytes: number;
-  readonly suggestedQuota2xBytes: number;
+  readonly suggestedQuota2xBytes: number | null;
   readonly suggestedCycleDays: number;
   readonly suggestedEndsAt: string | null;
   readonly suggestedAccountKey: string;
@@ -672,7 +701,7 @@ export function updateTrafficControlSettings(
   const pollIntervalSec = patch.pollIntervalSec ?? current.poll_interval_sec;
   if (
     !Number.isSafeInteger(pollIntervalSec) ||
-    pollIntervalSec < 15 ||
+    pollIntervalSec < MIN_TRAFFIC_POLL_INTERVAL_SEC ||
     pollIntervalSec > 3600
   ) {
     throw new TrafficControlDomainError(400, "invalid_poll_interval");
@@ -896,10 +925,23 @@ async function tryAutoResolvePublicDomainIp(domain: string | null): Promise<stri
   }
 }
 
+export function readRouterMeterAuth(db: DatabaseConnection,encKeyring: TokenHmacKeyring,nodeId: number): XuiNodeAuth {
+  const node = queryFirst<XuiNodeRow>(db,"SELECT * FROM xui_nodes WHERE id=? AND is_enabled=1",nodeId);
+  if (!node) throw new RouterSlotError("router_managed_meter_node_unproven");
+  return decryptNodeAuth(node,encKeyring);
+}
+
 function decryptNodeAuth(
   row: XuiNodeRow,
   encKeyring: TokenHmacKeyring,
 ): XuiNodeAuth {
+  if (row.token_ciphertext.length === 0) {
+    throw new TrafficControlDomainError(
+      409,
+      "node_evidence_only_no_credential",
+      "Evidence-only disabled stock relay has no remote panel credential",
+    );
+  }
   const baseUrl = decryptTrafficSecret(
     {
       keyVersion: row.url_key_version,
@@ -925,11 +967,71 @@ function decryptNodeAuth(
   return { baseUrl, apiToken };
 }
 
+function decryptNodeOfflineTarget(
+  row: XuiNodeRow,
+  encKeyring: TokenHmacKeyring,
+): {
+  readonly baseUrl: string;
+  readonly managementTarget: string;
+  readonly evidenceOnlyNoCredential: true;
+} {
+  if (
+    row.is_enabled !== 0 ||
+    !isVerifiedNoCredentialEnvelope(
+      {
+        keyVersion: row.token_key_version,
+        nonce: row.token_nonce,
+        ciphertext: row.token_ciphertext,
+        tag: row.token_tag,
+      },
+      "xui_node_token",
+      row.code,
+      encKeyring,
+    )
+  ) {
+    throw new TrafficControlDomainError(
+      409,
+      "router_stock_sample_node_unavailable",
+      "Disabled relay is not a verified evidence-only no-credential stock relay",
+    );
+  }
+  const baseUrl = decryptTrafficSecret(
+    {
+      keyVersion: row.url_key_version,
+      nonce: row.url_nonce,
+      ciphertext: row.url_ciphertext,
+      tag: row.url_tag,
+    },
+    "xui_node_url",
+    row.code,
+    encKeyring,
+  );
+  let hostname = "";
+  try {
+    hostname = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    throw new TrafficControlDomainError(409, "router_stock_sample_node_drift");
+  }
+  if (!hostname.endsWith(".stock-evidence.invalid")) {
+    throw new TrafficControlDomainError(409, "router_stock_sample_node_drift");
+  }
+  return {
+    baseUrl,
+    managementTarget: routerManagementTarget({ baseUrl, apiToken: "" }),
+    evidenceOnlyNoCredential: true,
+  };
+}
+
 interface TrackedNodeClientSpeed {
   readonly clientEmail: string;
+  readonly inboundId: number;
+  readonly clientUuid: string;
   readonly rawUp: number;
+  readonly rawDown: number;
   readonly measuredAtMs: number;
+  readonly pairedRate: boolean;
   readonly upKbps: number;
+  readonly downKbps: number;
   readonly lastActiveMs: number | null;
 }
 
@@ -1003,25 +1105,39 @@ export function recordNodeClientRawSpeeds(
       }
       const key = `${nodeId}:${c.clientEmail.toLowerCase()}`;
       seenKeys.add(key);
+      if (!hasVerifiedXuiCounters(c)) continue;
       const prev = tracker.get(key);
+      const sameClient = prev?.inboundId === c.inboundId &&
+        prev.clientUuid.toLowerCase() === c.clientUuid.toLowerCase();
+      if (prev && sameClient && nowMs - prev.measuredAtMs < MIN_TRAFFIC_POLL_INTERVAL_SEC * 1_000) continue;
       let upKbps = 0;
+      let downKbps = 0;
       let lastActiveMs = prev?.lastActiveMs ?? null;
-      if (prev !== undefined && nowMs > prev.measuredAtMs) {
+      if (prev && sameClient && nowMs > prev.measuredAtMs) {
         const elapsedSec = Math.max(1, (nowMs - prev.measuredAtMs) / 1000);
         let deltaUp = c.rawUp >= prev.rawUp ? c.rawUp - prev.rawUp : c.rawUp;
         if (deltaUp > MAX_REASONABLE_TICK_RAW_DELTA_BYTES) {
           deltaUp = 0;
         }
         upKbps = Math.round((deltaUp * 8) / 1000 / elapsedSec);
+        const deltaDown = c.rawDown >= prev.rawDown ? c.rawDown - prev.rawDown : c.rawDown;
+        if (deltaDown <= MAX_REASONABLE_TICK_RAW_DELTA_BYTES) {
+          downKbps = Math.round((deltaDown * 8) / 1000 / elapsedSec);
+        }
         if (upKbps >= LIVE_ACTIVE_UP_KBPS) {
           lastActiveMs = nowMs;
         }
       }
       tracker.set(key, {
         clientEmail: c.clientEmail,
+        inboundId: c.inboundId,
+        clientUuid: c.clientUuid,
         rawUp: c.rawUp,
+        rawDown: c.rawDown,
         measuredAtMs: nowMs,
+        pairedRate: sameClient && prev !== undefined && nowMs > prev.measuredAtMs,
         upKbps,
+        downKbps,
         lastActiveMs,
       });
     }
@@ -1031,6 +1147,130 @@ export function recordNodeClientRawSpeeds(
       tracker.delete(key);
     }
   }
+}
+
+export function getObservedClientSpeed(
+  database: DatabaseConnection, nodeId: number, client: XuiRemoteClient,
+): { readonly upKbps: number; readonly downKbps: number; readonly pairedRate: boolean } | undefined {
+  const saved = getNodeClientSpeedMap(database).get(`${nodeId}:${client.clientEmail.toLowerCase()}`);
+  return saved?.inboundId === client.inboundId &&
+    saved.clientUuid.toLowerCase() === client.clientUuid.toLowerCase() ? saved : undefined;
+}
+
+type NodePollEvidence = {
+  readonly at: number;
+  readonly status: "valid" | "unreliable" | "failed";
+  readonly paired: boolean;
+  readonly needsQuietPeriod: boolean;
+  readonly quietSince: number | null;
+  readonly enabledCounters: ReadonlyMap<string, { readonly up: number; readonly down: number }>;
+};
+const routeEvidenceByDatabase = new WeakMap<DatabaseConnection, Map<number, NodePollEvidence>>();
+
+function routeEvidence(database: DatabaseConnection): Map<number, NodePollEvidence> {
+  let entries = routeEvidenceByDatabase.get(database);
+  if (!entries) {
+    entries = new Map();
+    routeEvidenceByDatabase.set(database, entries);
+  }
+  return entries;
+}
+
+function meterFreshnessMs(database: DatabaseConnection): number {
+  return Math.min(OFFAIR_GRACE_MS, readSettingsRow(database).poll_interval_sec * 2_000);
+}
+
+export function recordNodePollEvidence(
+  database: DatabaseConnection, nodeId: number, inbounds: readonly XuiInboundSummary[] | null, nowMs: number,
+): void {
+  const entries = routeEvidence(database);
+  const previous = entries.get(nodeId);
+  const priorHold = previous?.needsQuietPeriod ?? queryFirst<{ event_type: string }>(database,
+    `SELECT event_type FROM traffic_control_events WHERE node_id = ?
+      AND event_type IN ('relay_traffic_silence_pending', 'relay_traffic_silence_complete') ORDER BY id DESC LIMIT 1`,
+    nodeId,
+  )?.event_type === "relay_traffic_silence_pending";
+  const persistHold = (value: boolean) => {
+    if (value === priorHold) return;
+    recordTrafficEvent(database, {
+      nodeId,
+      eventType: value ? "relay_traffic_silence_pending" : "relay_traffic_silence_complete",
+      summary: value ? "Relay changes held pending continuous quiet samples" : "Relay quiet sample requirement met",
+      createdAt: new Date(nowMs).toISOString(),
+    });
+  };
+  const persistedBusy = previous === undefined && queryFirst<{ id: number }>(database,
+    "SELECT id FROM traffic_account_bindings WHERE node_id = ? AND remote_enabled = 1 AND current_up_kbps >= ? LIMIT 1",
+    nodeId, OFFAIR_SILENCE_MAX_UP_KBPS,
+  ) !== undefined;
+  if (!inbounds) {
+    const needsQuietPeriod = priorHold || persistedBusy;
+    persistHold(needsQuietPeriod);
+    entries.set(nodeId, { at: nowMs, status: "failed", paired: false,
+      needsQuietPeriod, quietSince: null, enabledCounters: new Map() });
+    return;
+  }
+  const clients = inbounds.filter((inbound) => inbound.enabled).flatMap((inbound) => inbound.clients);
+  const idx = indexXuiClients(inbounds);
+  const managed = database.prepare(
+    "SELECT inbound_id, client_uuid, client_email, remote_enabled FROM traffic_account_bindings WHERE node_id = ?",
+  ).all(nodeId) as Pick<JoinedBindingRow, "inbound_id" | "client_uuid" | "client_email" | "remote_enabled">[];
+  const complete = new Set(clients.map((client) => client.clientEmail.toLowerCase())).size === clients.length &&
+    clients.every((client) => hasVerifiedXuiCounters(client) &&
+    idx(client.inboundId, client.clientUuid, client.clientEmail) === client) &&
+    managed.every((binding) => binding.remote_enabled !== 1 ||
+      idx(binding.inbound_id, binding.client_uuid, binding.client_email) !== undefined);
+  const enabledCounters = new Map(clients.filter((client) => client.enabled).map((client) => [
+    JSON.stringify([client.inboundId, client.clientUuid.toLowerCase(), client.clientEmail.toLowerCase()]),
+    { up: client.rawUp, down: client.rawDown },
+  ]));
+  const sameWindow = !!previous && previous.status === "valid" && previous.at <= nowMs &&
+    nowMs - previous.at <= meterFreshnessMs(database) &&
+    previous.enabledCounters.size === enabledCounters.size &&
+    [...enabledCounters].every(([identity, counters]) => {
+      const before = previous.enabledCounters.get(identity);
+      return !!before && counters.up >= before.up && counters.down >= before.down &&
+        counters.up - before.up + counters.down - before.down <= MAX_REASONABLE_TICK_RAW_DELTA_BYTES;
+    });
+  const identical = sameWindow && [...enabledCounters].every(([identity, counters]) => {
+    const before = previous!.enabledCounters.get(identity)!;
+    return before.up === counters.up && before.down === counters.down;
+  });
+  const fullElapsed = !!previous && nowMs - previous.at >= MIN_TRAFFIC_POLL_INTERVAL_SEC * 1_000;
+  if (complete && identical && !fullElapsed && enabledCounters.size > 0) return;
+  const paired = enabledCounters.size === 0 || sameWindow && fullElapsed;
+  const busy = complete && sameWindow && fullElapsed && clients.some((client) => {
+    if (!client.enabled || isProtectedProbeIdentifier({
+      inboundPort: client.inboundPort, inboundRemark: client.inboundRemark,
+      clientComment: client.comment, clientEmail: client.clientEmail,
+    })) return false;
+    const identity = JSON.stringify([client.inboundId, client.clientUuid.toLowerCase(), client.clientEmail.toLowerCase()]);
+    const before = previous!.enabledCounters.get(identity)!;
+    return (client.rawUp - before.up) * 8 / (nowMs - previous!.at) >= OFFAIR_SILENCE_MAX_UP_KBPS;
+  });
+  const wasGuarded = priorHold || persistedBusy;
+  const quietSince = wasGuarded && !busy && complete && paired
+    ? (sameWindow ? previous?.quietSince ?? nowMs : nowMs)
+    : null;
+  const needsQuietPeriod = busy || wasGuarded && (quietSince === null || nowMs - quietSince < OFFAIR_GRACE_MS);
+  persistHold(needsQuietPeriod);
+  entries.set(nodeId, {
+    at: nowMs, status: complete ? "valid" : "unreliable", paired: complete && paired,
+    needsQuietPeriod, quietSince, enabledCounters,
+  });
+}
+
+export function getNodeRoutingEvidence(database: DatabaseConnection, nodeId: number, nowMs: number): NodeRoutingEvidence {
+  const observation = routeEvidenceByDatabase.get(database)?.get(nodeId);
+  if (!observation) return "never";
+  if (observation.status === "failed") return "failed";
+  if (nowMs < observation.at || nowMs - observation.at > meterFreshnessMs(database)) return "stale";
+  return observation.status === "valid" && observation.paired ? "ready" : "unreliable";
+}
+
+export function requireNodeRoutingEvidence(database: DatabaseConnection, nodeId: number, nowMs: number): void {
+  const evidence = getNodeRoutingEvidence(database, nodeId, nowMs);
+  if (evidence !== "ready") throw new TrafficControlDomainError(409, "relay_routing_evidence_unavailable", evidence);
 }
 
 export function isBackupBindingLeg(
@@ -1126,6 +1366,9 @@ export function evaluateNodeStreamActivity(
   nowMs: number,
 ): {
   readonly hasActiveStream: boolean;
+  readonly hasStreamingTraffic: boolean;
+  readonly hasGraceProtection: boolean;
+  readonly routeSilencePending: boolean;
   readonly isSafeToRestartXray: boolean;
   readonly summary: string | null;
 } {
@@ -1147,8 +1390,11 @@ export function evaluateNodeStreamActivity(
   }>;
 
   const activeLabels: string[] = [];
+  let hasStreamingTraffic = false;
+  let hasGraceProtection = false;
   for (const r of managedRows) {
     if (r.current_up_kbps >= OFFAIR_SILENCE_MAX_UP_KBPS) {
+      hasStreamingTraffic = true;
       activeLabels.push(`${r.display_name} (${r.current_up_kbps} kbps)`);
       continue;
     }
@@ -1158,6 +1404,7 @@ export function evaluateNodeStreamActivity(
       Number.isFinite(Date.parse(r.last_live_activity_at)) &&
       nowMs - Date.parse(r.last_live_activity_at) < OFFAIR_GRACE_MS
     ) {
+      hasGraceProtection = true;
       activeLabels.push(`${r.display_name} (下播保护静默期)`);
     }
   }
@@ -1172,18 +1419,28 @@ export function evaluateNodeStreamActivity(
     const emailLower = key.slice(prefix.length);
     if (managedEmailSet.has(emailLower)) continue;
     if (item.upKbps >= OFFAIR_SILENCE_MAX_UP_KBPS) {
+      hasStreamingTraffic = true;
       activeLabels.push(`未纳管客户端 ${item.clientEmail} (${item.upKbps} kbps)`);
     } else if (
       item.lastActiveMs !== null &&
       nowMs - item.lastActiveMs < OFFAIR_GRACE_MS
     ) {
+      hasGraceProtection = true;
       activeLabels.push(`未纳管客户端 ${item.clientEmail} (近期推流缓冲期)`);
     }
   }
 
+  const routeSilencePending = routeEvidenceByDatabase.get(database)?.get(nodeId)?.needsQuietPeriod === true;
+  if (routeSilencePending && !hasStreamingTraffic) {
+    hasGraceProtection = true;
+    activeLabels.push("中转连续低流量确认中");
+  }
   const deduped = Array.from(new Set(activeLabels));
   return {
     hasActiveStream: deduped.length > 0,
+    hasStreamingTraffic,
+    hasGraceProtection,
+    routeSilencePending,
     isSafeToRestartXray: deduped.length === 0,
     summary: deduped.length > 0 ? deduped.slice(0, 3).join("、") : null,
   };
@@ -1336,7 +1593,12 @@ function toNodeView(
   const stream =
     extras !== undefined
       ? evaluateNodeStreamActivity(extras.database, row.id, extras.nowMs)
-      : { hasActiveStream: false, summary: null };
+      : { hasActiveStream: false, hasStreamingTraffic: false, hasGraceProtection: false, summary: null };
+  const routingEvidence = extras ? getNodeRoutingEvidence(extras.database, row.id, extras.nowMs) : "never";
+  const poll = extras && routeEvidenceByDatabase.get(extras.database)?.get(row.id);
+  const speeds = extras && routingEvidence === "ready"
+    ? [...getNodeClientSpeedMap(extras.database)].filter(([key]) => key.startsWith(`${row.id}:`)).map(([, v]) => v)
+    : null;
   const exitGroups =
     extras !== undefined
       ? buildNodeExitSummaryViews(extras.database, row.id, extras.notesMap)
@@ -1358,6 +1620,13 @@ function toNodeView(
     lastSyncStatus: row.last_sync_status,
     lastSyncError: row.last_sync_error,
     hasActiveStream: stream.hasActiveStream,
+    hasStreamingTraffic: stream.hasStreamingTraffic,
+    hasGraceProtection: stream.hasGraceProtection,
+    routingEvidence,
+    routingEvidenceExpiresAt: extras && poll && routingEvidence === "ready"
+      ? new Date(poll.at + meterFreshnessMs(extras.database)).toISOString() : null,
+    observedUplinkKbps: speeds ? speeds.reduce((sum, speed) => sum + speed.upKbps, 0) : null,
+    observedDownlinkKbps: speeds ? speeds.reduce((sum, speed) => sum + speed.downKbps, 0) : null,
     activeStreamSummary: stream.summary,
     pendingRouteCount: extras?.pendingRouteCount ?? 0,
     latestSnapshotAt: extras?.latestSnapshotAt ?? null,
@@ -1422,7 +1691,10 @@ export function createXuiNode(
   options: Pick<
     TrafficServiceRuntimeOptions,
     "database" | "encKeyring" | "allowLocalLoopback" | "now"
-  >,
+  > & {
+    readonly evidenceOnlyNoCredential?: boolean;
+    readonly nodeEnv?: "development" | "test" | "production";
+  },
   input: {
     readonly code: string;
     readonly label: string;
@@ -1437,6 +1709,10 @@ export function createXuiNode(
   },
   adminUserId: number,
 ): XuiNodeView {
+  const evidenceOnly = options.evidenceOnlyNoCredential === true;
+  if (evidenceOnly && options.nodeEnv === "production") {
+    throw new TrafficControlDomainError(403, "node_evidence_only_disabled");
+  }
   const code = input.code.trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(code)) {
     throw new TrafficControlDomainError(400, "invalid_node_code");
@@ -1446,7 +1722,14 @@ export function createXuiNode(
     throw new TrafficControlDomainError(400, "invalid_node_label");
   }
   const apiToken = input.apiToken.trim();
-  if (apiToken.length < 8 || apiToken.length > 512 || /\s/.test(apiToken)) {
+  if (evidenceOnly) {
+    if (input.isEnabled !== false) {
+      throw new TrafficControlDomainError(400, "evidence_only_node_must_be_disabled");
+    }
+    if (input.apiToken !== "") {
+      throw new TrafficControlDomainError(400, "evidence_only_node_must_not_supply_token");
+    }
+  } else if (apiToken.length < 8 || apiToken.length > 512 || /\s/.test(apiToken)) {
     throw new TrafficControlDomainError(400, "invalid_api_token");
   }
   const billingMultiplier = input.billingMultiplier ?? 2;
@@ -1458,13 +1741,19 @@ export function createXuiNode(
   try {
     normalizedUrl = normalizeXuiBaseUrl(
       input.baseUrl,
-      options.allowLocalLoopback === true,
+      evidenceOnly ? false : options.allowLocalLoopback === true,
     ).toString();
   } catch (err) {
     if (err instanceof XuiClientError) {
       throw new TrafficControlDomainError(400, err.code, err.message);
     }
     throw err;
+  }
+  if (evidenceOnly) {
+    const host = new URL(normalizedUrl).hostname.toLowerCase();
+    if (!host.endsWith(".stock-evidence.invalid")) {
+      throw new TrafficControlDomainError(400, "invalid_evidence_only_target_url");
+    }
   }
 
   const existing = queryFirst(
@@ -1484,31 +1773,39 @@ export function createXuiNode(
       : null,
   );
   const region = normalizeOptionalMetaText(input.region, 80, "invalid_node_region");
-  const relayDomain =
-    normalizeOptionalMetaText(input.relayDomain, 120, "invalid_relay_domain") ??
-    pubHostParts.domain ??
-    urlHostParts.domain;
-  const relayIp =
-    normalizeOptionalMetaText(input.relayIp, 64, "invalid_relay_ip") ??
-    pubHostParts.ip ??
-    urlHostParts.ip;
-  const publicHost =
-    normalizeOptionalPublicHost(input.publicHost) ??
-    relayIp ??
-    relayDomain ??
-    urlHost;
+  const relayDomain = evidenceOnly
+    ? normalizeOptionalMetaText(input.relayDomain, 120, "invalid_relay_domain")
+    : normalizeOptionalMetaText(input.relayDomain, 120, "invalid_relay_domain") ??
+      pubHostParts.domain ??
+      urlHostParts.domain;
+  const relayIp = evidenceOnly
+    ? canonicalRouterIp(normalizeOptionalMetaText(input.relayIp, 64, "invalid_relay_ip"))
+    : normalizeOptionalMetaText(input.relayIp, 64, "invalid_relay_ip") ??
+      pubHostParts.ip ??
+      urlHostParts.ip;
+  if (evidenceOnly && (!relayIp || isIP(relayIp) !== 4)) {
+    throw new TrafficControlDomainError(400, "invalid_relay_ip");
+  }
+  const publicHost = evidenceOnly
+    ? normalizeOptionalPublicHost(input.publicHost) ?? relayIp
+    : normalizeOptionalPublicHost(input.publicHost) ??
+      relayIp ??
+      relayDomain ??
+      urlHost;
   const encUrl = encryptTrafficSecret(
     normalizedUrl,
     "xui_node_url",
     code,
     options.encKeyring,
   );
-  const encToken = encryptTrafficSecret(
-    apiToken,
-    "xui_node_token",
-    code,
-    options.encKeyring,
-  );
+  const encToken = evidenceOnly
+    ? encryptNoCredentialEnvelope("xui_node_token", code, options.encKeyring)
+    : encryptTrafficSecret(
+        apiToken,
+        "xui_node_token",
+        code,
+        options.encKeyring,
+      );
   const nowIso = resolveNow(options.now).toISOString();
 
   let nodeId = 0;
@@ -1530,7 +1827,7 @@ export function createXuiNode(
         relayIp,
         publicHost,
         billingMultiplier,
-        input.isEnabled === false ? 0 : 1,
+        evidenceOnly || input.isEnabled === false ? 0 : 1,
         encUrl.keyVersion,
         encUrl.nonce,
         encUrl.ciphertext,
@@ -1547,8 +1844,14 @@ export function createXuiNode(
       nodeId,
       eventType: "node_created",
       actorAdminId: adminUserId,
-      summary: `Registered relay node ${code} (${label})`,
-      details: { code, billingMultiplier },
+      summary: evidenceOnly
+        ? `Registered evidence-only disabled stock relay ${code} (${label})`
+        : `Registered relay node ${code} (${label})`,
+      details: {
+        code,
+        billingMultiplier,
+        ...(evidenceOnly ? { evidenceOnlyNoCredential: true } : {}),
+      },
       createdAt: nowIso,
     });
   });
@@ -1668,6 +1971,13 @@ export function updateXuiNode(
       options.encKeyring,
     );
   }
+  if (tokenEnv.ciphertext.length === 0 && isEnabled === 1) {
+    throw new TrafficControlDomainError(
+      409,
+      "node_evidence_only_no_credential",
+      "Cannot enable an evidence-only disabled stock relay without configuring a real API credential",
+    );
+  }
 
   const nowIso = resolveNow(options.now).toISOString();
   const tx = options.database.transaction(() => {
@@ -1734,6 +2044,10 @@ export function updateXuiNode(
   )!;
   if (patch.baseUrl !== undefined && patch.baseUrl.trim() !== "") {
     getNodeExitGroupsMap(options.database).delete(nodeId);
+  }
+  if ((patch.baseUrl !== undefined && patch.baseUrl.trim() !== "") ||
+      (patch.apiToken !== undefined && patch.apiToken.trim() !== "") || isEnabled !== row.is_enabled) {
+    routeEvidenceByDatabase.get(options.database)?.delete(nodeId);
   }
   invalidateNodeShareLinksCache(options.database, nodeId);
   const countRow = queryFirst<{ readonly cnt: number }>(
@@ -1803,6 +2117,15 @@ export async function testXuiNodeConnection(
   if (row === undefined) {
     throw new TrafficControlDomainError(404, "node_not_found");
   }
+  if (row.token_ciphertext.length === 0) {
+    return {
+      ok: false,
+      inboundCount: 0,
+      enabledInboundCount: 0,
+      clientCount: 0,
+      error: "Evidence-only disabled stock relay has no remote panel credential",
+    };
+  }
   const nowIso = resolveNow(options.now).toISOString();
   try {
     const auth = decryptNodeAuth(row, options.encKeyring);
@@ -1819,13 +2142,6 @@ export async function testXuiNodeConnection(
           .run(resolvedIp, nodeId);
       }
     }
-    options.database
-      .prepare(
-        `UPDATE xui_nodes
-         SET last_synced_at = ?, last_sync_status = 'ok', last_sync_error = NULL, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(nowIso, nowIso, nodeId);
     return {
       ok: true,
       inboundCount: result.inboundCount,
@@ -1834,14 +2150,15 @@ export async function testXuiNodeConnection(
       error: null,
     };
   } catch (err) {
+    recordNodePollEvidence(options.database, nodeId, null, Date.parse(nowIso));
     const errMsg = err instanceof Error ? err.message.slice(0, 180) : "Connection failed";
     options.database
       .prepare(
         `UPDATE xui_nodes
-         SET last_synced_at = ?, last_sync_status = 'error', last_sync_error = ?, updated_at = ?
+         SET last_sync_status = 'error', last_sync_error = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .run(nowIso, errMsg, nowIso, nodeId);
+      .run(errMsg, nowIso, nodeId);
     return {
       ok: false,
       inboundCount: 0,
@@ -1974,12 +2291,10 @@ export async function scanNodesForImport(
           .find((c) => c.clientEmail.trim().length > 0)?.clientEmail;
         if (probeEmail !== undefined) {
           try {
-            remoteFactorByNodeId.set(
-              node.id,
-              await options.xuiClient.getPanelBillingFactor(auth, probeEmail),
-            );
+            const factor = await options.xuiClient.getPanelBillingFactor(auth, probeEmail);
+            if (factor !== null) remoteFactorByNodeId.set(node.id, factor);
           } catch {
-            remoteFactorByNodeId.set(node.id, 1);
+            // The quota suggestion stays unavailable without panel evidence.
           }
         }
       }
@@ -2086,11 +2401,11 @@ export async function scanNodesForImport(
     }
 
     const mult = d.node.billing_multiplier;
-    const remoteFactor = remoteFactorByNodeId.get(d.node.id) ?? 1;
+    const remoteFactor = d.client.panelBillingFactor ?? remoteFactorByNodeId.get(d.node.id);
     const currentUsed2xBytes = (d.client.rawUp + d.client.rawDown) * mult;
-    const suggestedQuota2xBytes = Math.round(
-      (d.client.totalBytes / remoteFactor) * mult,
-    );
+    const suggestedQuota2xBytes = d.client.totalBytes === 0 ? 0 : remoteFactor === undefined ? null :
+      Math.round((d.client.totalBytes / remoteFactor) * mult);
+    if (suggestedQuota2xBytes === null) warnings.push("panel_quota_unit_unproven");
     const suggestedCycleDays = Math.min(366, Math.max(0, d.client.resetDays));
     const suggestedEndsAt =
       d.client.expiryTimeMs > 0
@@ -2409,6 +2724,9 @@ export async function importSelectedTrafficAccounts(
         if (!["primary", "live", "app", "backup"].includes(role)) {
           throw new TrafficControlDomainError(400, "invalid_binding_role");
         }
+        if (!hasVerifiedXuiCounters(remote)) {
+          throw new TrafficControlDomainError(409, "panel_raw_counters_unavailable");
+        }
         resolvedBindings.push({ node, remote, role });
         if (group.importCurrentUsage !== false) {
           initialUsed2xBytes +=
@@ -2699,11 +3017,242 @@ function computeEffectiveExpiry(row: JoinedAccountRow): {
   };
 }
 
+type EnableReadback = { readonly bindingId: number; readonly state: "enabled" | "disabled" | "unconfirmed" };
+type EnableMode = "automatic" | "manual";
+type EnableRuntime = Pick<TrafficServiceRuntimeOptions, "database" | "encKeyring" | "xuiClient" | "now">;
+
+const enableInFlight = new WeakMap<DatabaseConnection, Map<number, {
+  readonly cancel: () => void;
+  readonly finished: Promise<void>;
+}>>();
+
+function isExpectedEnableLeg(binding: JoinedBindingRow): boolean {
+  return binding.remote_enabled === 1 || binding.route_status !== "pending_idle_apply";
+}
+
+export function pendingTrafficEnableMode(database: DatabaseConnection, accountId: number): EnableMode | null {
+  return readPendingTrafficEnable(database, accountId)?.mode ?? null;
+}
+
+export function pendingTrafficEnableIsRevoked(
+  database: DatabaseConnection, accountId: number, expired: boolean, overQuota: boolean,
+): boolean {
+  const pending = readPendingTrafficEnable(database, accountId);
+  return pending !== null && (expired && pending.requireUnexpired === true ||
+    overQuota && pending.requireAvailableQuota === true);
+}
+
+function lastTrafficEnableEvent(database: DatabaseConnection, accountId: number) {
+  return queryFirst<{ event_type: string; details_json: string | null }>(database,
+    `SELECT event_type, details_json FROM traffic_control_events WHERE account_id = ?
+      AND event_type IN ('auto_enable_unconfirmed', 'manual_enable_unconfirmed', 'auto_reenabled_after_renewal',
+        'manual_enable', 'manual_disable', 'manual_disable_unconfirmed', 'auto_disabled',
+        'enable_revocation_confirmed')
+      ORDER BY id DESC LIMIT 1`,
+    accountId,
+  );
+}
+
+export function hasPendingManualTrafficDisable(database: DatabaseConnection, accountId: number): boolean {
+  return lastTrafficEnableEvent(database, accountId)?.event_type === "manual_disable_unconfirmed";
+}
+
+function readPendingTrafficEnable(database: DatabaseConnection, accountId: number) {
+  const event = lastTrafficEnableEvent(database, accountId);
+  if (!event || (event.event_type !== "auto_enable_unconfirmed" && event.event_type !== "manual_enable_unconfirmed")) return null;
+  const mode: EnableMode = event.event_type === "auto_enable_unconfirmed" ? "automatic" : "manual";
+  try {
+    const { bindings, requireUnexpired, requireAvailableQuota } = JSON.parse(event.details_json ?? "{}") as {
+      bindings?: EnableReadback[]; requireUnexpired?: boolean; requireAvailableQuota?: boolean;
+    };
+    return { mode, requireUnexpired, requireAvailableQuota, bindings: Array.isArray(bindings) ? bindings.filter((binding) =>
+      binding && Number.isSafeInteger(binding.bindingId) &&
+      (binding.state === "enabled" || binding.state === "disabled" || binding.state === "unconfirmed")) : [] };
+  } catch {
+    return { mode, requireUnexpired: undefined, requireAvailableQuota: undefined, bindings: [] };
+  }
+}
+
+export async function confirmTrafficAccountEnable(
+  options: EnableRuntime,
+  accountId: number,
+  mode: EnableMode,
+  actorAdminId?: number,
+): Promise<TrafficAccountView> {
+  const { database } = options;
+  const start = getTrafficAccountOrThrow(database, accountId, options.now);
+  const previous = readPendingTrafficEnable(database, accountId);
+  let flights = enableInFlight.get(database);
+  if (!flights) {
+    flights = new Map();
+    enableInFlight.set(database, flights);
+  }
+  if (flights.has(accountId)) return start.view;
+
+  const observedEndsAt = start.view.effectiveEndsAt;
+  const originallyUnexpired = observedEndsAt === null || Date.parse(observedEndsAt) > resolveNow(options.now).getTime();
+  const originallyWithinQuota = start.view.totalQuotaBytes === 0 || start.view.cycleUsed2xBytes < start.view.totalQuotaBytes;
+  const requireUnexpired = mode === "automatic" || (previous?.mode === "manual"
+    ? previous.requireUnexpired ?? true : originallyUnexpired);
+  const requireAvailableQuota = mode === "automatic" || (previous?.mode === "manual"
+    ? previous.requireAvailableQuota ?? true : originallyWithinQuota);
+  const expected = start.bindings.filter(isExpectedEnableLeg);
+  let cancelled = false;
+  function canEnable() {
+    if (cancelled || automaticDisableInFlight.get(database)?.has(accountId) === true) return false;
+    const current = queryFirst<JoinedAccountRow>(database, `${JOINED_ACCOUNTS_QUERY} WHERE ta.id = ?`, accountId);
+    if (!current || current.status !== start.row.status ||
+        current.pending_disable_reason !== start.row.pending_disable_reason) return false;
+    const expiry = computeEffectiveExpiry(current).effectiveEndsAt;
+    const unexpired = expiry === null || Date.parse(expiry) > resolveNow(options.now).getTime();
+    const total = current.monthly_quota_bytes + current.extra_quota_bytes;
+    if (requireUnexpired && !unexpired || requireAvailableQuota && total > 0 && current.cycle_used_2x_bytes >= total) return false;
+    if (mode === "manual" && (expiry !== observedEndsAt || total !== start.view.totalQuotaBytes)) return false;
+    const bindings = database.prepare(`SELECT id, node_id, inbound_id, client_uuid, route_status
+      FROM traffic_account_bindings WHERE account_id = ? ORDER BY id ASC`).all(accountId) as
+      Pick<JoinedBindingRow, "id" | "node_id" | "inbound_id" | "client_uuid" | "route_status">[];
+    return bindings.length === start.bindings.length && bindings.every((binding, index) => {
+      const original = start.bindings[index];
+      return original && binding.id === original.id && binding.node_id === original.node_id &&
+        binding.inbound_id === original.inbound_id && binding.client_uuid === original.client_uuid &&
+        (binding.route_status === "pending_idle_apply") === (original.route_status === "pending_idle_apply");
+    });
+  }
+
+  if (!canEnable()) {
+    if (mode === "manual") throw new TrafficControlDomainError(409, "enable_confirmation_pending");
+    return start.view;
+  }
+  const pendingType = mode === "automatic" ? "auto_enable_unconfirmed" : "manual_enable_unconfirmed";
+  const fallback = expected.map(({ id }) =>
+    previous?.bindings.find((entry) => entry.bindingId === id) ?? { bindingId: id, state: "unconfirmed" as const });
+  const pendingEvent = (bindings: readonly EnableReadback[]) => recordTrafficEvent(database, {
+    accountId, actorAdminId, eventType: pendingType, summary: "Enable awaiting verified relay readback",
+    details: { bindings, requireUnexpired, requireAvailableQuota }, createdAt: resolveNow(options.now).toISOString(),
+  });
+  let finish: () => void = () => {};
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  flights.set(accountId, { cancel: () => { cancelled = true; }, finished });
+  try {
+    if (previous?.mode !== mode) pendingEvent(fallback);
+    const result = await reconcileAccountRemoteCaps(options, accountId, {
+      setEnabled: true, verifyEnable: canEnable,
+      forceSingleLegCapSync: mode === "automatic" && start.row.is_live_protected === 0,
+    });
+    const confirmed = canEnable() && !result.deferred &&
+      (start.bindings.length === 0 || expected.length > 0) && result.enableReadback.length === expected.length &&
+      result.enableReadback.every((entry) => entry.state === "enabled");
+    if (!confirmed) {
+      database.prepare("UPDATE traffic_accounts SET pending_remote_quota_sync = 1 WHERE id = ?").run(accountId);
+      if (!cancelled) pendingEvent(result.enableReadback.length === expected.length ? result.enableReadback : fallback);
+    } else {
+      const nowIso = resolveNow(options.now).toISOString();
+      database.transaction(() => {
+        database.prepare(`UPDATE traffic_accounts SET status = 'active',
+          pending_disable_reason = NULL, alert_expiry_target = NULL, updated_at = ? WHERE id = ?`).run(nowIso, accountId);
+        recordTrafficEvent(database, {
+          accountId, actorAdminId, eventType: mode === "automatic" ? "auto_reenabled_after_renewal" : "manual_enable",
+          summary: "All eligible relay bindings verified enabled",
+          details: { bindings: result.enableReadback, syncedLegs: result.syncedLegs, syncErrors: result.errors },
+          createdAt: nowIso,
+        });
+      })();
+    }
+  } finally {
+    flights.delete(accountId);
+    finish();
+  }
+  return getTrafficAccountOrThrow(database, accountId, options.now).view;
+}
+
+const automaticDisableInFlight = new WeakMap<DatabaseConnection, Set<number>>();
+
+export async function reconcileAutomaticAccountDisable(
+  options: TrafficServiceRuntimeOptions,
+  accountId: number,
+  canDisable: () => boolean,
+) {
+  let active = automaticDisableInFlight.get(options.database);
+  if (!active) {
+    active = new Set();
+    automaticDisableInFlight.set(options.database, active);
+  }
+  active.add(accountId);
+  try {
+    return await reconcileAccountRemoteCaps(options, accountId, { setEnabled: false, canDisable });
+  } finally {
+    active.delete(accountId);
+  }
+}
+
+function readAccountMeterIssues(database: DatabaseConnection, accountId: number) {
+  const held = queryFirst<{ details_json: string | null }>(database,
+    `SELECT details_json FROM traffic_control_events WHERE account_id = ? AND event_type = 'cycle_meter_quarantined'
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+    accountId,
+  );
+  let latestUnattributedSample: TrafficAccountView["latestUnattributedSample"] = null;
+  if (held?.details_json) {
+    try {
+      const details = JSON.parse(held.details_json) as {
+        rawDeltaUp?: number; rawDeltaDown?: number; weightedDelta?: number;
+        previousSampleAt?: string; sampleAt?: string;
+      };
+      const rawBytes = (details?.rawDeltaUp ?? Number.NaN) + (details?.rawDeltaDown ?? Number.NaN);
+      const weightedBytes = details?.weightedDelta ?? Number.NaN;
+      if (Number.isSafeInteger(rawBytes) && rawBytes >= 0 && Number.isSafeInteger(weightedBytes) && weightedBytes >= 0) {
+        const timestamp = (value?: string) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+        latestUnattributedSample = { from: timestamp(details.previousSampleAt), to: timestamp(details.sampleAt), rawBytes, weightedBytes };
+      }
+    } catch {
+      // Old event metadata may prove a hold without proving counts or time bounds.
+    }
+  }
+  const disable = queryFirst<{ event_type: string; details_json: string | null }>(database,
+    `SELECT event_type, details_json FROM traffic_control_events WHERE account_id = ? AND (
+      event_type IN ('auto_disable_unconfirmed', 'manual_disable_unconfirmed', 'auto_disabled', 'manual_disable',
+        'manual_enable', 'auto_reenabled_after_renewal', 'manual_enable_unconfirmed', 'auto_enable_unconfirmed',
+        'cycle_auto_reset', 'cycle_reset_manual')
+      OR (event_type IN ('quota_topup', 'expiry_extended') AND
+        CASE WHEN json_valid(details_json) THEN json_extract(details_json, '$.restoredActive') = 1
+          AND COALESCE(json_extract(details_json, '$.deferred'), 0) = 0
+          AND json_array_length(details_json, '$.syncErrors') = 0 ELSE 0 END)
+    ) ORDER BY id DESC LIMIT 1`,
+    accountId,
+  );
+  const disableConfirmationPending = disable?.event_type === "auto_disable_unconfirmed" ||
+    disable?.event_type === "manual_disable_unconfirmed";
+  let pendingDisableLegs: TrafficAccountView["pendingDisableLegs"] = [];
+  if (disableConfirmationPending && disable?.details_json) {
+    try {
+      const details = JSON.parse(disable.details_json) as { bindings?: unknown };
+      if (Array.isArray(details?.bindings)) {
+        pendingDisableLegs = details.bindings.filter((binding) => binding !== null &&
+          Number.isSafeInteger(binding.bindingId) &&
+          (binding.state === "disabled" || binding.state === "enabled" || binding.state === "unconfirmed"));
+      }
+    } catch {
+      // Older or malformed audit metadata cannot confirm a leg.
+    }
+  }
+  const enable = readPendingTrafficEnable(database, accountId);
+  return {
+    enableConfirmationPending: enable !== null,
+    enableRetryMode: enable?.mode ?? null,
+    pendingEnableLegs: enable?.bindings ?? [],
+    hasUnattributedCycleUsage: held !== undefined,
+    latestUnattributedSample,
+    disableConfirmationPending: disableConfirmationPending || automaticDisableInFlight.get(database)?.has(accountId) === true,
+    pendingDisableLegs,
+  };
+}
+
 function toAccountView(
   row: JoinedAccountRow,
   bindings: readonly JoinedBindingRow[],
   nowMs: number,
   notesMap: ReadonlyMap<string, ExitNoteRecord>,
+  meterIssues: ReturnType<typeof readAccountMeterIssues>,
 ): TrafficAccountView {
   const expiry = computeEffectiveExpiry(row);
   const totalQuotaBytes = row.monthly_quota_bytes + row.extra_quota_bytes;
@@ -2787,6 +3336,7 @@ function toAccountView(
     isLiveProtected: row.is_live_protected === 1,
     autoEnforce: row.auto_enforce === 1,
     pendingRemoteQuotaSync: row.pending_remote_quota_sync === 1,
+    ...meterIssues,
     status: row.status,
     pendingDisableReason: row.pending_disable_reason,
     lastLiveActivityAt: row.last_live_activity_at,
@@ -2797,6 +3347,12 @@ function toAccountView(
     updatedAt: row.updated_at,
     bindings: bindingViews,
   };
+}
+
+export function readTrafficAccountEffectiveState(database: DatabaseConnection, accountId: number) {
+  const row = queryFirst<JoinedAccountRow>(database, `${JOINED_ACCOUNTS_QUERY} WHERE ta.id = ?`, accountId);
+  if (!row) return null;
+  return { status: row.status, effectiveEndsAt: computeEffectiveExpiry(row).effectiveEndsAt };
 }
 
 export function listTrafficAccounts(
@@ -2824,7 +3380,7 @@ export function listTrafficAccounts(
     bindingsByAcct.set(b.account_id, arr);
   }
   return rows.map((r) =>
-    toAccountView(r, bindingsByAcct.get(r.id) ?? [], nowMs, notesMap),
+    toAccountView(r, bindingsByAcct.get(r.id) ?? [], nowMs, notesMap, readAccountMeterIssues(database, r.id)),
   );
 }
 
@@ -2856,7 +3412,7 @@ function getTrafficAccountOrThrow(
        ORDER BY b.id ASC`,
     )
     .all(accountId) as JoinedBindingRow[];
-  return { row, bindings, view: toAccountView(row, bindings, nowMs, notesMap) };
+  return { row, bindings, view: toAccountView(row, bindings, nowMs, notesMap, readAccountMeterIssues(database, row.id)) };
 }
 
 export function listLinkableServicesAndGrants(
@@ -3005,12 +3561,28 @@ async function reconcileAccountRemoteCaps(
     readonly resetTraffic?: boolean;
     readonly setEnabled?: boolean;
     readonly forceSingleLegCapSync?: boolean;
+    readonly canDisable?: () => boolean;
+    readonly verifyEnable?: () => boolean;
   } = {},
 ): Promise<{
   readonly syncedLegs: number;
+  readonly enableReadback: readonly EnableReadback[];
+  readonly verifiedDisabledLegs: number;
+  readonly physicalResetConfirmedLegs: number;
+  readonly disableReadback: readonly { readonly bindingId: number; readonly state: "disabled" | "enabled" | "unconfirmed" }[];
   readonly deferred: boolean;
   readonly errors: readonly string[];
 }> {
+  if (byRouterAccount(options.database, accountId)) {
+    return { syncedLegs: 0, verifiedDisabledLegs: 0, physicalResetConfirmedLegs: 0,
+      disableReadback: [], enableReadback: [], deferred: true, errors: [] };
+  }
+  if (action.setEnabled === true && (automaticDisableInFlight.get(options.database)?.has(accountId) === true ||
+      !action.verifyEnable && enableInFlight.get(options.database)?.has(accountId) === true)) {
+    options.database.prepare("UPDATE traffic_accounts SET pending_remote_quota_sync = 1 WHERE id = ?").run(accountId);
+    return { syncedLegs: 0, verifiedDisabledLegs: 0, physicalResetConfirmedLegs: 0,
+      disableReadback: [], enableReadback: [], deferred: true, errors: [] };
+  }
   const { row, bindings } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -3030,7 +3602,7 @@ async function reconcileAccountRemoteCaps(
         "UPDATE traffic_accounts SET last_synced_ends_at = ?, pending_remote_quota_sync = 0 WHERE id = ?",
       )
       .run(expiry.effectiveEndsAt, accountId);
-    return { syncedLegs: 0, deferred: false, errors: [] };
+    return { syncedLegs: 0, verifiedDisabledLegs: 0, physicalResetConfirmedLegs: 0, disableReadback: [], enableReadback: [], deferred: false, errors: [] };
   }
 
   for (const b of bindings) {
@@ -3054,8 +3626,15 @@ async function reconcileAccountRemoteCaps(
   }
 
   let syncedLegs = 0;
+  let physicalResetConfirmedLegs = 0;
+  const disableReadback = new Map<number, "disabled" | "enabled" | "unconfirmed">(
+    action.setEnabled === false ? bindings.map((binding) => [binding.id, "unconfirmed"]) : [],
+  );
   let deferredCapWrite = false;
   const errors: string[] = [];
+  const enableReadback = new Map<number, EnableReadback["state"]>(
+    action.verifyEnable ? bindings.filter(isExpectedEnableLeg).map((binding) => [binding.id, "unconfirmed"]) : [],
+  );
   const totalQuota2x = row.monthly_quota_bytes + row.extra_quota_bytes;
 
   for (const [nodeId, nodeBindings] of byNode) {
@@ -3074,61 +3653,80 @@ async function reconcileAccountRemoteCaps(
       continue;
     }
 
-    let remoteByUuid = new Map<string, XuiRemoteClient>();
-    let remoteByEmail = new Map<string, XuiRemoteClient>();
-    let probeEmailForFactor: string | undefined;
+    let findBound: ReturnType<typeof indexXuiClients>;
+    let supportedFactor: number | null = null;
+    let relayClients: readonly XuiRemoteClient[] = [];
     try {
       const inbounds = await options.xuiClient.listInbounds(auth);
-      for (const inb of inbounds) {
-        for (const c of inb.clients) {
-          if (probeEmailForFactor === undefined && c.clientEmail.trim().length > 0) {
-            probeEmailForFactor = c.clientEmail;
-          }
-          remoteByEmail.set(c.clientEmail.toLowerCase(), c);
-          remoteByUuid.set(`${inb.id}:${c.clientUuid.toLowerCase()}`, c);
-        }
+      findBound = indexXuiClients(inbounds);
+      relayClients = inbounds.flatMap((inbound) => inbound.clients);
+      const chosen = nodeBindings[0];
+      if (chosen && options.xuiClient.getPanelBillingFactor !== undefined) {
+        supportedFactor = await options.xuiClient.getPanelBillingFactor(auth, chosen.client_email).catch(() => null);
       }
     } catch (err) {
-      errors.push(
-        `${node.code}: ${err instanceof Error ? err.message.slice(0, 120) : "listInbounds failed"}`,
-      );
+      errors.push(`${node.code}: ${err instanceof Error ? err.message.slice(0, 120) : "listInbounds failed"}`);
       continue;
-    }
-
-    let remoteFactor = 1;
-    if (options.xuiClient.getPanelBillingFactor !== undefined) {
-      try {
-        remoteFactor = await options.xuiClient.getPanelBillingFactor(
-          auth,
-          nodeBindings[0]?.client_email ?? probeEmailForFactor,
-        );
-      } catch {
-        remoteFactor = 1;
-      }
     }
 
     for (const b of nodeBindings) {
       try {
-        const liveRemote =
-          remoteByUuid.get(`${b.inbound_id}:${b.client_uuid.toLowerCase()}`) ??
-          remoteByEmail.get(b.client_email.toLowerCase());
-        const targetEmail = liveRemote?.clientEmail ?? b.client_email;
-
-        let rawUsedOnLeg =
-          liveRemote !== undefined
-            ? liveRemote.rawUp + liveRemote.rawDown
-            : b.last_raw_up + b.last_raw_down;
+        const liveRemote = findBound(b.inbound_id, b.client_uuid, b.client_email);
+        if (liveRemote === undefined) {
+          errors.push(`${node.code}: client identity unverified`);
+          continue;
+        }
+        const targetEmail = liveRemote.clientEmail;
+        if (action.setEnabled === false && action.canDisable?.() === false) {
+          disableReadback.set(b.id, liveRemote.enabled ? "enabled" : "disabled");
+          errors.push(`${node.code}/${targetEmail}: automatic disable is no longer eligible`);
+          continue;
+        }
+        if (action.verifyEnable && !action.verifyEnable()) {
+          if (enableReadback.has(b.id)) enableReadback.set(b.id, liveRemote.enabled ? "enabled" : "disabled");
+          continue;
+        }
+        const remoteFactor = liveRemote.panelBillingFactor ?? supportedFactor;
+        let rawUsedOnLeg = liveRemote.rawUp + liveRemote.rawDown;
 
         if (action.resetTraffic === true) {
+          if (b.last_polled_at !== null && b.last_polled_at < row.cycle_started_at &&
+              hasVerifiedXuiCounters(liveRemote)) {
+            const rawDeltaUp = liveRemote.rawUp >= b.last_raw_up ? liveRemote.rawUp - b.last_raw_up : liveRemote.rawUp;
+            const rawDeltaDown = liveRemote.rawDown >= b.last_raw_down ? liveRemote.rawDown - b.last_raw_down : liveRemote.rawDown;
+            if (rawDeltaUp + rawDeltaDown > 0) {
+              options.database.transaction(() => {
+                recordTrafficEvent(options.database, {
+                  accountId, nodeId, eventType: "cycle_meter_quarantined",
+                  summary: "Meter delta held before physical cycle reset",
+                  details: { bindingId: b.id, rawDeltaUp, rawDeltaDown,
+                    weightedDelta: (rawDeltaUp + rawDeltaDown) * b.billing_multiplier,
+                    previousSampleAt: b.last_polled_at, sampleAt: nowIso, cycleStartedAt: row.cycle_started_at },
+                  createdAt: nowIso,
+                });
+                options.database.prepare(`UPDATE traffic_account_bindings
+                  SET last_raw_up = ?, last_raw_down = ?, last_polled_at = ? WHERE id = ?`)
+                  .run(liveRemote.rawUp, liveRemote.rawDown, nowIso, b.id);
+              })();
+            }
+          }
           await options.xuiClient.resetClientTraffic(auth, targetEmail);
+          const resetReadback = indexXuiClients(await options.xuiClient.listInbounds(auth))(
+            b.inbound_id, b.client_uuid, targetEmail,
+          );
+          if (!resetReadback || !hasVerifiedXuiCounters(resetReadback) || resetReadback.rawUp !== 0 || resetReadback.rawDown !== 0) {
+            errors.push(`${node.code}/${targetEmail}: physical reset baseline not confirmed`);
+            continue;
+          }
           rawUsedOnLeg = 0;
+          physicalResetConfirmedLegs += 1;
           options.database
             .prepare(
               `UPDATE traffic_account_bindings
-               SET last_raw_up = 0, last_raw_down = 0, current_up_kbps = 0, current_down_kbps = 0
+               SET last_raw_up = 0, last_raw_down = 0, current_up_kbps = 0, current_down_kbps = 0, last_polled_at = ?
                WHERE id = ?`,
             )
-            .run(b.id);
+            .run(resolveNow(options.now).toISOString(), b.id);
         }
 
         // Exact remote cap/expiry sync (never execute updateInboundClient while streaming >= 300 kbps)
@@ -3160,21 +3758,19 @@ async function reconcileAccountRemoteCaps(
               liveRemote.expiryTimeMs > 0 ||
               (action.forceSingleLegCapSync === true && effectiveEndsMs > 0);
 
-            if (shouldManageTotal) {
+            if (shouldManageTotal && totalQuota2x > 0 &&
+                (remoteFactor === null || !hasVerifiedXuiCounters(liveRemote))) {
+              deferredCapWrite = true;
+            } else if (shouldManageTotal) {
               const remaining2x = Math.max(
                 0,
                 totalQuota2x - row.cycle_used_2x_bytes,
               );
-              const targetTotal =
-                totalQuota2x === 0
-                  ? 0
-                  : Math.round(
-                      rawUsedOnLeg * remoteFactor +
-                        Math.ceil(
-                          (remaining2x / node.billing_multiplier) * remoteFactor,
-                        ),
-                    );
-              if (targetTotal !== liveRemote.totalBytes) {
+              const targetTotal = totalQuota2x === 0 ? 0 :
+                rawUsedOnLeg * remoteFactor! + Math.ceil(remaining2x * remoteFactor! / node.billing_multiplier);
+              if (totalQuota2x > 0 && targetTotal <= 0) {
+                deferredCapWrite = true;
+              } else if (targetTotal !== liveRemote.totalBytes) {
                 desiredTotalBytes = targetTotal;
                 desiredQuotaSync2x = {
                   unlimited: totalQuota2x === 0,
@@ -3215,12 +3811,57 @@ async function reconcileAccountRemoteCaps(
           }
         }
 
-        if (action.setEnabled !== undefined) {
-          await options.xuiClient.bulkSetEnable(
-            auth,
-            [targetEmail],
-            action.setEnabled,
-          );
+        if (
+          action.setEnabled !== undefined &&
+          !(
+            action.setEnabled === true &&
+            b.remote_enabled === 0 &&
+            b.route_status === "pending_idle_apply"
+          )
+        ) {
+          if (action.setEnabled === false) {
+            if (liveRemote.enabled) {
+              if (action.canDisable?.() === false) {
+                disableReadback.set(b.id, "enabled");
+                errors.push(`${node.code}/${targetEmail}: automatic disable is no longer eligible`);
+                continue;
+              }
+              await options.xuiClient.bulkSetEnable(auth, [targetEmail], false);
+              const readback = indexXuiClients(await options.xuiClient.listInbounds(auth))(
+                b.inbound_id, b.client_uuid, targetEmail,
+              );
+              if (!readback || readback.enabled) {
+                disableReadback.set(b.id, readback ? "enabled" : "unconfirmed");
+                errors.push(`${node.code}/${targetEmail}: disable readback not confirmed`);
+                continue;
+              }
+            }
+            disableReadback.set(b.id, "disabled");
+          } else if (action.verifyEnable) {
+            if (!liveRemote.enabled) {
+              if (!action.verifyEnable() || relayClients.filter((remote) =>
+                remote.clientEmail.toLowerCase() === targetEmail.toLowerCase()).length !== 1) {
+                enableReadback.set(b.id, "disabled");
+                continue;
+              }
+              await options.xuiClient.bulkSetEnable(auth, [targetEmail], true);
+              const readback = indexXuiClients(await options.xuiClient.listInbounds(auth))(
+                b.inbound_id, b.client_uuid, targetEmail,
+              );
+              if (!readback || !readback.enabled) {
+                enableReadback.set(b.id, readback ? "disabled" : "unconfirmed");
+                if (readback) {
+                  options.database.prepare("UPDATE traffic_account_bindings SET remote_enabled = 0, updated_at = ? WHERE id = ?")
+                    .run(nowIso, b.id);
+                }
+                errors.push(`${node.code}/${targetEmail}: enable readback not confirmed`);
+                continue;
+              }
+            }
+            enableReadback.set(b.id, "enabled");
+          } else {
+            await options.xuiClient.bulkSetEnable(auth, [targetEmail], true);
+          }
           options.database
             .prepare(
               "UPDATE traffic_account_bindings SET remote_enabled = ?, updated_at = ? WHERE id = ?",
@@ -3237,7 +3878,9 @@ async function reconcileAccountRemoteCaps(
     }
   }
 
-  if (deferredCapWrite || errors.length > 0) {
+  const verifiedDisabledLegs = Array.from(disableReadback.values()).filter((state) => state === "disabled").length;
+  if (deferredCapWrite || errors.length > 0 || verifiedDisabledLegs < disableReadback.size ||
+      [...enableReadback.values()].some((state) => state !== "enabled")) {
     options.database
       .prepare(
         "UPDATE traffic_accounts SET pending_remote_quota_sync = 1 WHERE id = ?",
@@ -3251,7 +3894,10 @@ async function reconcileAccountRemoteCaps(
       .run(expiry.effectiveEndsAt, accountId);
   }
 
-  return { syncedLegs, deferred: deferredCapWrite, errors };
+  return { syncedLegs, verifiedDisabledLegs, physicalResetConfirmedLegs,
+    disableReadback: Array.from(disableReadback, ([bindingId, state]) => ({ bindingId, state })),
+    enableReadback: Array.from(enableReadback, ([bindingId, state]) => ({ bindingId, state })),
+    deferred: deferredCapWrite, errors };
 }
 
 async function resolveValidatedBuyerDeliveryTarget(
@@ -3390,6 +4036,7 @@ export async function deliverTrafficAccountToBuyer(
   if (!delivery.enabled) {
     return getTrafficAccountOrThrow(options.database, accountId, options.now).view;
   }
+  requireConfirmedAdminDelivery(options.database, accountId);
   const { row } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -4060,6 +4707,9 @@ export async function resetTrafficAccountCycle(
   accountId: number,
   adminUserId: number,
 ): Promise<TrafficAccountView> {
+  if (byRouterAccount(options.database, accountId)) {
+    throw new TrafficControlDomainError(409, "router_slot_managed_operation_required");
+  }
   const { row } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -4139,6 +4789,12 @@ export async function setTrafficAccountManualEnable(
   enable: boolean,
   adminUserId: number,
 ): Promise<TrafficAccountView> {
+  if (byRouterAccount(options.database, accountId)) {
+    throw new TrafficControlDomainError(409, "router_slot_managed_operation_required");
+  }
+  if (enable && automaticDisableInFlight.get(options.database)?.has(accountId)) {
+    throw new TrafficControlDomainError(409, "shutdown_confirmation_pending");
+  }
   const { row, bindings } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -4154,12 +4810,33 @@ export async function setTrafficAccountManualEnable(
     });
   }
 
+  if (enable) return confirmTrafficAccountEnable(options, accountId, "manual", adminUserId);
+  recordTrafficEvent(options.database, {
+    accountId, eventType: "manual_disable_unconfirmed", actorAdminId: adminUserId,
+    summary: "Manual disable requested",
+    createdAt: resolveNow(options.now).toISOString(),
+  });
+  const activation = enableInFlight.get(options.database)?.get(accountId);
+  if (activation) {
+    activation.cancel();
+    await activation.finished;
+  }
+
   const now = resolveNow(options.now);
   const nowIso = now.toISOString();
 
   const syncResult = await reconcileAccountRemoteCaps(options, accountId, {
-    setEnabled: enable,
+    setEnabled: false,
   });
+  if (syncResult.verifiedDisabledLegs < bindings.length) {
+    recordTrafficEvent(options.database, {
+      accountId, eventType: "manual_disable_unconfirmed", actorAdminId: adminUserId,
+      summary: "Manual disable awaiting verified relay readback",
+      details: { bindings: syncResult.disableReadback, expectedLegs: bindings.length },
+      createdAt: nowIso,
+    });
+    throw new TrafficControlDomainError(502, "remote_sync_failed", "Disable not confirmed on all relay bindings");
+  }
   if (syncResult.syncedLegs === 0 && bindings.length > 0) {
     throw new TrafficControlDomainError(
       502,
@@ -4168,7 +4845,7 @@ export async function setTrafficAccountManualEnable(
     );
   }
 
-  const nextStatus: TrafficAccountStatus = enable ? "active" : "disabled_manual";
+  const nextStatus: TrafficAccountStatus = "disabled_manual";
   const tx = options.database.transaction(() => {
     options.database
       .prepare(
@@ -4179,9 +4856,9 @@ export async function setTrafficAccountManualEnable(
       .run(nextStatus, nowIso, accountId);
     recordTrafficEvent(options.database, {
       accountId,
-      eventType: enable ? "manual_enable" : "manual_disable",
+      eventType: "manual_disable",
       actorAdminId: adminUserId,
-      summary: `${enable ? "Hot-enabled" : "Hot-disabled"} ${row.account_key} (0 Xray restart)`,
+      summary: `Hot-disabled ${row.account_key} (0 Xray restart)`,
       details: {
         syncedLegs: syncResult.syncedLegs,
         syncErrors: syncResult.errors,
@@ -4192,6 +4869,28 @@ export async function setTrafficAccountManualEnable(
   tx();
 
   return getTrafficAccountOrThrow(options.database, accountId, options.now).view;
+}
+
+function requireConfirmedAdminDelivery(database: DatabaseConnection, accountId: number): void {
+  const state = readAccountMeterIssues(database, accountId);
+  if (state.enableConfirmationPending) throw new TrafficControlDomainError(409, "enable_confirmation_pending");
+  if (state.disableConfirmationPending) {
+    throw new TrafficControlDomainError(409, "shutdown_confirmation_pending");
+  }
+}
+
+function hasDeliverableMobileBinding(database: DatabaseConnection, accountId: number): boolean {
+  const mobileBinding = queryFirst<{ readonly id: number }>(
+    database,
+    `SELECT b.id FROM traffic_account_bindings b JOIN traffic_accounts a ON a.id = b.account_id
+     WHERE b.account_id = ? AND a.status IN ('active', 'pending_offair_disable')
+       AND b.exclude_from_sub = 0 AND b.remote_enabled = 1
+       AND b.route_status <> 'blackhole_blocked'
+       AND (b.route_status <> 'pending_idle_apply' OR b.exit_group_key IS NOT NULL)
+     LIMIT 1`,
+    accountId,
+  );
+  return mobileBinding !== undefined;
 }
 
 export function ensureOrRotateTrafficAccountSubToken(
@@ -4222,6 +4921,11 @@ export function ensureOrRotateTrafficAccountSubToken(
   );
   if (acct === undefined) {
     throw new TrafficControlDomainError(404, "account_not_found");
+  }
+
+  requireConfirmedAdminDelivery(database, accountId);
+  if (!hasDeliverableMobileBinding(database, accountId)) {
+    throw new TrafficControlDomainError(409, "mobile_subscription_unavailable");
   }
 
   if (
@@ -4511,7 +5215,10 @@ export async function resolveAggregatedTrafficSubscription(
   ) {
     const byNode = new Map<number, JoinedBindingRow[]>();
     for (const b of bindings) {
-      if (b.remote_enabled === 0) continue;
+      // Keep an already applied route during off-air deferral, but withhold a new route
+      // until its first application. This also protects already-issued subscription URLs.
+      if (b.route_status === "pending_idle_apply" && b.exit_group_key === null) continue;
+      if (b.remote_enabled === 0 || b.route_status === "blackhole_blocked") continue;
       if (b.exclude_from_sub === 1) continue;
       const list = byNode.get(b.node_id) ?? [];
       list.push(b);
@@ -4654,6 +5361,8 @@ export interface NodeProvisioningInboundOption {
   readonly port: number;
   readonly protocol: string;
   readonly remark: string;
+  readonly tag?: string;
+  readonly security?: string;
   readonly defaultFlow: string;
   readonly requiresRoutingConfirm: boolean;
   readonly clientCount: number;
@@ -4772,6 +5481,8 @@ export async function listXuiNodeProvisioningOptions(
       port: inb.port,
       protocol: inb.protocol,
       remark: inb.remark,
+      ...(inb.tag !== undefined ? { tag: inb.tag } : {}),
+      ...(inb.security !== undefined ? { security: inb.security } : {}),
       defaultFlow: inb.defaultFlow,
       requiresRoutingConfirm: inb.requiresRoutingConfirm,
       clientCount: inb.clients.length,
@@ -4858,6 +5569,8 @@ export type AddTrafficLegInput =
       readonly terminalProfile?: TrafficTerminalProfile;
       readonly targetExitKey?: string | null;
       readonly confirmPort443Routing?: boolean;
+      readonly holdUntilRouteApplied?: boolean;
+      readonly verifiedOutboundTag?: string;
       readonly excludeFromSub?: boolean;
     };
 
@@ -4882,6 +5595,9 @@ export async function addBindingToTrafficAccount(
   input: AddTrafficLegInput,
   adminUserId: number,
 ): Promise<TrafficAccountView> {
+  if (byRouterAccount(options.database, accountId)) {
+    throw new TrafficControlDomainError(409, "router_slot_managed_operation_required");
+  }
   const { row: acct, bindings: existingBindings } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -4980,6 +5696,13 @@ export async function addBindingToTrafficAccount(
       }
     }
 
+    if (resolvedRoute.exitGroupKey !== null) {
+      assertResidentialExitAssignable(options.database, resolvedRoute.exitGroupKey, accountId, {
+        sourceIsWgCarrier: resolvedRoute.isWgCarrierOnly,
+        expiryOnly: true, nowMs: resolveNow(options.now).getTime(),
+      });
+    }
+
     const excludeFromSub =
       input.excludeFromSub !== undefined
         ? input.excludeFromSub
@@ -4989,8 +5712,12 @@ export async function addBindingToTrafficAccount(
           ? 1
           : 0;
 
+    const baselineVerified = hasVerifiedXuiCounters(matched);
+    if (!baselineVerified && input.importCurrentUsage === true) {
+      throw new TrafficControlDomainError(409, "panel_raw_counters_unavailable");
+    }
     const addedUsed2x =
-      input.importCurrentUsage !== false
+      baselineVerified && input.importCurrentUsage !== false
         ? (matched.rawUp + matched.rawDown) * node.billing_multiplier
         : 0;
 
@@ -5020,10 +5747,10 @@ export async function addBindingToTrafficAccount(
           resolvedRoute.outboundTag,
           resolvedRoute.routeStatus,
           excludeFromSub,
-          matched.rawUp,
-          matched.rawDown,
+          baselineVerified ? matched.rawUp : 0,
+          baselineVerified ? matched.rawDown : 0,
           matched.enabled ? 1 : 0,
-          nowIso,
+          baselineVerified ? nowIso : null,
           nowIso,
           nowIso,
         );
@@ -5130,13 +5857,16 @@ export async function addBindingToTrafficAccount(
       readonly outboundTag: string;
       readonly isWgCarrierOnly: boolean;
     } | null = null;
+    let createSafeHoldDisabled = requestedExitKey !== null && input.holdUntilRouteApplied === true;
 
     if (requestedExitKey !== null) {
+      requireNodeRoutingEvidence(options.database, node.id, now.getTime());
       assertResidentialExitAssignable(
         options.database,
         requestedExitKey,
         accountId,
         {
+          nowMs: now.getTime(),
           isBackupLeg: isBackupBindingLeg(role, clientEmail),
           sourceIsWgCarrier:
             input.terminalProfile === "wg_carrier"
@@ -5172,14 +5902,13 @@ export async function addBindingToTrafficAccount(
           "3x-ui node did not return an Xray routing template",
         );
       }
-      // Hard anti-leak lock: if an active stream prevents immediate Xray route reload on :443,
-      // verify that :443 has a trailing -> blocked catch-all so the deferred client can NEVER leak datacenter IP!
+      const preStreamState = evaluateNodeStreamActivity(
+        options.database,
+        node.id,
+        now.getTime(),
+      );
       if (targetInbound.port === 443) {
-        const preStreamState = evaluateNodeStreamActivity(
-          options.database,
-          node.id,
-          now.getTime(),
-        );
+        // Hard anti-leak lock on :443: verify that :443 has a trailing -> blocked catch-all so deferred client never leaks datacenter IP!
         if (
           !preStreamState.isSafeToRestartXray &&
           !hasPort443CatchAllBlackhole(preFetchedTemplate.xraySettingJson)
@@ -5190,17 +5919,42 @@ export async function addBindingToTrafficAccount(
             "Active stream on relay node and :443 template lacks catch-all blackhole rule; refusing deferred :443 client creation to prevent datacenter IP leak",
           );
         }
+      } else if (
+        !preStreamState.isSafeToRestartXray &&
+        !hasInboundCatchAllBlackhole(
+          preFetchedTemplate.xraySettingJson,
+          targetInbound.port,
+          targetInbound.tag,
+        )
+      ) {
+        // Safe-hold lock on non-blackholed ports (e.g. xjp1/xg1zx/mg1 :1000x):
+        // create client disabled (enable: false) so it can NEVER fall through to another customer's port-wide exit
+        // until applyPendingRoutesForNode writes the per-user route and enables the client in the same off-air tick!
+        createSafeHoldDisabled = true;
       }
+      const blockQuicUdp = shouldBlockQuicUdpForExitKey(
+        options.database,
+        requestedExitKey,
+      );
       try {
         prePatchedRoute = applySurgicalPort443ClientRoute(
           preFetchedTemplate.xraySettingJson,
           {
             clientEmail,
             exitKey: requestedExitKey,
+            ...(input.verifiedOutboundTag
+              ? { explicitOutboundTag: input.verifiedOutboundTag }
+              : {}),
             role,
             channelMode: requestedChannelMode,
+            inboundPort: targetInbound.port,
+            inboundTag: targetInbound.tag ?? null,
+            blockQuicUdp,
           },
         );
+        if (input.verifiedOutboundTag && prePatchedRoute.outboundTag !== input.verifiedOutboundTag) {
+          throw new Error("Verified residential outbound is missing from the active route");
+        }
       } catch (err) {
         throw new TrafficControlDomainError(
           400,
@@ -5225,33 +5979,17 @@ export async function addBindingToTrafficAccount(
     // multi-leg pooled or live-protected accounts set 0 on single node to prevent unilateral/10s premature cutoff!
     const willBeSingleOrdinaryLeg =
       existingBindings.length === 0 && acct.is_live_protected === 0;
-    let remoteFactor = 1;
-    if (
-      willBeSingleOrdinaryLeg &&
-      options.xuiClient.getPanelBillingFactor !== undefined
-    ) {
-      const probeEmail = remoteInbounds
-        .flatMap((i) => i.clients)
+    let remoteFactor: number | null = null;
+    if (willBeSingleOrdinaryLeg && options.xuiClient.getPanelBillingFactor !== undefined) {
+      const probeEmail = remoteInbounds.flatMap((i) => i.clients)
         .find((c) => c.clientEmail.trim().length > 0)?.clientEmail;
-      try {
-        remoteFactor = await options.xuiClient.getPanelBillingFactor(
-          auth,
-          probeEmail,
-        );
-      } catch {
-        remoteFactor = 1;
-      }
+      remoteFactor = await options.xuiClient.getPanelBillingFactor(auth, probeEmail).catch(() => null);
     }
     const expiry = computeEffectiveExpiry(acct);
     const totalQuota2x = acct.monthly_quota_bytes + acct.extra_quota_bytes;
-    const initialRemoteTotalBytes =
-      willBeSingleOrdinaryLeg && totalQuota2x > 0
-        ? Math.ceil(
-            (Math.max(0, totalQuota2x - acct.cycle_used_2x_bytes) /
-              node.billing_multiplier) *
-              remoteFactor,
-          )
-        : 0;
+    const initialRemoteTotalBytes = willBeSingleOrdinaryLeg && totalQuota2x > 0 && remoteFactor !== null
+      ? Math.ceil(Math.max(0, totalQuota2x - acct.cycle_used_2x_bytes) * remoteFactor / node.billing_multiplier)
+      : willBeSingleOrdinaryLeg && totalQuota2x > 0 ? undefined : 0;
     const initialRemoteExpiryMs =
       willBeSingleOrdinaryLeg &&
       expiry.effectiveEndsAt !== null &&
@@ -5262,6 +6000,13 @@ export async function addBindingToTrafficAccount(
     const requestedUuid = randomUUID();
     const requestedSubId = randomBytes(8).toString("hex");
 
+    if (requestedExitKey !== null) {
+      assertResidentialExitAssignable(options.database, requestedExitKey, accountId, {
+        sourceIsWgCarrier: input.terminalProfile === "wg_carrier",
+        expiryOnly: true, nowMs: resolveNow(options.now).getTime(),
+      });
+    }
+
     try {
       await options.xuiClient.addInboundClient(auth, {
         inboundId: targetInbound.id,
@@ -5271,8 +6016,9 @@ export async function addBindingToTrafficAccount(
         subId: requestedSubId,
         flow: effectiveFlow,
         comment,
-        totalBytes: initialRemoteTotalBytes,
+        ...(initialRemoteTotalBytes === undefined ? {} : { totalBytes: initialRemoteTotalBytes }),
         expiryTimeMs: initialRemoteExpiryMs,
+        ...(createSafeHoldDisabled ? { enable: false } : {}),
       });
     } catch (err) {
       throw new TrafficControlDomainError(
@@ -5280,6 +6026,10 @@ export async function addBindingToTrafficAccount(
         "remote_sync_failed",
         err instanceof Error ? err.message : "Failed to create client on 3x-ui",
       );
+    }
+
+    if (willBeSingleOrdinaryLeg && totalQuota2x > 0 && remoteFactor === null) {
+      options.database.prepare("UPDATE traffic_accounts SET pending_remote_quota_sync = 1 WHERE id = ?").run(accountId);
     }
 
     // Blueprint §4.1 Warning #1: read back actual persisted UUID & subId from 3x-ui!
@@ -5317,7 +6067,7 @@ export async function addBindingToTrafficAccount(
         node.id,
         now.getTime(),
       );
-      if (streamState.isSafeToRestartXray) {
+      if (streamState.isSafeToRestartXray && getNodeRoutingEvidence(options.database, node.id, resolveNow(options.now).getTime()) === "ready") {
         try {
           await options.xuiClient.updateXrayTemplate!(auth, {
             xraySettingJson: prePatchedRoute.xraySettingJson,
@@ -5335,9 +6085,17 @@ export async function addBindingToTrafficAccount(
             node.id,
             parseXrayResidentialTopology(prePatchedRoute.xraySettingJson).exitGroups,
           );
+          if (createSafeHoldDisabled) {
+            await options.xuiClient.bulkSetEnable(auth, [clientEmail], true);
+            createSafeHoldDisabled = false;
+          }
         } catch (err) {
           // Client was already created via addInboundClient; keep binding tracked as pending_idle_apply so it isn't orphaned!
           finalRouteStatus = "pending_idle_apply";
+          if (createSafeHoldDisabled) {
+            finalExitGroupKey = null;
+            finalOutboundTag = null;
+          }
           finalDesiredExitKey = prePatchedRoute.exitGroupKey;
           deferredReason =
             err instanceof Error ? err.message : "Xray route update failed";
@@ -5407,7 +6165,7 @@ export async function addBindingToTrafficAccount(
              exit_group_key, outbound_tag, route_status, desired_exit_group_key, exclude_from_sub,
              last_raw_up, last_raw_down, current_up_kbps, current_down_kbps,
              remote_enabled, last_polled_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 1, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?)`,
         )
         .run(
           accountId,
@@ -5425,6 +6183,7 @@ export async function addBindingToTrafficAccount(
           finalRouteStatus,
           finalDesiredExitKey,
           excludeFromSub,
+          createSafeHoldDisabled ? 0 : 1,
           nowIso,
           nowIso,
           nowIso,
@@ -5504,6 +6263,7 @@ export async function createManagedTrafficAccount(
   },
   adminUserId: number,
   adminEmail = "admin@local",
+  onCreated?: (accountId: number, createdAt: string) => void,
 ): Promise<TrafficAccountView> {
   const accountKey = normalizeAccountKey(input.accountKey);
   assertNotProtectedProbe({ accountKey });
@@ -5594,6 +6354,7 @@ export async function createManagedTrafficAccount(
         nowIso,
       );
     accountId = Number(info.lastInsertRowid);
+    onCreated?.(accountId, nowIso);
     recordTrafficEvent(options.database, {
       accountId,
       eventType: "account_created",
@@ -5618,7 +6379,7 @@ export async function createManagedTrafficAccount(
         adminUserId,
       );
     }
-    if (input.deliverToBuyer?.enabled === true) {
+    if (input.deliverToBuyer?.enabled === true && hasDeliverableMobileBinding(options.database, accountId)) {
       await deliverTrafficAccountToBuyer(options, accountId, input.deliverToBuyer, {
         adminUserId,
         adminEmail,
@@ -5639,6 +6400,33 @@ export async function createManagedTrafficAccount(
   }
 
   return getTrafficAccountOrThrow(options.database, accountId, options.now).view;
+}
+
+function shouldBlockQuicUdpForExitKey(
+  database: DatabaseConnection,
+  exitKeyRaw: string,
+): boolean {
+  const key = exitKeyRaw.trim().toLowerCase();
+  if (key.length === 0) return false;
+  const hostOnly = key.replace(/:\d+$/, "");
+  const row = queryFirst<{
+    readonly protocol: string;
+    readonly cipher_or_flow: string | null;
+  }>(
+    database,
+    `SELECT protocol, cipher_or_flow FROM residential_exits
+     WHERE exit_key = ? OR exit_key = ?
+     ORDER BY CASE WHEN exit_key = ? THEN 0 ELSE 1 END
+     LIMIT 1`,
+    key,
+    hostOnly,
+    key,
+  );
+  return (
+    row !== undefined &&
+    row.protocol === "socks" &&
+    row.cipher_or_flow === "quic_blocked"
+  );
 }
 
 async function tryPruneDeletedPort443RoutesWhenIdle(
@@ -5663,7 +6451,7 @@ async function tryPruneDeletedPort443RoutesWhenIdle(
     node.id,
     now.getTime(),
   );
-  if (!streamState.isSafeToRestartXray) {
+  if (!streamState.isSafeToRestartXray || getNodeRoutingEvidence(options.database, node.id, now.getTime()) !== "ready") {
     return;
   }
   try {
@@ -5675,6 +6463,7 @@ async function tryPruneDeletedPort443RoutesWhenIdle(
       workingJson = removeSurgicalPort443ClientRoute(workingJson, email);
     }
     if (workingJson === snap.xraySettingJson) return;
+    requireNodeRoutingEvidence(options.database, node.id, resolveNow(options.now).getTime());
 
     await options.xuiClient.updateXrayTemplate(auth, {
       xraySettingJson: workingJson,
@@ -5717,6 +6506,9 @@ export async function removeBindingFromTrafficAccount(
   deleteRemoteClient: boolean,
   adminUserId: number,
 ): Promise<TrafficAccountView> {
+  if (byRouterAccount(options.database, accountId)) {
+    throw new TrafficControlDomainError(409, "router_slot_managed_operation_required");
+  }
   const { row: acct, bindings } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -5789,11 +6581,7 @@ export async function removeBindingFromTrafficAccount(
   tx();
   invalidateBindingShareLinksCache(options.database, bindingId);
 
-  if (
-    deleteRemoteClient &&
-    deletedOnNode !== null &&
-    target.inbound_port === 443
-  ) {
+  if (deleteRemoteClient && deletedOnNode !== null) {
     await tryPruneDeletedPort443RoutesWhenIdle(
       options,
       deletedOnNode,
@@ -5835,6 +6623,195 @@ export async function deleteTrafficAccount(
     });
   }
 
+  const slot = byRouterAccount(options.database, accountId);
+  if (slot) {
+    if (!deleteRemoteClients) throw new TrafficControlDomainError(409, "router_slot_remote_release_required");
+    const runtime = options.xuiClient.routerSlotRuntime;
+    if (!runtime?.readRetiredCounters) throw new TrafficControlDomainError(409, "router_hot_release_unavailable");
+    const plan = routerBindingPlan(slot);
+    const applied = plan.deferredDevicePeers ? appliedRouterOperations(options.database,slot.generation) : null;
+    const pairedForRelease = plan.peers.flatMap((peer) => {
+      if (!applied?.has(`add_peer:${peer.role}`)) return [];
+      const paired = plan.pairedPeers;
+      const owned = paired?.peers.find((entry) => entry.role === peer.role);
+      if (paired?.generation !== slot.generation || !owned || owned.cidr !== peer.cidr ||
+          owned.serverAddress !== peer.serverAddress || owned.clientAddress !== peer.clientAddress ||
+          owned.hostId !== peer.hostId || owned.carrierExitId !== peer.carrierExitId || owned.egressIp !== peer.egressIp ||
+          !owned.devicePublicKey || !runtime.writePairedPeer || !runtime.readPairedPeer) {
+        throw new TrafficControlDomainError(409,"router_hot_release_unavailable");
+      }
+      return [owned];
+    });
+    const getXrayTemplate = options.xuiClient.getXrayTemplate;
+    if (plan.fixedGroupId && (!runtime.readFixedTopology || !getXrayTemplate ||
+      plan.relays.some((relay) => !relay.fixedRoutingDigest || !relay.fixedInboundTag))) {
+      throw new TrafficControlDomainError(409,"router_hot_release_unavailable");
+    }
+    const ownedRelays = plan.relays.map((relay) => {
+      const node = queryFirst<XuiNodeRow>(options.database, "SELECT * FROM xui_nodes WHERE id=?", relay.nodeId);
+      if (!node) throw new TrafficControlDomainError(409,"router_relay_unavailable");
+      const auth = decryptNodeAuth(node,options.encKeyring);
+      if (routerManagementTarget(auth) !== relay.managementTarget ||
+          relay.physicalRelayIp !== undefined && canonicalRouterIp(node.relay_ip) !== relay.physicalRelayIp) {
+        throw new TrafficControlDomainError(409,"router_relay_changed");
+      }
+      return {relay,auth};
+    });
+    const now = () => resolveNow(options.now).toISOString();
+    try {
+      startRouterRelease(options.database,slot,plan,now());
+    } catch (error) {
+      if (error instanceof RouterSlotError) throw new TrafficControlDomainError(409,error.code);
+      throw error;
+    }
+    const checkpoints = new Map(bindings.map((b) => [b.client_uuid,b]));
+    const deliveryEntry = readRouterDelivery(options.database,accountId);
+    const delivery = deliveryEntry?.state;
+    const managedFormal = plan.managedMeter === true && delivery?.activatedAt !== undefined;
+    let expectedUsed = acct.cycle_used_2x_bytes;
+    const settledTrial = delivery && !delivery.activatedAt && delivery.trial?.closedAt
+      ? new Map(delivery.trial.finalCounters?.map((counter) => [counter.bindingId,counter])) : null;
+    const completed = new Set<string>();
+    const settlements = new Map<number,RouterRetirementProof>();
+    const matched = new Set<string>();
+    const assertLedgerCurrent = () => {
+      const currentAccount = getTrafficAccountOrThrow(options.database,accountId,options.now);
+      const current = currentAccount.row;
+      const lease = byRouterAccount(options.database,accountId);
+      if (lease?.state !== "releasing" || lease.generation !== slot.generation ||
+          lease.binding_plan_json !== slot.binding_plan_json ||
+          readRouterDelivery(options.database,accountId)?.revision !== deliveryEntry?.revision ||
+          current.cycle_started_at !== acct.cycle_started_at || current.cycle_reset_at !== acct.cycle_reset_at ||
+          current.cycle_days !== acct.cycle_days || current.cycle_used_2x_bytes !== expectedUsed ||
+          currentAccount.bindings.length !== checkpoints.size || currentAccount.bindings.some((row) => {
+            const before = checkpoints.get(row.client_uuid);
+            return !before || row.id !== before.id || row.node_id !== before.node_id ||
+              row.inbound_id !== before.inbound_id || row.client_email !== before.client_email ||
+              row.sub_id !== before.sub_id || row.billing_multiplier !== before.billing_multiplier ||
+              row.last_polled_at !== before.last_polled_at || row.last_raw_up !== before.last_raw_up ||
+              row.last_raw_down !== before.last_raw_down;
+          })) throw new RouterSlotError("router_retired_meter_unsettled");
+    };
+    try {
+      // Validate the entire group before the first client removal.
+      for (const {relay,auth} of ownedRelays) {
+        const readPersisted = getXrayTemplate && (() => getXrayTemplate.call(options.xuiClient,auth));
+        await requireRouterFixedRouting(runtime,auth,relay,readPersisted,options.xuiClient);
+      }
+      const closeAdmission = options.xuiClient.closeFixedRouterAdmission;
+      if (plan.fixedGroupId && closeAdmission) {
+        for (const {relay,auth} of ownedRelays) {
+          await performRouterMutation(options.database,slot.generation,"releasing",`close_admission:${relay.nodeId}`,now,
+            (fence) => closeAdmission(auth,fence,relay));
+        }
+      }
+      // Close and prove every relay before authorizing any removal.
+      // Historic/email checkpoints cannot settle a nonzero native meter.
+      for (const {relay,auth} of ownedRelays) {
+        const operation = `remove_relay:${relay.nodeId}`;
+        const terminal = await readRouterRetirement(runtime,auth,{generation:slot.generation,operation},relay);
+        for (const sample of terminal.counters) {
+          const bound = checkpoints.get(sample.clientUuid);
+          const trial = bound && settledTrial?.get(bound.id);
+          if (!bound || matched.has(sample.clientUuid) || bound.node_id !== relay.nodeId ||
+              bound.client_email !== sample.clientEmail || bound.sub_id !== sample.subId ||
+              bound.inbound_id !== sample.inboundId || bound.last_polled_at === null ||
+              (!managedFormal && ((settledTrial && !trial) || sample.rawUp !== (trial?.rawUp ?? bound.last_raw_up) ||
+                sample.rawDown !== (trial?.rawDown ?? bound.last_raw_down)))) {
+            throw new RouterSlotError("router_retired_meter_unsettled");
+          }
+          if (!managedFormal && (sample.rawUp !== 0 || sample.rawDown !== 0 || bound.last_raw_up !== 0 || bound.last_raw_down !== 0)) {
+            throw new RouterSlotError("router_retirement_meter_source_unproven");
+          }
+          matched.add(sample.clientUuid);
+        }
+        settlements.set(relay.nodeId,terminal);
+      }
+      options.database.transaction(() => {
+        assertLedgerCurrent();
+        if (matched.size !== checkpoints.size || settlements.size !== ownedRelays.length ||
+            (!managedFormal && acct.cycle_used_2x_bytes !== 0) || (plan.deferredDevicePeers === true &&
+              [...settlements.values()].some((proof) => !proof.managedInstance))) {
+          throw new RouterSlotError("router_retired_meter_unsettled");
+        }
+        if (managedFormal) {
+          const source = new Map<number,RouterManagedMeterProof>();
+          for (const [nodeId,proof] of settlements) {
+            if (!proof.managedInstance) throw new RouterSlotError("router_retirement_meter_source_unproven");
+            source.set(nodeId,{...proof,managedInstance:proof.managedInstance,
+              counters:proof.counters.map((counter) => ({...counter,phase:"terminal"}))});
+          }
+          const terminal = composeRouterMeter(options.database,accountId,slot.generation,source,now());
+          expectedUsed = commitRouterMeter(options.database,accountId,terminal,"retirement");
+          for (const row of getTrafficAccountOrThrow(options.database,accountId,options.now).bindings) {
+            checkpoints.set(row.client_uuid,row);
+          }
+        }
+        recordTrafficEvent(options.database,{accountId,actorAdminId:adminUserId,
+          eventType:"router_retirement_settled",summary:"Entire router cohort verified before remote removal",
+          details:{generation:slot.generation,bindingCount:matched.size,cycleStartedAt:acct.cycle_started_at,
+            addedTerminal2xBytes:expectedUsed-acct.cycle_used_2x_bytes},
+          createdAt:now()});
+      }).immediate();
+      for (const {relay,auth} of ownedRelays) {
+        assertLedgerCurrent();
+        const settlement = settlements.get(relay.nodeId)!;
+        const readPersisted = getXrayTemplate && (() => getXrayTemplate.call(options.xuiClient,auth));
+        await performRouterMutation(options.database,slot.generation,"releasing",settlement.operation,now,(fence) =>
+          runtime.writeRelay(auth,fence,{ action:plan.fixedGroupId ? "remove_fixed" : "remove",relay,settlement }));
+        await requireRouterFixedRouting(runtime,auth,relay,readPersisted,options.xuiClient);
+        await requireRouterRetirement(runtime,auth,settlement,relay,
+          (sample) => {
+            const row = checkpoints.get(sample.clientUuid);
+            return row?.last_raw_up === sample.rawUp && row.last_raw_down === sample.rawDown;
+          },settlement);
+        for (const client of relay.clients) completed.add(client.clientUuid);
+      }
+      if (plan.deferredDevicePeers) {
+        for (const owned of pairedForRelease) {
+          await performRouterMutation(options.database,slot.generation,"releasing",`remove_peer:${owned.role}`,now,
+            (fence) => runtime.writePairedPeer!(fence,owned,"remove"));
+          if (await awaitRouterRuntime(runtime.readPairedPeer!(slot.generation,owned)) !== null) {
+            throw new RouterSlotError("router_release_readback_unproven");
+          }
+        }
+      } else {
+        for (const peer of plan.peers) {
+          await performRouterMutation(options.database,slot.generation,"releasing",`remove_peer:${peer.role}`,now,(fence) =>
+            runtime.writePeer(fence,peer,"remove"));
+          if (await awaitRouterRuntime(runtime.readPeer(peer)) !== null) {
+            throw new RouterSlotError("router_release_readback_unproven");
+          }
+        }
+      }
+      finishRouterRelease(options.database,slot.generation,"releasing",now(),() => {
+        assertLedgerCurrent();
+        if (completed.size !== checkpoints.size) throw new RouterSlotError("router_retired_meter_unsettled");
+        recordTrafficEvent(options.database, { accountId, actorAdminId: adminUserId,
+          eventType: "router_slot_released", summary: "Router lease released after owned removal and meter settlement",
+          details: { generation: slot.generation, cycleUsed2xBytes: getTrafficAccountOrThrow(options.database,accountId,options.now).row.cycle_used_2x_bytes },
+          createdAt:now() });
+      });
+      if (runtime.releaseLocalGenerationScope) {
+        for (const { relay, auth } of ownedRelays) {
+          await awaitRouterRuntime(
+            runtime.releaseLocalGenerationScope(auth, slot.generation, relay),
+          ).catch(() => undefined);
+        }
+      }
+      for (const b of bindings) invalidateBindingShareLinksCache(options.database,b.id);
+      return;
+    } catch (error) {
+      freezeRouterLease(options.database,slot.generation,now());
+      if (error instanceof RouterSlotError && error.code === "router_retirement_meter_source_unproven") {
+        recordTrafficEvent(options.database,{accountId,actorAdminId:adminUserId,
+          eventType:"router_retirement_meter_unproven",summary:"Router retirement paused pending same-source accounting",
+          details:{generation:slot.generation},createdAt:now()});
+      }
+      throw new TrafficControlDomainError(502,"router_plan_manual_recovery");
+    }
+  }
+
   const deletedPort443ByNode = new Map<
     number,
     { readonly node: XuiNodeRow; readonly emails: string[] }
@@ -5854,14 +6831,12 @@ export async function deleteTrafficAccount(
           clientUuid: b.client_uuid,
           clientEmail: b.client_email,
         });
-        if (b.inbound_port === 443) {
-          const entry = deletedPort443ByNode.get(node.id) ?? {
-            node,
-            emails: [],
-          };
-          entry.emails.push(b.client_email);
-          deletedPort443ByNode.set(node.id, entry);
-        }
+        const entry = deletedPort443ByNode.get(node.id) ?? {
+          node,
+          emails: [],
+        };
+        entry.emails.push(b.client_email);
+        deletedPort443ByNode.set(node.id, entry);
       } catch (err) {
         throw new TrafficControlDomainError(
           502,
@@ -5925,6 +6900,9 @@ export async function updateTrafficBinding(
   },
   adminUserId: number,
 ): Promise<TrafficAccountView> {
+  if (byRouterAccount(options.database, accountId)) {
+    throw new TrafficControlDomainError(409, "router_slot_managed_operation_required");
+  }
   const { bindings } = getTrafficAccountOrThrow(
     options.database,
     accountId,
@@ -5989,13 +6967,7 @@ export async function updateTrafficBinding(
       : undefined;
 
   if (effectiveTargetExitKey !== undefined && effectiveTargetExitKey !== "") {
-    if (target.inbound_port !== 443) {
-      throw new TrafficControlDomainError(
-        400,
-        "exit_switch_requires_port_443",
-        "Surgical residential exit switching is only supported on :443 routed inbounds",
-      );
-    }
+    requireNodeRoutingEvidence(options.database, node.id, now.getTime());
     if (
       options.xuiClient.getXrayTemplate === undefined ||
       options.xuiClient.updateXrayTemplate === undefined
@@ -6013,10 +6985,14 @@ export async function updateTrafficBinding(
       );
     }
     let remoteClientFlow: string | null = null;
-    if (target.outbound_tag === null) {
+    let remoteInboundTag: string | null = null;
+    if (target.outbound_tag === null || target.inbound_port !== 443) {
       try {
         const remoteInbs = await options.xuiClient.listInbounds(auth);
         const matchInb = remoteInbs.find((i) => i.id === target.inbound_id);
+        if (matchInb?.tag !== undefined) {
+          remoteInboundTag = matchInb.tag;
+        }
         const matchClient = matchInb?.clients.find(
           (c) => c.clientEmail.trim().toLowerCase() === target.client_email.trim().toLowerCase(),
         );
@@ -6037,9 +7013,14 @@ export async function updateTrafficBinding(
       effectiveTargetExitKey,
       accountId,
       {
+        nowMs: resolveNow(options.now).getTime(),
         isBackupLeg: isBackupBindingLeg(nextRole, target.client_email),
         sourceIsWgCarrier: inheritedChannelMode === "wg_carrier",
       },
+    );
+    const blockQuicUdp = shouldBlockQuicUdpForExitKey(
+      options.database,
+      effectiveTargetExitKey,
     );
     let patched;
     try {
@@ -6048,6 +7029,9 @@ export async function updateTrafficBinding(
         exitKey: effectiveTargetExitKey,
         role: nextRole,
         channelMode: inheritedChannelMode,
+        inboundPort: target.inbound_port,
+        inboundTag: remoteInboundTag,
+        blockQuicUdp,
       });
     } catch (err) {
       throw new TrafficControlDomainError(
@@ -6066,7 +7050,7 @@ export async function updateTrafficBinding(
         node.id,
         now.getTime(),
       );
-      if (streamState.isSafeToRestartXray) {
+      if (streamState.isSafeToRestartXray && getNodeRoutingEvidence(options.database, node.id, resolveNow(options.now).getTime()) === "ready") {
         try {
           await options.xuiClient.updateXrayTemplate(auth, {
             xraySettingJson: patched.xraySettingJson,
@@ -6826,19 +7810,27 @@ async function applyPendingRoutesForNode(
   }
   const pendingRows = options.database
     .prepare(
-      `SELECT id, account_id, client_email, role, outbound_tag, exclude_from_sub, desired_exit_group_key
-       FROM traffic_account_bindings
-       WHERE node_id = ? AND route_status = 'pending_idle_apply' AND desired_exit_group_key IS NOT NULL
-       ORDER BY id ASC`,
+      `SELECT b.id, b.account_id, b.inbound_id, b.inbound_port, b.remote_enabled,
+              b.client_email, b.role, b.outbound_tag, b.exclude_from_sub, b.desired_exit_group_key,
+              a.status AS account_status
+       FROM traffic_account_bindings b
+       JOIN traffic_accounts a ON a.id = b.account_id
+       WHERE b.node_id = ? AND b.route_status = 'pending_idle_apply' AND b.desired_exit_group_key IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM router_slot_leases slot WHERE slot.account_id=b.account_id)
+       ORDER BY b.id ASC`,
     )
     .all(nodeId) as Array<{
     readonly id: number;
     readonly account_id: number;
+    readonly inbound_id: number;
+    readonly inbound_port: number;
+    readonly remote_enabled: 0 | 1;
     readonly client_email: string;
     readonly role: TrafficBindingRole;
     readonly outbound_tag: string | null;
     readonly exclude_from_sub: 0 | 1;
     readonly desired_exit_group_key: string;
+    readonly account_status: TrafficAccountStatus;
   }>;
 
   if (pendingRows.length === 0) {
@@ -6846,13 +7838,14 @@ async function applyPendingRoutesForNode(
   }
 
   const now = resolveNow(options.now);
+  requireNodeRoutingEvidence(options.database, nodeId, now.getTime());
   const nowIso = now.toISOString();
   const streamState = evaluateNodeStreamActivity(
     options.database,
     nodeId,
     now.getTime(),
   );
-  if (!streamState.isSafeToRestartXray && params.force !== true) {
+  if (streamState.routeSilencePending || !streamState.isSafeToRestartXray && params.force !== true) {
     return {
       appliedCount: 0,
       deferred: true,
@@ -6881,41 +7874,42 @@ async function applyPendingRoutesForNode(
 
   let workingJson = snap.xraySettingJson;
 
-  // Sweep stale :443 user entries for clients deleted while the node was streaming
-  const port443ClientFlowByEmail = new Map<string, string>();
+  // Sweep stale per-user entries for clients deleted while the node was streaming, and capture live client flow & inbound tags
+  const clientFlowByEmail = new Map<string, string>();
+  const inboundTagById = new Map<number, string>();
   try {
     const liveInbounds = await options.xuiClient.listInbounds(auth);
-    const activePort443Users = new Set<string>();
+    const activeUsersAllInbounds = new Set<string>();
     for (const inb of liveInbounds) {
-      if (!inb.enabled || inb.port !== 443) continue;
+      if (!inb.enabled) continue;
+      if (inb.tag !== undefined) {
+        inboundTagById.set(inb.id, inb.tag);
+      }
       for (const c of inb.clients) {
         const emailLower = c.clientEmail.trim().toLowerCase();
-        activePort443Users.add(emailLower);
+        activeUsersAllInbounds.add(emailLower);
         if (c.flow !== undefined) {
-          port443ClientFlowByEmail.set(emailLower, c.flow);
+          clientFlowByEmail.set(emailLower, c.flow);
         }
       }
     }
-    if (activePort443Users.size > 0) {
+    if (activeUsersAllInbounds.size > 0) {
+      const fixedEmails = knownRouterFixedEmails(options.database,nodeId);
       const parsedObj = JSON.parse(workingJson) as {
         routing?: { rules?: Array<{ inboundTag?: unknown; user?: unknown }> };
       };
-      const existingPort443RuleUsers = new Set<string>();
+      const deadRuleUsers = new Set<string>();
       for (const rule of parsedObj.routing?.rules ?? []) {
-        const tags = Array.isArray(rule.inboundTag)
-          ? rule.inboundTag.map((t) => String(t).toLowerCase())
-          : [];
-        if (!tags.some((t) => t.includes("443"))) continue;
         if (Array.isArray(rule.user)) {
           for (const u of rule.user) {
             const s = String(u).trim();
-            if (s !== "" && !activePort443Users.has(s.toLowerCase())) {
-              existingPort443RuleUsers.add(s);
+            if (s !== "" && !activeUsersAllInbounds.has(s.toLowerCase()) && !fixedEmails.has(s.toLowerCase())) {
+              deadRuleUsers.add(s);
             }
           }
         }
       }
-      for (const deadEmail of existingPort443RuleUsers) {
+      for (const deadEmail of deadRuleUsers) {
         workingJson = removeSurgicalPort443ClientRoute(workingJson, deadEmail);
       }
     }
@@ -6927,8 +7921,11 @@ async function applyPendingRoutesForNode(
     readonly bindingId: number;
     readonly accountId: number;
     readonly clientEmail: string;
+    readonly requestedExitKey: string;
+    readonly usesWgCarrier: boolean;
     readonly exitGroupKey: string;
     readonly outboundTag: string;
+    readonly shouldAutoEnableRemote: boolean;
   }> = [];
 
   for (const row of pendingRows) {
@@ -6936,30 +7933,74 @@ async function applyPendingRoutesForNode(
       outboundTag: row.outbound_tag,
       excludeFromSub: row.exclude_from_sub === 1,
       clientFlow:
-        port443ClientFlowByEmail.get(row.client_email.trim().toLowerCase()) ?? null,
+        clientFlowByEmail.get(row.client_email.trim().toLowerCase()) ?? null,
     });
+    try {
+      assertResidentialExitAssignable(options.database, row.desired_exit_group_key, row.account_id, {
+        isBackupLeg: isBackupBindingLeg(row.role, row.client_email),
+        sourceIsWgCarrier: inheritedChannelMode === "wg_carrier",
+        nowMs: resolveNow(options.now).getTime(),
+      });
+    } catch (error) {
+      if (error instanceof TrafficControlDomainError && error.code === "exit_upstream_expired") continue;
+      throw error;
+    }
     const patched = applySurgicalPort443ClientRoute(workingJson, {
       clientEmail: row.client_email,
       exitKey: row.desired_exit_group_key,
       role: row.role,
       channelMode: inheritedChannelMode,
+      inboundPort: row.inbound_port,
+      inboundTag: inboundTagById.get(row.inbound_id) ?? null,
+      blockQuicUdp: shouldBlockQuicUdpForExitKey(
+        options.database,
+        row.desired_exit_group_key,
+      ),
     });
     workingJson = patched.xraySettingJson;
     appliedResults.push({
       bindingId: row.id,
       accountId: row.account_id,
       clientEmail: row.client_email,
+      requestedExitKey: row.desired_exit_group_key,
+      usesWgCarrier: inheritedChannelMode === "wg_carrier",
       exitGroupKey: patched.exitGroupKey,
       outboundTag: patched.outboundTag,
+      shouldAutoEnableRemote:
+        row.remote_enabled === 0 &&
+        row.account_status === "active",
     });
   }
 
+  if (appliedResults.length === 0) {
+    return { appliedCount: 0, deferred: true, reason: "exit_upstream_expired" };
+  }
+  requireNodeRoutingEvidence(options.database, nodeId, resolveNow(options.now).getTime());
+  for (const pending of appliedResults) {
+    assertResidentialExitAssignable(options.database, pending.requestedExitKey, pending.accountId, {
+      sourceIsWgCarrier: pending.usesWgCarrier, expiryOnly: true, nowMs: resolveNow(options.now).getTime(),
+    });
+  }
   await options.xuiClient.updateXrayTemplate(auth, {
     xraySettingJson: workingJson,
     ...(snap.outboundTestUrl !== undefined
       ? { outboundTestUrl: snap.outboundTestUrl }
       : {}),
   });
+
+  // Auto-enable any safe-hold clients that were created disabled on non-blackholed ports during active broadcasts!
+  const emailsToAutoEnable = appliedResults
+    .filter((r) => r.shouldAutoEnableRemote)
+    .map((r) => r.clientEmail);
+  let autoEnabledSucceeded = false;
+  if (emailsToAutoEnable.length > 0) {
+    try {
+      await options.xuiClient.bulkSetEnable(auth, emailsToAutoEnable, true);
+      autoEnabledSucceeded = true;
+    } catch {
+      autoEnabledSucceeded = false;
+    }
+  }
 
   setCachedNodeExitGroups(
     options.database,
@@ -6986,11 +8027,19 @@ async function applyPendingRoutesForNode(
     const updateStmt = options.database.prepare(
       `UPDATE traffic_account_bindings
        SET exit_group_key = ?, outbound_tag = ?, route_status = 'routed',
-           desired_exit_group_key = NULL, updated_at = ?
+           desired_exit_group_key = NULL,
+           remote_enabled = CASE WHEN ? = 1 THEN 1 ELSE remote_enabled END,
+           updated_at = ?
        WHERE id = ?`,
     );
     for (const r of appliedResults) {
-      updateStmt.run(r.exitGroupKey, r.outboundTag, nowIso, r.bindingId);
+      updateStmt.run(
+        r.exitGroupKey,
+        r.outboundTag,
+        autoEnabledSucceeded && r.shouldAutoEnableRemote ? 1 : 0,
+        nowIso,
+        r.bindingId,
+      );
     }
 
     recordTrafficEvent(options.database, {
@@ -7078,6 +8127,7 @@ export async function rollbackLatestNodeRoutingSnapshot(
   }
 
   const now = resolveNow(options.now);
+  requireNodeRoutingEvidence(options.database, nodeId, now.getTime());
   const nowIso = now.toISOString();
   const streamState = evaluateNodeStreamActivity(
     options.database,
@@ -7202,9 +8252,15 @@ export async function fetchTrafficBindingShareLinks(
     accountId,
     options.now,
   );
+  requireConfirmedAdminDelivery(options.database, accountId);
   const target = bindings.find((b) => b.id === bindingId);
   if (target === undefined) {
     throw new TrafficControlDomainError(404, "binding_not_found");
+  }
+  if (target.exclude_from_sub === 1 || target.remote_enabled === 0 ||
+      target.route_status === "blackhole_blocked" ||
+      (target.route_status === "pending_idle_apply" && target.exit_group_key === null)) {
+    throw new TrafficControlDomainError(409, "mobile_subscription_unavailable");
   }
   const node = queryFirst<XuiNodeRow>(
     options.database,
@@ -7282,6 +8338,7 @@ export function listTrafficControlEvents(
              LEFT JOIN traffic_accounts ta ON ta.id = e.account_id
              LEFT JOIN xui_nodes n ON n.id = e.node_id
              WHERE e.account_id = ?
+               AND e.event_type NOT IN ('router_fixed_prepare_started','router_fixed_prepared','router_delivery_internal','router_managed_meter_internal','field_fleet_inventory_state','field_fleet_receipt_state')
              ORDER BY e.created_at DESC, e.id DESC
              LIMIT ?`,
           )
@@ -7292,6 +8349,7 @@ export function listTrafficControlEvents(
              FROM traffic_control_events e
              LEFT JOIN traffic_accounts ta ON ta.id = e.account_id
              LEFT JOIN xui_nodes n ON n.id = e.node_id
+             WHERE e.event_type NOT IN ('router_fixed_prepare_started','router_fixed_prepared','router_delivery_internal','router_managed_meter_internal','field_fleet_inventory_state','field_fleet_receipt_state')
              ORDER BY e.created_at DESC, e.id DESC
              LIMIT ?`,
           )
@@ -7328,6 +8386,7 @@ export const __trafficInternal = Object.freeze({
   readSettingsRow,
   decryptOptionalWebhook,
   decryptNodeAuth,
+  decryptNodeOfflineTarget,
   computeEffectiveExpiry,
   reconcileAccountRemoteCaps,
   recordNodeClientRawSpeeds,

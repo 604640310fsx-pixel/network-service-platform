@@ -4,6 +4,9 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import { buildApp } from "../src/app.js";
+import type { DatabaseConnection } from "../src/db.js";
+import { __trafficInternal, recordNodePollEvidence } from "../src/traffic/traffic-service.js";
+
 import { parseSubscriptionUserinfo } from "../src/subscription/userinfo.js";
 import {
   classifyIpUsageType,
@@ -20,10 +23,27 @@ import {
   CSRF_KEY,
   DELIVERY_KEYRING,
   insertWebSession,
+  TEST_NOW,
   TOKEN_KEYRING,
 } from "./payment/helpers.js";
 
 const GiB = 1024 * 1024 * 1024;
+
+async function observeMockRelays(
+  db: DatabaseConnection,
+  nodeIds: readonly number[],
+  observed: Date,
+  encKeyring: Parameters<typeof __trafficInternal.decryptNodeAuth>[1] = TOKEN_KEYRING,
+) {
+  const client = new HttpXuiClient({ allowLocalLoopback: true });
+  for (const nodeId of nodeIds) {
+    const row = db.prepare("SELECT * FROM xui_nodes WHERE id = ?").all(nodeId)[0];
+    const auth = __trafficInternal.decryptNodeAuth(row as never, encKeyring);
+    const time = observed.getTime();
+    recordNodePollEvidence(db, nodeId, await client.listInbounds(auth), time - 15_000);
+    recordNodePollEvidence(db, nodeId, await client.listInbounds(auth), time);
+  }
+}
 
 interface MockXuiClientRecord {
   id: string;
@@ -55,6 +75,7 @@ async function startMockXuiServer(options: {
   readonly basePath: string;
   readonly inbounds: MockXuiInboundRecord[];
   readonly overrideAddedClientUuid?: string;
+  readonly observedPanelFactor?: 1 | 2;
   readonly initialXraySetting?: Record<string, unknown>;
   readonly outboundProbeHandler?: (
     outbound: Record<string, unknown>,
@@ -148,6 +169,12 @@ async function startMockXuiServer(options: {
           up: c.up,
           down: c.down,
           total: c.totalBytes,
+          billing: {
+            factor: options.observedPanelFactor ?? 1,
+            up: c.up * (options.observedPanelFactor ?? 1),
+            down: c.down * (options.observedPanelFactor ?? 1),
+            used: (c.up + c.down) * (options.observedPanelFactor ?? 1),
+          },
           expiryTime: c.expiryTimeMs,
           reset: 0,
         })),
@@ -852,8 +879,15 @@ test("end-to-end traffic control: encrypted nodes, selective scan-import, 2X poo
       );
       assert.equal(nodeA.calls.bulkDisable.length, 0);
 
-      // At +11 minutes of off-air silence (>= 10m), zero-restart bulkDisable executes!
-      currentNow = new Date(currentNow.getTime() + 6 * 60_000); // +11 min since last live activity
+      // The outage and large gaps break silence evidence. Reestablish observation, then poll for 10 full minutes.
+      currentNow = new Date(currentNow.getTime() + 6 * 60_000);
+      await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers: adminHeaders });
+      for (let second = 0; second < 600; second += 15) {
+        currentNow = new Date(currentNow.getTime() + 15_000);
+        await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers: adminHeaders });
+      }
+      assert.equal(nodeA.calls.bulkDisable.length, 0);
+      currentNow = new Date(currentNow.getTime() + 15_000);
       const offairDisablePoll = await app.inject({
         method: "POST",
         url: "/api/admin/traffic/poll-now",
@@ -2371,6 +2405,7 @@ test("Multi-residential-exit Xray topology, WG-carrier mobile sub exclusion, cro
 
       // 4. Node is currently stream-idle -> remote :443 creation with targetExitKey="198.51.100.30"
       // immediately snapshots Xray config and writes surgical WG carrier route above 127.0.0.0/8 block!
+      await observeMockRelays(database, [nodeId], currentNow, DELIVERY_KEYRING);
       const createBetaRes = await app.inject({
         method: "POST",
         url: "/api/admin/traffic/accounts",
@@ -2486,19 +2521,12 @@ test("Multi-residential-exit Xray topology, WG-carrier mobile sub exclusion, cro
           };
         }
       ).account;
-      assert.equal(gammaAcct.linkedDeliveryStatus, "open");
+      assert.equal(gammaAcct.linkedDeliveryStatus, "pending_open");
       assert.equal(gammaAcct.bindings[0]!.routeStatus, "pending_idle_apply");
       assert.equal(gammaAcct.bindings[0]!.desiredExitGroupKey, "198.51.100.20");
       assert.equal(gammaAcct.bindings[0]!.excludeFromSub, false);
 
-      // Verify custom buyer lineLabel took precedence even while bound to 3002 monitorTargetKey!
-      const deliveredItem = database
-        .prepare(
-          "SELECT label, monitor_target FROM admin_grant_delivery_items WHERE grant_id = ? AND position = 1",
-        )
-        .all(grantId)[0] as { label: string; monitor_target: string | null };
-      assert.equal(deliveredItem.label, "美西德州独享住宅专线 · 演示数据 · 非报价");
-      assert.equal(deliveredItem.monitor_target, "relay-r1-mon");
+      assert.equal(database.prepare("SELECT id FROM admin_grant_delivery_items WHERE grant_id = ?").all(grantId).length, 0);
 
       // Manual apply-pending-routes while node is still in active stream / 10m live grace is blocked with 409!
       const prematureApplyRes = await app.inject({
@@ -2513,8 +2541,15 @@ test("Multi-residential-exit Xray topology, WG-carrier mobile sub exclusion, cro
         "node_stream_active_cannot_restart_xray",
       );
 
-      // 6. Advance +11 minutes of complete off-air silence -> poller automatically applies Gamma's queued :443 route!
+      // A gap cannot establish off-air continuity. After a valid pair, observe ten full minutes.
       currentNow = new Date(currentNow.getTime() + 11 * 60_000);
+      await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers: adminHeaders });
+      for (let second = 0; second < 600; second += 15) {
+        currentNow = new Date(currentNow.getTime() + 15_000);
+        await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers: adminHeaders });
+      }
+      assert.equal(relay1.calls.xrayUpdates.length, 1);
+      currentNow = new Date(currentNow.getTime() + 15_000);
       const idlePollRes = await app.inject({
         method: "POST",
         url: "/api/admin/traffic/poll-now",
@@ -2540,6 +2575,20 @@ test("Multi-residential-exit Xray topology, WG-carrier mobile sub exclusion, cro
       assert.equal(postIdleGamma.bindings[0]!.exitGroupKey, "198.51.100.20");
       assert.equal(postIdleGamma.bindings[0]!.outboundTag, "198.51.100.20-app");
       assert.equal(postIdleGamma.bindings[0]!.desiredExitGroupKey, null);
+
+      const deliveredGamma = await app.inject({
+        method: "POST", url: `/api/admin/traffic/accounts/${gammaAcct.id}/deliver`, headers: adminHeaders,
+        payload: { enabled: true, monitorTargetKey: "relay-r1-mon", lineLabel: "美西德州独享住宅专线 · 演示数据 · 非报价" },
+      });
+      assert.equal(deliveredGamma.statusCode, 200, deliveredGamma.body);
+      // Verify custom buyer lineLabel took precedence once routed and bound to 3002 monitorTargetKey!
+      const deliveredItem = database
+        .prepare(
+          "SELECT label, monitor_target FROM admin_grant_delivery_items WHERE grant_id = ? AND position = 1",
+        )
+        .all(grantId)[0] as { label: string; monitor_target: string | null };
+      assert.equal(deliveredItem.label, "美西德州独享住宅专线 · 演示数据 · 非报价");
+      assert.equal(deliveredItem.monitor_target, "relay-r1-mon");
 
       // Verify app-gamma-01 rule was placed BELOW bittorrent/private-IP blocks and ABOVE :443 -> blocked catch-all!
       const rulesAfterGamma = (
@@ -3066,6 +3115,7 @@ test("3x-ui v3.4.1 /panel/api/clients/* endpoints, wireguard_full terminal mode,
       assert.equal(impRes.statusCode, 201);
 
       // 1. Create a Shadowrocket single-line streamer (role="live", terminalProfile="wireguard_full") via v3.4.1 API!
+      await observeMockRelays(database, [nodeId], new Date(nowMs), DELIVERY_KEYRING);
       const createSrRes = await app.inject({
         method: "POST",
         url: "/api/admin/traffic/accounts",
@@ -3250,7 +3300,7 @@ test("3x-ui v3.4.1 /panel/api/clients/* endpoints, wireguard_full terminal mode,
         url: "/api/admin/traffic/poll-now",
         headers: adminHeaders,
       });
-      nowMs += 10_000;
+      nowMs += 15_000;
       v3Clients[0]!.up += 8_000_000; // > 300 kbps active uplink!
       await app.inject({
         method: "POST",
@@ -3316,13 +3366,13 @@ test("3x-ui v3.4.1 /panel/api/clients/* endpoints, wireguard_full terminal mode,
       );
       (currentXray.routing as { rules: unknown[] }).rules = savedRules;
 
-      // Advance clock past 10-minute off-air silence -> poller auto-applies queued switch and MUST preserve -wg (NOT -live)!
+      // The queued switch preserves -wg after ten minutes of continuous quiet evidence.
       nowMs += 11 * 60_000;
-      await app.inject({
-        method: "POST",
-        url: "/api/admin/traffic/poll-now",
-        headers: adminHeaders,
-      });
+      await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers: adminHeaders });
+      for (let second = 0; second <= 600; second += 15) {
+        nowMs += 15_000;
+        await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers: adminHeaders });
+      }
 
       const afterIdleOv = await app.inject({
         method: "GET",
@@ -3419,7 +3469,9 @@ test("subscription hardening: read-only GET, 30s TTL + Last-Known-Good outage sh
   let updateClientCallCount = 0;
   let nowMs = Date.parse("2026-12-10T12:00:00.000Z");
 
-  const panelServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+  let legacyEnabled = true;
+  let coldEnabled = true;
+  const panelServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     if (panelSimulateOutage) {
       res.writeHead(502, { "content-type": "application/json" });
       res.end(JSON.stringify({ success: false, msg: "panel maintenance blip" }));
@@ -3445,7 +3497,7 @@ test("subscription hardening: read-only GET, 30s TTL + Last-Known-Good outage sh
                     email: "app-legacy-nosub",
                     subId: "", // Intentionally empty subId to prove GET /api/sub never mutates 3x-ui!
                     flow: "xtls-rprx-vision",
-                    enable: true,
+                    enable: legacyEnabled,
                     comment: "内部供应商备注绝不可外泄",
                   },
                   {
@@ -3453,7 +3505,7 @@ test("subscription hardening: read-only GET, 30s TTL + Last-Known-Good outage sh
                     email: "app-cold-01",
                     subId: "",
                     flow: "xtls-rprx-vision",
-                    enable: true,
+                    enable: coldEnabled,
                     comment: "",
                   },
                 ],
@@ -3509,6 +3561,12 @@ test("subscription hardening: read-only GET, 30s TTL + Last-Known-Good outage sh
       urlPath === "/secret/panel/api/clients/bulkDisable" ||
       urlPath === "/secret/panel/api/clients/bulkEnable"
     ) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const payload = JSON.parse(Buffer.concat(chunks).toString()) as { emails: string[] };
+      const enabled = urlPath.endsWith("/bulkEnable");
+      if (payload.emails.includes("app-legacy-nosub")) legacyEnabled = enabled;
+      if (payload.emails.includes("app-cold-01")) coldEnabled = enabled;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ success: true }));
       return;
@@ -4824,7 +4882,7 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
       assert.ok(mismatchWarn !== undefined);
       assert.ok(typeof mismatchWarn.bindingId === "number");
 
-      // 2. Generate one-shot SS-2022 init script & import NSP-EXIT bundle + Socks5 lines
+      // 2. Generate the current VLESS + TLS script; retain legacy SS-2022 and Socks5 import coverage below.
       const scriptRes = await app.inject({
         method: "POST",
         url: "/api/admin/traffic/residential-pool/init-script",
@@ -4839,7 +4897,8 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
       });
       assert.equal(scriptRes.statusCode, 200);
       const scriptText = (scriptRes.json() as { script: string }).script;
-      assert.match(scriptText, /2022-blake3-aes-128-gcm/);
+      assert.match(scriptText, /"protocol": "vless"/);
+      assert.match(scriptText, /"security": "tls"/);
       assert.match(scriptText, /1\.1\.1\.1\/cdn-cgi\/trace/);
       assert.doesNotMatch(scriptText, /siqiapparel\.com/);
 
@@ -4941,6 +5000,7 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
       )!;
 
       // 3. Switch :10008 non-443 port exit from Malaysia to Taiwan SS-2022 exit -> fixes region mismatch!
+      await observeMockRelays(db, [relayIdleId], currentNow);
       const switchPortRes = await app.inject({
         method: "POST",
         url: `/api/admin/traffic/bindings/${mismatchWarn!.bindingId!}/switch-port-exit`,
@@ -5058,6 +5118,7 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
 
       // 5. Live-stream protection defers sync on relay-live, then auto-flushes when stream goes idle!
       // Simulate active 3.6 Mbps broadcast on relay-live
+      await observeMockRelays(db, [relayLiveId], currentNow);
       relayLive.inbounds[0]!.clients[0]!.up += 27 * 1024 * 1024; // ~3600 kbps over 60s
       currentNow = new Date("2026-12-11T08:01:00.000Z");
       await app.inject({
@@ -5080,8 +5141,14 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
       assert.deepEqual(syncWhileLiveBody.syncedNodes, []);
       assert.deepEqual(syncWhileLiveBody.queuedIdleNodes, ["relay-live"]);
 
-      // Advance 12 minutes with 0 upload delta -> off-air idle window flushes pending_idle_sync!
+      // The first zero-speed pair cannot flush a mount. A sampled quiet interval can.
       currentNow = new Date("2026-12-11T08:13:00.000Z");
+      await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers });
+      for (let second = 0; second < 600; second += 15) {
+        currentNow = new Date(currentNow.getTime() + 15_000);
+        await app.inject({ method: "POST", url: "/api/admin/traffic/poll-now", headers });
+      }
+      currentNow = new Date(currentNow.getTime() + 15_000);
       const idlePollRes = await app.inject({
         method: "POST",
         url: "/api/admin/traffic/poll-now",
@@ -5140,6 +5207,136 @@ test("centralized residential exit pool: legacy extraction, malformed IP & regio
   } finally {
     await relayLive.close();
     await relayIdle.close();
+  }
+});
+
+test("one-click opens only verified residential routes, retains existing subscription tokens and rejects cross-customer reuse", async () => {
+  const relay = await startMockXuiServer({
+    expectedToken: "synthetic-oneclick-token",
+    basePath: "/oneclick",
+    inbounds: [{
+      id: 1, port: 443, protocol: "vless", remark: "演示数据 · 非报价", enable: true,
+      clients: [],
+      streamSettings: JSON.stringify({ security: "tls", network: "tcp", tlsSettings: { serverName: "relay.example.invalid" } }),
+    }],
+    initialXraySetting: {
+      outbounds: [{ tag: "direct", protocol: "freedom" }, { tag: "blocked", protocol: "blackhole" }],
+      routing: { rules: [{ type: "field", inboundTag: ["inbound-443"], outboundTag: "blocked" }] },
+    },
+  });
+  try {
+    await withAuthenticationDatabase(async (db) => {
+      const adminId = insertAuthenticationUser(db, {
+        email: "oneclick-admin@example.invalid", passwordHash: "synthetic-hash", role: "admin", status: "active",
+      });
+      const session = insertWebSession(db, adminId);
+      let probe: "empty" | "throw" | "ready" = "empty";
+      let failRouteUpdate = false;
+      class ProbeClient extends HttpXuiClient {
+        override async testOutbounds(...args: Parameters<HttpXuiClient["testOutbounds"]>) {
+          if (probe === "empty") return [];
+          if (probe === "throw") throw new Error("synthetic unavailable");
+          return super.testOutbounds(...args);
+        }
+        override async updateXrayTemplate(...args: Parameters<HttpXuiClient["updateXrayTemplate"]>) {
+          if (failRouteUpdate) throw new Error("synthetic route update refused");
+          return super.updateXrayTemplate(...args);
+        }
+      }
+      const app = buildApp({
+        trafficAdmin: { database: db, tokenHmacKeyring: TOKEN_KEYRING, encKeyring: TOKEN_KEYRING,
+          deliveryEncKeyring: DELIVERY_KEYRING, csrfSigningKey: CSRF_KEY,
+          allowLocalLoopback: true, xuiClient: new ProbeClient({ allowLocalLoopback: true }), now: () => TEST_NOW },
+      });
+      try {
+        const headers = { cookie: session.cookie, "x-csrf-token": session.csrfToken };
+        const node = await app.inject({ method: "POST", url: "/api/admin/traffic/nodes", headers,
+          payload: { code: "oneclick", label: "演示数据 · 非报价", baseUrl: relay.baseUrl,
+            apiToken: "synthetic-oneclick-token", billingMultiplier: 1 } });
+        assert.equal(node.statusCode, 201, node.body);
+        await observeMockRelays(db, [node.json().node.id], TEST_NOW);
+        const nodeIds = [node.json().node.id];
+        const pool = await app.inject({ method: "POST", url: "/api/admin/traffic/residential-pool/import", headers,
+          payload: { rawText: "198.51.100.210:1080", allocationMode: "exclusive" } });
+        assert.equal(pool.statusCode, 200, pool.body);
+        const exitId = pool.json().residentialPool.exits[0].id;
+        const payload = { mode: "new_account", exitSource: "pool", preset: "daily_ai", nodeIds,
+          exitId, accountKey: "oneclick-a", displayName: "演示数据 · 非报价" };
+        const provision = (patch = {}) => app.inject({ method: "POST",
+          url: "/api/admin/traffic/one-click-provision", headers, payload: { ...payload, ...patch } });
+        for (const state of ["empty", "throw"] as const) {
+          probe = state;
+          const result = await provision();
+          assert.equal(result.statusCode, 502, result.body);
+          assert.equal(result.json().error.code, "exit_preprobe_unavailable");
+          assert.equal(relay.calls.addClient.length, 0);
+          assert.equal(relay.calls.xrayUpdates.length, 0);
+        }
+        const skippedDelivery = await provision({ skipPreProbe: true });
+        assert.equal(skippedDelivery.statusCode, 409);
+        const staged = await provision({ mode: "mount_only", skipPreProbe: true });
+        assert.equal(staged.statusCode, 200, staged.body);
+        assert.equal(staged.json().preflightStatus, "skipped");
+        assert.equal(staged.json().subscriptionUrl, null);
+        assert.equal(relay.calls.addClient.length, 0);
+        probe = "ready";
+        const opened = await provision();
+        assert.equal(opened.statusCode, 200, opened.body);
+        const first = opened.json();
+        assert.equal(first.deliveryStatus, "ready");
+        assert.equal(first.preflightStatus, "verified");
+        assert.match(first.subscriptionUrl, /\/api\/sub\/traffic\//);
+        const subscription = await app.inject({ method: "GET", url: first.subPath });
+        assert.equal(subscription.statusCode, 200, subscription.body);
+        assert.match(Buffer.from(subscription.body, "base64").toString(), /vless:\/\//);
+        const rejected = await provision({ accountKey: "oneclick-b" });
+        assert.equal(rejected.statusCode, 409, rejected.body);
+        assert.equal(relay.calls.addClient.length, 1);
+        const reused = await provision({ mode: "attach_account", accountId: first.account.id });
+        assert.equal(reused.statusCode, 200, reused.body);
+        assert.equal(reused.json().subscriptionUrl, first.subscriptionUrl);
+        const beforePending = await app.inject({ method: "GET", url: first.subPath });
+        assert.equal(beforePending.statusCode, 200, beforePending.body);
+        failRouteUpdate = true;
+        const pending = await provision({ mode: "attach_account", accountId: first.account.id });
+        assert.equal(pending.statusCode, 200, pending.body);
+        assert.equal(pending.json().deliveryStatus, "pending");
+        assert.equal(pending.json().subscriptionUrl, null);
+        const held = pending.json().createdLegs[0];
+        assert.equal(held.routeStatus, "pending_idle_apply");
+        assert.deepEqual(held.shareLinks, []);
+        assert.equal(relay.calls.addClient.at(-1)?.client.enable, false);
+        const continued = await app.inject({ method: "GET", url: first.subPath });
+        assert.equal(continued.statusCode, 200, continued.body);
+        assert.equal(continued.body, beforePending.body);
+        failRouteUpdate = false;
+        const rawText = "NSP-EXIT://" + Buffer.from(JSON.stringify({
+          v: 1, primaryIp: "198.51.100.211", hostLabel: "路由专用 · 演示数据 · 非报价",
+          exits: [
+            { connectHost: "198.51.100.211", connectPort: 26001, protocol: "shadowsocks",
+              method: "2022-blake3-aes-128-gcm", password: Buffer.alloc(16, 9).toString("base64") },
+            { connectHost: "198.51.100.211", connectPort: 51820, protocol: "freedom_redirect" },
+          ],
+        })).toString("base64url");
+        const routerPool = await app.inject({ method: "POST", url: "/api/admin/traffic/residential-pool/import", headers,
+          payload: { rawText, allocationMode: "exclusive" } });
+        assert.equal(routerPool.statusCode, 200, routerPool.body);
+        const routerExitId = routerPool.json().residentialPool.exits.find(
+          (exit: { exitKey: string }) => exit.exitKey === "198.51.100.211:26001",
+        ).id;
+        const router = await provision({ exitId: routerExitId, preset: "router_wg_live", accountKey: "oneclick-router" });
+        assert.equal(router.statusCode, 200, router.body);
+        assert.equal(router.json().deliveryStatus, "ready");
+        assert.equal(router.json().preflightStatus, "not_applicable");
+        assert.equal(router.json().createdLegs[0].excludeFromSub, true);
+        assert.deepEqual(router.json().createdLegs[0].shareLinks, []);
+        assert.equal(router.json().subscriptionUrl, null);
+      } finally {
+        await app.close();
+      }
+    });
+  } finally {
+    await relay.close();
   }
 });
 
@@ -5408,4 +5605,29 @@ test("Residential IP intelligence classifies ASN/ISP usage types and calibrates 
 
     await app.close();
   });
+});
+
+test("legacy panel-cap writes use the confirmed 2× projection and current raw leg, including reset", async () => {
+  const id = "00000000-0000-4000-8000-000000000219";
+  const email = "quota-unit-fixture";
+  const relay = await startMockXuiServer({
+    expectedToken: "synthetic-legacy-quota", basePath: "/legacy-2x", observedPanelFactor: 2,
+    inbounds: [{ id: 1, port: 443, protocol: "vless", remark: "演示", enable: true,
+      clients: [{ id, email, subId: "synthetic", enable: true, up: 3 * GiB, down: 7 * GiB,
+        totalBytes: 96 * GiB, expiryTimeMs: 0, shareLink: "" }] }],
+  });
+  try {
+    const client = new HttpXuiClient({ allowLocalLoopback: true });
+    const auth = { baseUrl: relay.baseUrl, apiToken: "synthetic-legacy-quota" };
+    const [inbound] = await client.listInbounds(auth);
+    assert.equal(inbound?.clients[0]?.rawUp, 3 * GiB);
+    assert.equal(inbound?.clients[0]?.rawDown, 7 * GiB);
+    assert.equal(await client.getPanelBillingFactor(auth, email), 2);
+    for (const [used, expected] of [[10 * GiB, 60 * GiB], [0, 40 * GiB]] as const) {
+      await client.updateInboundClient(auth, { inboundId: 1, clientUuid: id, clientEmail: email, patch: {
+        quotaSync2x: { unlimited: false, rawUsedBytes: used, remaining2xBytes: 40 * GiB, nodeMultiplier: 2 },
+      } });
+      assert.equal(relay.calls.updateClient.at(-1)?.client.totalGB, expected);
+    }
+  } finally { await relay.close(); }
 });

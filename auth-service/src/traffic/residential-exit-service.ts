@@ -1,3 +1,26 @@
+import {
+  appliedRouterOperations, assertPeerSlot, awaitRouterRuntime, byRouterRequest, canonicalRouterIp, completeRouterLease, finishRouterRelease,
+  freezeRouterLease, linkRouterAccount, liveRouterExitClaims, performRouterMutation, readRouterRetirement, requireRouterRetirement,
+  reserveRouterSlots, routerBindingPlan, routerManagementTarget, unresolvedRouterOperations, RouterSlotError,
+  fixedRouterRoutingDigest, pendingRouterFixedPreparation, readPreparedRouterFixedGroup, readRouterFixedBaseline,
+  requireNativeFixedRouting, requireRouterFixedCatchAll, requireRouterFixedRouting, saveRouterFixedBaselines,
+  type RouterExitCapacity, type RouterLeasedRelay, type RouterMutationFence,
+  type RouterMutationTerminal, type RouterPeerLease, type RouterFixedRelayLocation, type RouterPeerRole, type RouterPeerSlot,
+  type PreparedRouterFixedGroup, type RouterFixedSlotGroup,
+} from "./router-slot-leases.js";
+import { createRouterActivationPlan } from "./router-device-activation.js";
+import {
+  isAuthoritativeTaiwanRegion,
+  resolveResidentialManagementAccess,
+  type CandidateManagementJumpRoute,
+  type HostManagementJumpWhitelistProof,
+  type PinnedGlobalManagementJump,
+  type ResidentialExternalJumpConstraint,
+} from "./router-management-jump.js";
+import { appendRouterDelivery } from "./router-onboarding-state.js";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { createSocket as createUdpSocket } from "node:dgram";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { connect as netConnect, type Socket } from "node:net";
@@ -11,20 +34,47 @@ import {
   encryptTrafficSecret,
 } from "./traffic-crypto.js";
 import {
+  addBindingToTrafficAccount,
+  createManagedTrafficAccount,
+  ensureOrRotateTrafficAccountSubToken,
   evaluateNodeStreamActivity,
+  getNodeRoutingEvidence,
+  requireNodeRoutingEvidence,
+  fetchTrafficBindingShareLinks,
   isBackupBindingLeg,
+  isProtectedProbeIdentifier,
   listTrafficAccounts,
   recordTrafficEvent,
   setCachedNodeExitGroups,
   TrafficControlDomainError,
+  type DeliverToBuyerInput,
+  type TrafficAccountView,
   type TrafficBindingRole,
+  type TrafficServiceRuntimeOptions,
+  type TrafficTerminalProfile,
   __trafficInternal,
 } from "./traffic-service.js";
 import {
+  applySurgicalPort443ClientRoute,
+  hasPort443CatchAllBlackhole,
+  hasVerifiedXuiCounters,
   parseXrayResidentialTopology,
   type TrafficWebhookSender,
+  type XuiInboundSummary,
   type XuiClient,
+  type XuiNodeAuth,
+  type XuiRemoteClient,
+  type XuiXrayTemplateSnapshot,
 } from "./xui-client.js";
+import {
+  ROUTER_DAILY_PATHS,
+  ROUTER_LIVE_PATHS,
+  ROUTER_STARTUP_POLICY,
+  routerBlueprintHandoff,
+  type RouterHandoff,
+  type RouterLivePath,
+  type RouterTopologySelection,
+} from "./router-topology.js";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 
@@ -108,6 +158,7 @@ export interface ResidentialExitPoolItemView {
   readonly connectHost: string;
   readonly connectPort: number;
   readonly egressIp: string | null;
+  readonly egressEvidenceAt: string | null;
   readonly cipherOrFlow: string | null;
   readonly hasCredentials: boolean;
   readonly maskedEndpoint: string;
@@ -275,6 +326,11 @@ interface StoredExitCredentials {
   readonly password?: string;
   readonly uuid?: string;
   readonly streamSettings?: Record<string, unknown>;
+  readonly wgSecretKey?: string;
+  readonly wgPublicKey?: string;
+  readonly wgAddress?: readonly string[];
+  readonly wgMtu?: number;
+  readonly wgReserved?: readonly number[];
 }
 
 const REGION_KEYWORDS: ReadonlyArray<{
@@ -619,7 +675,13 @@ function isStrictValidHostOrIp(
   rawHost: string,
   allowLocalLoopback: boolean,
 ): boolean {
-  const host = rawHost.trim().replace(/^\[|\]$/g, "");
+  const trimmed = rawHost.trim();
+  // Explicitly opted-in local loopback allows exact ::1 (optionally bracketed)
+  // without broadening IPv6 elsewhere or relaxing production validation.
+  if (allowLocalLoopback && (trimmed === "::1" || trimmed === "[::1]")) {
+    return true;
+  }
+  const host = trimmed.replace(/^\[|\]$/g, "");
   if (host.length === 0 || host.length > 253 || /[\s/\\?#@:]/.test(host)) {
     return false;
   }
@@ -705,10 +767,16 @@ function decryptExitCredentials(
   return parsed as StoredExitCredentials;
 }
 
+function formatHostPort(host: string, port: number): string {
+  const bare = host.trim().replace(/^\[|\]$/g, "");
+  return bare === "::1" ? `[::1]:${port}` : `${bare}:${port}`;
+}
+
 function buildXrayOutboundObject(
   row: ExitRow,
   outboundTag: string,
   encKeyring: TokenHmacKeyring,
+  allowLocalLoopback = false,
 ): Record<string, unknown> {
   const creds = decryptExitCredentials(row, encKeyring);
   if (row.protocol === "socks") {
@@ -753,8 +821,15 @@ function buildXrayOutboundObject(
     };
   }
   if (row.protocol === "vless") {
+    if (!creds?.uuid || creds.uuid.trim().length === 0) {
+      throw new TrafficControlDomainError(
+        409,
+        "missing_exit_credentials",
+        `VLESS exit ${row.exit_key} has no outbound credentials for remote sync`,
+      );
+    }
     const userEntry: Record<string, unknown> = {
-      id: creds?.uuid ?? "",
+      id: creds.uuid,
       encryption: "none",
     };
     if (row.cipher_or_flow && row.cipher_or_flow.trim().length > 0) {
@@ -779,11 +854,68 @@ function buildXrayOutboundObject(
     return ob;
   }
   if (row.protocol === "freedom_redirect") {
+    const bareHost = row.connect_host.trim().replace(/^\[|\]$/g, "");
+    // Opt-in isolated local test carrier only: fixed UDP :51820 on exact 127.0.0.1 or ::1.
+    // Production (allowLocalLoopback=false) and all other hosts/ports emit no finalRules.
+    const localFixtureCarrier =
+      allowLocalLoopback &&
+      row.exit_class === "wg_carrier" &&
+      row.connect_port === 51820 &&
+      (bareHost === "127.0.0.1" || bareHost === "::1");
     return {
       tag: outboundTag,
       protocol: "freedom",
+      ...(localFixtureCarrier && bareHost === "::1" ? { sendThrough: "::1" } : {}),
       settings: {
-        redirect: `${row.connect_host}:${row.connect_port}`,
+        redirect: formatHostPort(row.connect_host, row.connect_port),
+        ...(localFixtureCarrier
+          ? {
+              finalRules: [
+                {
+                  action: "allow",
+                  network: "udp",
+                  ip: [bareHost === "::1" ? "::1/128" : "127.0.0.1/32"],
+                  port: "51820",
+                },
+              ],
+            }
+          : {}),
+      },
+    };
+  }
+  if (row.protocol === "wireguard") {
+    if (!creds?.wgSecretKey || !creds?.wgPublicKey) {
+      throw new TrafficControlDomainError(
+        409,
+        "missing_wireguard_credentials",
+        `WireGuard exit ${row.exit_key} is missing secretKey/publicKey credentials`,
+      );
+    }
+    return {
+      tag: outboundTag,
+      protocol: "wireguard",
+      settings: {
+        noKernelTun: true,
+        secretKey: creds.wgSecretKey,
+        address:
+          Array.isArray(creds.wgAddress) && creds.wgAddress.length > 0
+            ? creds.wgAddress
+            : ["10.77.0.2/32"],
+        peers: [
+          {
+            endpoint: formatHostPort(row.connect_host, row.connect_port),
+            publicKey: creds.wgPublicKey,
+          },
+        ],
+        mtu:
+          typeof creds.wgMtu === "number" &&
+          creds.wgMtu >= 1200 &&
+          creds.wgMtu <= 1500
+            ? creds.wgMtu
+            : 1256,
+        ...(Array.isArray(creds.wgReserved) && creds.wgReserved.length === 3
+          ? { reserved: creds.wgReserved }
+          : {}),
       },
     };
   }
@@ -904,17 +1036,69 @@ function syncExitNoteMirror(
 ): void {
   const key = input.exitKey.trim().toLowerCase();
   const displayIp = input.egressIp ?? input.connectHost;
-  database
-    .prepare(
-      `INSERT INTO xui_exit_notes (exit_key, label, region, exit_domain, exit_ip, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, ?, ?, ?)
-       ON CONFLICT(exit_key) DO UPDATE SET
-         label = excluded.label,
-         region = COALESCE(excluded.region, xui_exit_notes.region),
-         exit_ip = COALESCE(excluded.exit_ip, xui_exit_notes.exit_ip),
-         updated_at = excluded.updated_at`,
-    )
-    .run(key, input.label, input.region, displayIp, input.nowIso, input.nowIso);
+  const upsertNote = database.prepare(
+    `INSERT INTO xui_exit_notes (exit_key, label, region, exit_domain, exit_ip, created_at, updated_at)
+     VALUES (?, ?, ?, NULL, ?, ?, ?)
+     ON CONFLICT(exit_key) DO UPDATE SET
+       label = excluded.label,
+       region = COALESCE(excluded.region, xui_exit_notes.region),
+       exit_ip = COALESCE(excluded.exit_ip, xui_exit_notes.exit_ip),
+       updated_at = excluded.updated_at`,
+  );
+  upsertNote.run(key, input.label, input.region, displayIp, input.nowIso, input.nowIso);
+
+  // Also mirror host-only key when this host has only 1 proxy exit (matches classifyXrayOutbounds single-port exitKey)
+  const hostOnly = input.connectHost.trim().toLowerCase();
+  if (hostOnly !== key && !key.endsWith(":wg") && !key.endsWith(":wg-proxy")) {
+    const siblingProxyCount = (
+      database
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM residential_exits WHERE lower(connect_host) = ? AND exit_class = 'proxy' AND protocol <> 'wireguard'",
+        )
+        .all(hostOnly)[0] as { cnt: number }
+    ).cnt;
+    if (siblingProxyCount <= 1) {
+      upsertNote.run(
+        hostOnly,
+        input.label,
+        input.region,
+        displayIp,
+        input.nowIso,
+        input.nowIso,
+      );
+    }
+  }
+}
+
+function resolveEffectiveExitEgressIp(row: {
+  readonly egress_ip: string | null;
+  readonly connect_host: string;
+}): string | null {
+  const eg = (row.egress_ip ?? "").trim().toLowerCase();
+  if (eg.length > 0 && isIP(eg) !== 0) return eg;
+  const ch = row.connect_host.trim().toLowerCase();
+  if (ch.length > 0 && isIP(ch) !== 0) return ch;
+  return null;
+}
+
+function earliestUpstreamExpiry(exit: string | null, host: string | null): string | null {
+  if (exit === null || host === null) return exit ?? host;
+  if (!Number.isFinite(Date.parse(exit))) return exit;
+  if (!Number.isFinite(Date.parse(host))) return host;
+  return Date.parse(exit) <= Date.parse(host) ? exit : host;
+}
+
+function upstreamUnavailable(expiresAt: string | null, nowMs: number): boolean {
+  return expiresAt !== null && !(Date.parse(expiresAt) > nowMs);
+}
+
+function assertUpstreamAvailable(database: DatabaseConnection, exit: ExitRow, nowMs: number): void {
+  const host = exit.host_id === null ? undefined : database.prepare(
+    "SELECT upstream_expires_at FROM residential_exit_hosts WHERE id = ?",
+  ).all(exit.host_id)[0] as Pick<HostRow, "upstream_expires_at"> | undefined;
+  if (upstreamUnavailable(earliestUpstreamExpiry(exit.upstream_expires_at, host?.upstream_expires_at ?? null), nowMs)) {
+    throw new TrafficControlDomainError(409, "exit_upstream_expired", "家宽出口或所属主机上游已到期，禁止新分配");
+  }
 }
 
 export function assertResidentialExitAssignable(
@@ -924,16 +1108,31 @@ export function assertResidentialExitAssignable(
   options?: {
     readonly isBackupLeg?: boolean;
     readonly sourceIsWgCarrier?: boolean;
+    readonly nowMs?: number;
+    readonly checkExpiry?: boolean;
+    readonly expiryOnly?: boolean;
   },
 ): void {
   const exitKey = targetExitKeyRaw.trim().toLowerCase();
   let exitRow = database
     .prepare("SELECT * FROM residential_exits WHERE exit_key = ?")
     .all(exitKey)[0] as ExitRow | undefined;
+  if (exitRow === undefined && !exitKey.includes(":")) {
+    const hostMatches = database
+      .prepare(
+        "SELECT * FROM residential_exits WHERE lower(connect_host) = ? AND exit_class = 'proxy' ORDER BY id ASC",
+      )
+      .all(exitKey) as ExitRow[];
+    if (hostMatches.length === 1) {
+      exitRow = hostMatches[0];
+    }
+  }
+  const selectedExit = exitRow;
   if (options?.sourceIsWgCarrier === true && !exitKey.endsWith(":wg")) {
+    const hostBase = exitKey.replace(/:(?:\d+|wg-proxy)$/, "");
     const wgVariant = database
       .prepare("SELECT * FROM residential_exits WHERE exit_key = ?")
-      .all(`${exitKey}:wg`)[0] as ExitRow | undefined;
+      .all(`${hostBase}:wg`)[0] as ExitRow | undefined;
     if (wgVariant !== undefined) {
       exitRow = wgVariant;
     }
@@ -941,6 +1140,14 @@ export function assertResidentialExitAssignable(
   if (exitRow === undefined) {
     return; // Unregistered legacy exit note: allow backward-compatible operation
   }
+  if (options?.checkExpiry !== false) {
+    const nowMs = options?.nowMs ?? Date.now();
+    if (selectedExit && selectedExit.id !== exitRow.id) {
+      assertUpstreamAvailable(database, selectedExit, nowMs);
+    }
+    assertUpstreamAvailable(database, exitRow, nowMs);
+  }
+  if (options?.expiryOnly) return;
   if (options?.sourceIsWgCarrier === true && exitRow.exit_class !== "wg_carrier") {
     throw new TrafficControlDomainError(
       409,
@@ -962,21 +1169,68 @@ export function assertResidentialExitAssignable(
       `该家宽已被标记为定位污染/禁用（${exitRow.purity_note ?? exitRow.label}），禁止新分配`,
     );
   }
-  if (options?.isBackupLeg === true) {
+  const effectiveEgressIp = resolveEffectiveExitEgressIp(exitRow);
+  const claims = effectiveEgressIp === null ? [] : liveRouterExitClaims(database,
+    canonicalRouterIp(effectiveEgressIp) ?? effectiveEgressIp)
+    .filter((entry) => entry.accountId === null || entry.accountId !== forAccountId);
+  if (options?.isBackupLeg === true && claims.length === 0) {
     return;
   }
 
-  // Count distinct active primary/live/app accounts currently bound to this exit row (by mount tag or exitKey)
+  // Enforce 1户1真实IP across sibling ports sharing the exact same real egress IP when exclusive!
+  const candidateExits =
+    exitRow.allocation_mode === "exclusive" && effectiveEgressIp !== null
+      ? (
+          database
+            .prepare(
+              `SELECT id, exit_key, connect_host, egress_ip
+               FROM residential_exits
+               WHERE id = ?
+                  OR lower(COALESCE(egress_ip, '')) = ?
+                  OR (egress_ip IS NULL AND lower(connect_host) = ?)`,
+            )
+            .all(exitRow.id, effectiveEgressIp, effectiveEgressIp) as Array<{
+            readonly id: number;
+            readonly exit_key: string;
+            readonly connect_host: string;
+            readonly egress_ip: string | null;
+          }>
+        ).filter(
+          (r) =>
+            r.id === exitRow!.id ||
+            resolveEffectiveExitEgressIp(r) === effectiveEgressIp,
+        )
+      : [
+          {
+            id: exitRow.id,
+            exit_key: exitRow.exit_key,
+            connect_host: exitRow.connect_host,
+            egress_ip: exitRow.egress_ip,
+          },
+        ];
+
+  const candidateIds = candidateExits.map((c) => c.id);
+  const candidateKeysLower = new Set<string>();
+  for (const c of candidateExits) {
+    candidateKeysLower.add(c.exit_key.toLowerCase());
+    if (candidateExits.length === 1) {
+      candidateKeysLower.add(c.connect_host.toLowerCase());
+    }
+  }
+  const idPlaceholders = candidateIds.map(() => "?").join(",");
+  const keyArr = Array.from(candidateKeysLower);
+  const keyPlaceholders = keyArr.map(() => "?").join(",");
+
   const boundRows = database
     .prepare(
       `SELECT b.account_id, b.role, b.client_email
        FROM traffic_account_bindings b
        LEFT JOIN residential_exit_node_mounts m
          ON m.node_id = b.node_id AND lower(m.outbound_tag) = lower(COALESCE(b.outbound_tag, ''))
-       WHERE (m.exit_id = ?)
-          OR (m.exit_id IS NULL AND lower(COALESCE(b.desired_exit_group_key, b.exit_group_key, '')) = ?)`,
+       WHERE (m.exit_id IN (${idPlaceholders}))
+          OR (m.exit_id IS NULL AND lower(COALESCE(b.desired_exit_group_key, b.exit_group_key, '')) IN (${keyPlaceholders}))`,
     )
-    .all(exitRow.id, exitRow.exit_key.toLowerCase()) as Array<{
+    .all(...candidateIds, ...keyArr) as Array<{
     readonly account_id: number;
     readonly role: TrafficBindingRole;
     readonly client_email: string;
@@ -989,11 +1243,30 @@ export function assertResidentialExitAssignable(
     otherPrimaryAccounts.add(b.account_id);
   }
 
+  if (claims.length > 0 && effectiveEgressIp !== null) {
+    const capacity = readRouterCapacity(database, exitRow, options?.isBackupLeg ? "backup" : "primary",
+      canonicalRouterIp(effectiveEgressIp) ?? effectiveEgressIp);
+    if (claims.some((entry) => entry.exclusive === 1) ||
+      capacity.existingAccounts.some((member) => member.exclusive && member.accountId !== forAccountId)) {
+      throw new TrafficControlDomainError(409, "exit_exclusive_already_occupied");
+    }
+    const used = new Set([
+      ...capacity.existingAccounts.filter((member) => member.accountId !== forAccountId)
+        .map((member) => `account:${member.accountId}`),
+      ...claims.map((claim) => claim.accountId === null ? `lease:${claim.generation}` : `account:${claim.accountId}`),
+    ]);
+    if (used.size >= capacity.limit) {
+      throw new TrafficControlDomainError(409, exitRow.allocation_mode === "exclusive"
+        ? "exit_exclusive_already_occupied" : "exit_shared_capacity_full");
+    }
+  }
+  if (options?.isBackupLeg === true) return;
+
   if (exitRow.allocation_mode === "exclusive" && otherPrimaryAccounts.size >= 1) {
     throw new TrafficControlDomainError(
       409,
       "exit_exclusive_already_occupied",
-      `独享家宽「${exitRow.label}」已被其他客户占用（1户1IP硬锁），请选择空闲家宽或先改为共享模式`,
+      `独享家宽「${exitRow.label}」(${effectiveEgressIp ?? exitRow.connect_host}) 已被其他客户占用（跨端口 1户1真实IP 硬锁），请选择空闲家宽或先改为共享模式`,
     );
   }
   if (
@@ -1201,12 +1474,54 @@ export function listResidentialExitPool(
     }
   }
 
+  const primaryAccountsByEgressIp = new Map<
+    string,
+    Map<number, string>
+  >();
+  for (const ex of exits) {
+    const effIp = resolveEffectiveExitEgressIp(ex);
+    if (!effIp) continue;
+    const usage =
+      usageByExitKey.get(ex.exit_key.toLowerCase()) ??
+      usageByExitKey.get(ex.connect_host.toLowerCase());
+    if (!usage || usage.primary.size === 0) continue;
+    let map = primaryAccountsByEgressIp.get(effIp);
+    if (!map) {
+      map = new Map();
+      primaryAccountsByEgressIp.set(effIp, map);
+    }
+    for (const [acctId, info] of usage.primary.entries()) {
+      map.set(acctId, info.displayName);
+    }
+  }
+
   const exitViewsByHostId = new Map<number, ResidentialExitPoolItemView[]>();
+  const verifiedEgressByExit = new Map<number, { ip: string; at: string }>();
+  const egressEvents = database.prepare(
+    `SELECT CAST(json_extract(details_json, '$.exitId') AS INTEGER) AS exit_id,
+            json_extract(details_json, '$.detectedIp') AS ip, MAX(created_at) AS created_at
+     FROM traffic_control_events WHERE event_type = 'residential_exit_ip_detected'
+     GROUP BY exit_id, ip ORDER BY created_at ASC`,
+  ).all() as { exit_id: number; ip: string | null; created_at: string }[];
+  for (const observation of egressEvents) {
+    const ip = canonicalRouterIp(observation.ip);
+    if (ip !== null && Number.isSafeInteger(observation.exit_id)) {
+      verifiedEgressByExit.set(observation.exit_id, { ip, at: observation.created_at });
+    }
+  }
   const allExitViews: ResidentialExitPoolItemView[] = [];
 
   for (const ex of exits) {
     const keyLower = ex.exit_key.toLowerCase();
-    const usage = usageByExitKey.get(keyLower);
+    const usage =
+      usageByExitKey.get(keyLower) ??
+      (exits.filter(
+        (other) =>
+          other.exit_class === "proxy" &&
+          other.connect_host.toLowerCase() === ex.connect_host.toLowerCase(),
+      ).length === 1
+        ? usageByExitKey.get(ex.connect_host.toLowerCase())
+        : undefined);
     const parentHost = ex.host_id !== null ? hostById.get(ex.host_id) : undefined;
     const primaryList: ResidentialExitAccountMountSummary[] = usage
       ? Array.from(usage.primary.values()).map((p) => ({
@@ -1231,9 +1546,18 @@ export function listResidentialExitPool(
         }))
       : [];
 
+    const effEgressIp = resolveEffectiveExitEgressIp(ex);
+    const egressOccupiers = effEgressIp
+      ? primaryAccountsByEgressIp.get(effEgressIp)
+      : undefined;
+
+    const upstreamExpiresAt = earliestUpstreamExpiry(ex.upstream_expires_at, parentHost?.upstream_expires_at ?? null);
     let isAssignable = true;
     let unassignableReason: string | null = null;
-    if (ex.exit_class === "wg_carrier") {
+    if (upstreamUnavailable(upstreamExpiresAt, nowMs)) {
+      isAssignable = false;
+      unassignableReason = "上游到期，禁止新分配";
+    } else if (ex.exit_class === "wg_carrier") {
       isAssignable = false;
       unassignableReason = "WG 软路由专网载体";
     } else if (ex.purity_status === "polluted_disabled") {
@@ -1242,6 +1566,14 @@ export function listResidentialExitPool(
     } else if (ex.allocation_mode === "exclusive" && primaryList.length >= 1) {
       isAssignable = false;
       unassignableReason = `独享已占 (${primaryList[0]!.displayName})`;
+    } else if (
+      ex.allocation_mode === "exclusive" &&
+      egressOccupiers !== undefined &&
+      egressOccupiers.size >= 1
+    ) {
+      const firstOccupier = Array.from(egressOccupiers.values())[0]!;
+      isAssignable = false;
+      unassignableReason = `同真实IP独享已占 (${firstOccupier})`;
     } else if (
       ex.allocation_mode === "shared" &&
       primaryList.length >= ex.max_accounts
@@ -1315,6 +1647,11 @@ export function listResidentialExitPool(
       connectHost: ex.connect_host,
       connectPort: ex.connect_port,
       egressIp: ex.egress_ip,
+      egressEvidenceAt: (() => {
+        const evidence = verifiedEgressByExit.get(ex.id);
+        return evidence && evidence.ip === canonicalRouterIp(ex.egress_ip) &&
+          Date.parse(evidence.at) >= Date.parse(ex.updated_at) ? evidence.at : null;
+      })(),
       cipherOrFlow: ex.cipher_or_flow,
       hasCredentials: hasCreds,
       maskedEndpoint,
@@ -1339,7 +1676,7 @@ export function listResidentialExitPool(
       ipUsageType: ex.ip_usage_type ?? "unknown",
       isProxyFlagged: ex.is_proxy_flagged === 1,
       ipIntelCheckedAt: ex.ip_intel_checked_at,
-      upstreamExpiresAt: ex.upstream_expires_at ?? parentHost?.upstream_expires_at ?? null,
+      upstreamExpiresAt,
       note: ex.note,
       activePrimaryAccounts: primaryList,
       activeBackupAccounts: backupList,
@@ -1467,7 +1804,12 @@ export async function extractResidentialExitsFromNodes(
     readonly creds: StoredExitCredentials | null;
   }
 
-  const rawDiscovered: Array<Omit<DiscoveredOutboundItem, "exitKey"> & { readonly forceWgKey: boolean }> = [];
+  const rawDiscovered: Array<
+    Omit<DiscoveredOutboundItem, "exitKey"> & {
+      readonly forceWgKey: boolean;
+      readonly forceWgProxyKey?: boolean;
+    }
+  > = [];
   const globalPortsByHost = new Map<string, Set<number>>();
   const invalidOutboundWarnings: string[] = [];
 
@@ -1508,7 +1850,7 @@ export async function extractResidentialExitsFromNodes(
 
       if (proto === "freedom" && redirect.length > 0) {
         const lastColon = redirect.lastIndexOf(":");
-        const host = lastColon > 0 ? redirect.slice(0, lastColon).trim() : redirect;
+        const host = (lastColon > 0 ? redirect.slice(0, lastColon).trim() : redirect).replace(/^\[|\]$/g, "");
         const port = lastColon > 0 ? Number.parseInt(redirect.slice(lastColon + 1), 10) : 51820;
         if (!isStrictValidHostOrIp(host, allowLoopback) || !(port >= 1 && port <= 65535)) {
           invalidOutboundWarnings.push(`${node.code} (${tag}): 非法重定向地址 ${redirect}`);
@@ -1537,17 +1879,48 @@ export async function extractResidentialExitsFromNodes(
         const host = lastColon > 0 ? ep.slice(0, lastColon).trim() : ep;
         const port = lastColon > 0 ? Number.parseInt(ep.slice(lastColon + 1), 10) : 51820;
         if (!isStrictValidHostOrIp(host, allowLoopback)) continue;
+        const wgSecretKey =
+          typeof st.secretKey === "string" && st.secretKey.trim().length > 0
+            ? st.secretKey.trim()
+            : undefined;
+        const wgPublicKey =
+          typeof p0?.publicKey === "string" && p0.publicKey.trim().length > 0
+            ? p0.publicKey.trim()
+            : undefined;
+        const wgAddress = Array.isArray(st.address)
+          ? st.address.filter((a): a is string => typeof a === "string")
+          : undefined;
+        const wgMtu =
+          typeof st.mtu === "number" && Number.isSafeInteger(st.mtu)
+            ? st.mtu
+            : undefined;
+        const wgReserved =
+          Array.isArray(st.reserved) &&
+          st.reserved.length === 3 &&
+          st.reserved.every((n) => typeof n === "number")
+            ? (st.reserved as number[])
+            : undefined;
         rawDiscovered.push({
           nodeId: node.id,
           nodeCode: node.code,
           outboundTag: tag,
-          forceWgKey: true,
-          exitClass: "wg_carrier",
+          forceWgKey: false,
+          forceWgProxyKey: true,
+          exitClass: "proxy",
           protocol: "wireguard",
           connectHost: host,
           connectPort: port,
-          cipherOrFlow: null,
-          creds: null,
+          cipherOrFlow: wgMtu !== undefined ? `mtu=${wgMtu}` : null,
+          creds:
+            wgSecretKey && wgPublicKey
+              ? {
+                  wgSecretKey,
+                  wgPublicKey,
+                  ...(wgAddress && wgAddress.length > 0 ? { wgAddress } : {}),
+                  ...(wgMtu !== undefined ? { wgMtu } : {}),
+                  ...(wgReserved !== undefined ? { wgReserved } : {}),
+                }
+              : null,
         });
         continue;
       }
@@ -1650,9 +2023,11 @@ export async function extractResidentialExitsFromNodes(
     const multiPort = (globalPortsByHost.get(hostLower)?.size ?? 0) >= 2;
     const exitKey = r.forceWgKey
       ? `${hostLower}:wg`
-      : multiPort
-        ? `${hostLower}:${r.connectPort}`
-        : hostLower;
+      : r.forceWgProxyKey
+        ? `${hostLower}:wg-proxy`
+        : multiPort
+          ? `${hostLower}:${r.connectPort}`
+          : hostLower;
     return {
       nodeId: r.nodeId,
       nodeCode: r.nodeCode,
@@ -1849,13 +2224,136 @@ export async function extractResidentialExitsFromNodes(
   };
 }
 
+function validateWireguardBase64Key(rawKey: string, fieldLabel: string): string {
+  const trimmed = rawKey.trim();
+  if (!/^[A-Za-z0-9+/]{42,44}={0,2}$/.test(trimmed)) {
+    throw new TrafficControlDomainError(
+      400,
+      "invalid_wireguard_key",
+      `非法 WireGuard ${fieldLabel}（需为 32 字节 Base64 密钥）`,
+    );
+  }
+  const buf = Buffer.from(trimmed, "base64");
+  if (buf.length !== 32) {
+    throw new TrafficControlDomainError(
+      400,
+      "invalid_wireguard_key",
+      `WireGuard ${fieldLabel} 长度必须为 32 字节（当前 ${buf.length} 字节）`,
+    );
+  }
+  return trimmed;
+}
+
+function buildVlessTlsStreamSettings(params: {
+  readonly serverName: string;
+  readonly certLines: readonly string[];
+}): Record<string, unknown> {
+  const cleanLines = params.certLines
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (
+    cleanLines.length < 2 ||
+    !cleanLines[0]!.includes("BEGIN CERTIFICATE") ||
+    !cleanLines[cleanLines.length - 1]!.includes("END CERTIFICATE")
+  ) {
+    throw new TrafficControlDomainError(
+      400,
+      "invalid_vless_tls_certificate",
+      "VLESS+TLS 导入包缺少有效的自签证书链",
+    );
+  }
+  return {
+    network: "tcp",
+    security: "tls",
+    tlsSettings: {
+      serverName: params.serverName.trim() || "cdn.cloudflare-static.net",
+      fingerprint: "chrome",
+      certificates: [
+        {
+          certificate: cleanLines,
+          usage: "verify",
+        },
+      ],
+    },
+  };
+}
+
+export function collectEnabledRelayWhitelistIps(
+  database: DatabaseConnection,
+): string[] {
+  const rows = database
+    .prepare(
+      "SELECT relay_ip, public_host FROM xui_nodes WHERE is_enabled = 1 ORDER BY id ASC",
+    )
+    .all() as Array<{
+    readonly relay_ip: string | null;
+    readonly public_host: string | null;
+  }>;
+  const ips: string[] = [];
+  for (const r of rows) {
+    for (const cand of [r.relay_ip, r.public_host]) {
+      const ip = (cand ?? "").trim();
+      if (isIP(ip) === 4 && !isBlockedAddress(ip) && !ips.includes(ip)) {
+        ips.push(ip);
+      }
+    }
+  }
+  return ips;
+}
+
 export function generateResidentialInitScript(params: {
   readonly labelPrefix?: string | null;
   readonly region?: string | null;
   readonly isp?: string | null;
   readonly startPort?: number;
   readonly endPort?: number;
-}): { readonly script: string; readonly summary: string } {
+  readonly enableWireguardLive?: boolean;
+  readonly wgPort?: number;
+  readonly whitelistIps?: string | null;
+  readonly authoritativeRegion?: string | null;
+  readonly enforceManagementJump?: boolean;
+  readonly approvedManagementJump?: PinnedGlobalManagementJump | null;
+  readonly backupApprovedManagementJump?: PinnedGlobalManagementJump | null;
+  readonly managementWhitelist?: HostManagementJumpWhitelistProof | null;
+  readonly backupManagementWhitelist?: HostManagementJumpWhitelistProof | null;
+  readonly candidateJump?: CandidateManagementJumpRoute | null;
+  readonly hostId?: number;
+  readonly allowLocalLoopback?: boolean;
+}): {
+  readonly script: string;
+  readonly summary: string;
+  readonly managementAccess?: {
+    readonly mode: "direct_taiwan" | "authorized_management_http_proxy" | "external_jump_enforced";
+    readonly selectedJumpRole?: "primary" | "backup" | null;
+    readonly requiresJump: boolean;
+    readonly externalConstraint: ResidentialExternalJumpConstraint | null;
+  };
+} {
+  let enforcedAccess: ReturnType<typeof resolveResidentialManagementAccess> | undefined;
+  if (params.enforceManagementJump === true) {
+    enforcedAccess = resolveResidentialManagementAccess(
+      {
+        hostId: params.hostId ?? 1,
+        carrierExitId: 1,
+        egressIp: "198.51.100.1",
+        authoritativeRegion: params.authoritativeRegion ?? null,
+        managementBaseUrl: params.allowLocalLoopback
+          ? "http://127.0.0.1:2053"
+          : "https://management.invalid",
+        managementApiToken: "policy-check-placeholder",
+        ...(params.managementWhitelist ? { managementWhitelist: params.managementWhitelist } : {}),
+        ...(params.backupManagementWhitelist ? { backupManagementWhitelist: params.backupManagementWhitelist } : {}),
+        approvedSlots: [],
+      },
+      {
+        forExecution: false,
+        approvedManagementJump: params.approvedManagementJump,
+        backupApprovedManagementJump: params.backupApprovedManagementJump,
+        candidateJump: params.candidateJump,
+        allowLocalLoopback: params.allowLocalLoopback === true,
+      },
+    );
+  }
   const startPort =
     typeof params.startPort === "number" &&
     Number.isSafeInteger(params.startPort) &&
@@ -1871,6 +2369,23 @@ export function generateResidentialInitScript(params: {
     params.endPort <= 65535
       ? params.endPort
       : Math.min(startPort + 49, 65535);
+  const enableWg = params.enableWireguardLive === true;
+  const wgPort =
+    typeof params.wgPort === "number" &&
+    Number.isSafeInteger(params.wgPort) &&
+    params.wgPort >= 1024 &&
+    params.wgPort <= 65535 &&
+    params.wgPort !== 20001
+      ? params.wgPort
+      : 51820;
+  const cleanWhitelistIps = Array.from(
+    new Set(
+      (params.whitelistIps ?? "")
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => isIP(s) === 4 && !isBlockedAddress(s)),
+    ),
+  );
   const safeRegion = (params.region ?? "").trim().replace(/["`$\\]/g, "").slice(0, 40);
   const safeIsp = (params.isp ?? "").trim().replace(/["`$\\]/g, "").slice(0, 40);
   const safePrefix = (params.labelPrefix ?? "家宽出口")
@@ -1878,17 +2393,27 @@ export function generateResidentialInitScript(params: {
     .replace(/["`$\\]/g, "")
     .slice(0, 40);
 
+  const mgmtJumpHeader =
+    enforcedAccess && enforcedAccess.requiresJump && enforcedAccess.pinnedJump && enforcedAccess.whitelistProof
+      ? `# MANAGEMENT_POLICY=non_tw_single_global_jump_required (deny_to_connect=${enforcedAccess.mode === "external_jump_enforced"}, no_direct_fallback=true, no_ssh_backend=true)\n# PINNED_GLOBAL_JUMP_ID="${enforcedAccess.pinnedJump.jumpId}"\n# MANAGEMENT_WHITELIST_SOURCE="${enforcedAccess.whitelistProof.whitelistSourceId}"\n# MANAGEMENT_WHITELIST_ENTRY="${enforcedAccess.whitelistProof.whitelistEntryId}"\n# MANAGEMENT_VERIFIED_EGRESS_IP="${enforcedAccess.pinnedJump.verifiedEgressIp}"\n`
+      : enforcedAccess
+        ? `# MANAGEMENT_POLICY=direct_taiwan_authoritative\n`
+        : "";
   const script = `#!/usr/bin/env bash
-# NSP 家宽母机 / NAT 家宽一次性零常驻初始化脚本 (跑完即焚 · 0 常驻 Agent · 不连官网 · 不动存量服务)
-set -euo pipefail
+# NSP 家宽母机 / NAT 家宽一次性零常驻初始化脚本 (VLESS+TLS 单口穿 TCP+UDP${enableWg ? " + WireGuard :51820 直播双接口" : ""} · 0 常驻 Agent · 不连官网 · 不动存量服务)
+${mgmtJumpHeader}set -euo pipefail
 
 START_PORT=${startPort}
 END_PORT=${endPort}
+ENABLE_WG_LIVE=${enableWg ? "1" : "0"}
+WG_PORT=${wgPort}
+WHITELIST_IPS="${cleanWhitelistIps.join(" ")}"
 LABEL_PREFIX="${safePrefix}"
 REGION_HINT="${safeRegion}"
 ISP_HINT="${safeIsp}"
 CONF_DIR="/usr/local/etc/nsp-exit-xray"
 XRAY_BIN="/usr/local/bin/nsp-xray"
+TLS_SNI="cdn.cloudflare-static.net"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "请使用 root 运行此脚本" >&2
@@ -1898,14 +2423,22 @@ fi
 for dep in curl openssl python3; do
   if ! command -v "$dep" >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
-      apt-get update -qq && apt-get install -y -qq curl openssl python3 unzip ca-certificates
+      apt-get update -qq && apt-get install -y -qq curl openssl python3 unzip ca-certificates iptables
       break
     elif command -v yum >/dev/null 2>&1; then
-      yum install -y -q curl openssl python3 unzip ca-certificates
+      yum install -y -q curl openssl python3 unzip ca-certificates iptables
       break
     fi
   fi
 done
+
+if [ "$ENABLE_WG_LIVE" = "1" ] && ! command -v wg >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq wireguard-tools iptables || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q wireguard-tools iptables || true
+  fi
+fi
 
 if [ ! -x "$XRAY_BIN" ]; then
   if [ -x "/usr/local/x-ui/bin/xray-linux-amd64" ]; then
@@ -1931,11 +2464,93 @@ fi
 
 mkdir -p "$CONF_DIR"
 
-python3 - "$START_PORT" "$END_PORT" "$LABEL_PREFIX" "$REGION_HINT" "$ISP_HINT" "$CONF_DIR" <<'PY'
-import base64, json, os, re, socket, subprocess, sys
+if [ ! -f "$CONF_DIR/tls_cert.pem" ] || [ ! -f "$CONF_DIR/tls_key.pem" ]; then
+  cat > "$CONF_DIR/tls.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = \${TLS_SNI}
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+subjectAltName = DNS:\${TLS_SNI}
+EOF
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \\
+    -keyout "$CONF_DIR/tls_key.pem" -out "$CONF_DIR/tls_cert.pem" \\
+    -days 3650 -nodes -config "$CONF_DIR/tls.cnf" -extensions v3_ca >/dev/null 2>&1
+  chmod 600 "$CONF_DIR/tls_key.pem" "$CONF_DIR/tls_cert.pem"
+fi
+
+WG_READY=0
+WG_SRV_PUB=""
+WG_RELAY_PRIV=""
+if [ "$ENABLE_WG_LIVE" = "1" ] && command -v wg >/dev/null 2>&1 && command -v wg-quick >/dev/null 2>&1; then
+  mkdir -p /etc/wireguard
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  if [ -d /etc/sysctl.d ]; then
+    echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-nsp-exit-forward.conf || true
+  fi
+  DEF_IF=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  if [ -n "$DEF_IF" ]; then
+    WG_SRV_PRIV=$(wg genkey)
+    WG_SRV_PUB=$(printf "%s" "$WG_SRV_PRIV" | wg pubkey)
+    WG_RELAY_PRIV=$(wg genkey)
+    WG_RELAY_PUB=$(printf "%s" "$WG_RELAY_PRIV" | wg pubkey)
+    WG_ROUTER_PRIV=$(wg genkey)
+    WG_ROUTER_PUB=$(printf "%s" "$WG_ROUTER_PRIV" | wg pubkey)
+
+    cat > /etc/wireguard/nspwg0.conf <<WGEOF
+[Interface]
+Address = 10.77.0.1/24
+ListenPort = \${WG_PORT}
+PrivateKey = \${WG_SRV_PRIV}
+MTU = 1256
+PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -s 10.77.0.0/24 -o \${DEF_IF} -j MASQUERADE; iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -s 10.77.0.0/24 -o \${DEF_IF} -j MASQUERADE; iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+
+# Peer 1: Relay Xray User-Space WireGuard (-wg 单线直播)
+[Peer]
+PublicKey = \${WG_RELAY_PUB}
+AllowedIPs = 10.77.0.2/32
+
+# Peer 2: OpenWrt Soft-Router WireGuard (-live 软路由专网直播)
+[Peer]
+PublicKey = \${WG_ROUTER_PUB}
+AllowedIPs = 10.77.0.3/32
+WGEOF
+    chmod 600 /etc/wireguard/nspwg0.conf
+    if systemctl enable --now wg-quick@nspwg0 >/dev/null 2>&1 || (wg-quick down nspwg0 >/dev/null 2>&1 || true; wg-quick up nspwg0 >/dev/null 2>&1); then
+      WG_READY=1
+      cat > "$CONF_DIR/router_wg_client.conf" <<RTEOF
+[Interface]
+PrivateKey = \${WG_ROUTER_PRIV}
+Address = 10.77.0.3/32
+DNS = 1.1.1.1
+MTU = 1256
+
+[Peer]
+PublicKey = \${WG_SRV_PUB}
+Endpoint = 127.0.0.1:\${WG_PORT}
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+RTEOF
+      chmod 600 "$CONF_DIR/router_wg_client.conf"
+    else
+      echo "[提示] 当前内核不支持 WireGuard (如 OpenVZ/LXC 容器)，已自动降级为纯 VLESS+TLS 单口满血 TCP+UDP 模式" >&2
+    fi
+  fi
+fi
+
+python3 - "$START_PORT" "$END_PORT" "$LABEL_PREFIX" "$REGION_HINT" "$ISP_HINT" "$CONF_DIR" "$TLS_SNI" "$WG_READY" "$WG_PORT" "$WG_SRV_PUB" "$WG_RELAY_PRIV" <<'PY'
+import base64, json, os, re, subprocess, sys, uuid
 
 start_port, end_port = int(sys.argv[1]), int(sys.argv[2])
 label_prefix, region_hint, isp_hint, conf_dir = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+tls_sni = sys.argv[7]
+wg_ready = sys.argv[8] == "1"
+wg_port = int(sys.argv[9])
+wg_srv_pub, wg_relay_priv = sys.argv[10], sys.argv[11]
 
 def is_private_ipv4(ip):
     parts = [int(x) for x in ip.split(".")]
@@ -1959,14 +2574,14 @@ for ip in raw_ips:
 
 public_nic_ips = [ip for ip in seen if not is_private_ipv4(ip)]
 
-used_ports = set()
+used_ports = {20001, wg_port}
 ss_out = subprocess.check_output("ss -tulpnH 2>/dev/null || true", shell=True, text=True)
 for m in re.finditer(r":(\\d+)\\s", ss_out):
     used_ports.add(int(m.group(1)))
 
 def alloc_port(cur):
     while cur <= end_port:
-        if cur != 20001 and cur not in used_ports:
+        if cur not in used_ports:
             used_ports.add(cur)
             return cur
         cur += 1
@@ -1983,24 +2598,25 @@ def probe_trace(bind_ip=None):
     except Exception:
         return "", ""
 
+cert_path = os.path.join(conf_dir, "tls_cert.pem")
+key_path = os.path.join(conf_dir, "tls_key.pem")
+cert_lines = [l.strip() for l in open(cert_path, encoding="utf-8").read().splitlines() if l.strip()]
+
 slots = []
 next_port = start_port
 
 if len(public_nic_ips) == 0:
-    # NAT VPS 模式：网卡仅有内网 IP，不设置 sendThrough，直接验证默认公网出口
     egress_ip, loc = probe_trace(None)
     if not egress_ip:
         raise SystemExit("NAT 出口探测 https://1.1.1.1/cdn-cgi/trace 失败，请检查机器出网连通性")
     port = alloc_port(next_port)
-    psk = base64.b64encode(os.urandom(16)).decode("ascii")
     slots.append({
         "connectHost": egress_ip,
         "connectPort": port,
         "sendThrough": None,
         "egressIp": egress_ip,
         "loc": loc,
-        "method": "2022-blake3-aes-128-gcm",
-        "password": psk,
+        "uuid": str(uuid.uuid4()),
     })
 else:
     for lip in public_nic_ips:
@@ -2009,15 +2625,13 @@ else:
             print(f"[跳过] 网卡副 IP {lip} 出网拨测未通过，已自动跳过避免死端口", file=sys.stderr)
             continue
         port = alloc_port(next_port)
-        psk = base64.b64encode(os.urandom(16)).decode("ascii")
         slots.append({
             "connectHost": lip,
             "connectPort": port,
             "sendThrough": lip,
             "egressIp": egress_ip,
             "loc": loc,
-            "method": "2022-blake3-aes-128-gcm",
-            "password": psk,
+            "uuid": str(uuid.uuid4()),
         })
 
 if not slots:
@@ -2026,18 +2640,26 @@ if not slots:
 inbounds = []
 outbounds = []
 rules = []
+allocated_ports = []
 for idx, s in enumerate(slots, 1):
-    in_tag = f"in-ss2022-{s['connectPort']}"
+    in_tag = f"in-vless-tls-{s['connectPort']}"
     out_tag = f"out-ip-{idx}"
+    allocated_ports.append(str(s["connectPort"]))
     inbounds.append({
         "tag": in_tag,
         "listen": "0.0.0.0",
         "port": s["connectPort"],
-        "protocol": "shadowsocks",
+        "protocol": "vless",
         "settings": {
-            "method": s["method"],
-            "password": s["password"],
-            "network": "tcp,udp",
+            "clients": [{"id": s["uuid"]}],
+            "decryption": "none",
+        },
+        "streamSettings": {
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": {
+                "certificates": [{"certificateFile": cert_path, "keyFile": key_path}],
+            },
         },
     })
     ob = {"tag": out_tag, "protocol": "freedom", "settings": {}}
@@ -2057,24 +2679,52 @@ with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(xray_cfg, f, indent=2)
 os.chmod(cfg_path, 0o600)
 
+with open(os.path.join(conf_dir, "allocated_ports.txt"), "w", encoding="utf-8") as f:
+    f.write(" ".join(allocated_ports) + "\\n")
+
+exits_payload = [
+    {
+        "label": f"{label_prefix} #{i} ({s['egressIp']})" if len(slots) > 1 else f"{label_prefix} ({s['egressIp']})",
+        "connectHost": s["connectHost"],
+        "connectPort": s["connectPort"],
+        "egressIp": s["egressIp"],
+        "protocol": "vless",
+        "uuid": s["uuid"],
+        "tlsServerName": tls_sni,
+        "tlsCertLines": cert_lines,
+    }
+    for i, s in enumerate(slots, 1)
+]
+
+if wg_ready and wg_srv_pub and wg_relay_priv:
+    exits_payload.append({
+        "label": f"{label_prefix} [手机 WG 单线直播] ({slots[0]['egressIp']})",
+        "connectHost": slots[0]["connectHost"],
+        "connectPort": wg_port,
+        "egressIp": slots[0]["egressIp"],
+        "protocol": "wireguard",
+        "exitClass": "proxy",
+        "wgSecretKey": wg_relay_priv,
+        "wgPublicKey": wg_srv_pub,
+        "wgAddress": ["10.77.0.2/32"],
+        "wgMtu": 1256,
+    })
+    exits_payload.append({
+        "label": f"{label_prefix} [WG 软路由隧道] ({slots[0]['egressIp']})",
+        "connectHost": slots[0]["connectHost"],
+        "connectPort": wg_port,
+        "egressIp": slots[0]["egressIp"],
+        "protocol": "freedom_redirect",
+        "exitClass": "wg_carrier",
+    })
+
 bundle = {
-    "v": 1,
+    "v": 2,
     "hostLabel": f"{label_prefix} ({slots[0]['connectHost']})",
     "primaryIp": slots[0]["connectHost"],
     "region": region_hint or slots[0]["loc"] or None,
     "isp": isp_hint or None,
-    "exits": [
-        {
-            "label": f"{label_prefix} #{i} ({s['egressIp']})",
-            "connectHost": s["connectHost"],
-            "connectPort": s["connectPort"],
-            "egressIp": s["egressIp"],
-            "protocol": "shadowsocks",
-            "method": s["method"],
-            "password": s["password"],
-        }
-        for i, s in enumerate(slots, 1)
-    ],
+    "exits": exits_payload,
 }
 b64 = base64.urlsafe_b64encode(json.dumps(bundle, ensure_ascii=False).encode("utf-8")).decode("ascii").rstrip("=")
 with open(os.path.join(conf_dir, "last_import_code.txt"), "w", encoding="utf-8") as f:
@@ -2082,9 +2732,32 @@ with open(os.path.join(conf_dir, "last_import_code.txt"), "w", encoding="utf-8")
 os.chmod(os.path.join(conf_dir, "last_import_code.txt"), 0o600)
 PY
 
+ALLOC_PORTS=$(cat "$CONF_DIR/allocated_ports.txt" 2>/dev/null || echo "$START_PORT")
+if [ -n "$WHITELIST_IPS" ] && command -v iptables >/dev/null 2>&1; then
+  iptables -N NSP_EXIT_GUARD 2>/dev/null || iptables -F NSP_EXIT_GUARD
+  iptables -A NSP_EXIT_GUARD -s 127.0.0.0/8 -j ACCEPT
+  for wip in $WHITELIST_IPS; do
+    iptables -A NSP_EXIT_GUARD -s "$wip" -j ACCEPT
+  done
+  iptables -A NSP_EXIT_GUARD -j DROP
+  for p in $ALLOC_PORTS; do
+    iptables -D INPUT -p tcp --dport "$p" -j NSP_EXIT_GUARD 2>/dev/null || true
+    iptables -I INPUT 1 -p tcp --dport "$p" -j NSP_EXIT_GUARD
+  done
+  if [ "$WG_READY" = "1" ]; then
+    iptables -D INPUT -p udp --dport "$WG_PORT" -j NSP_EXIT_GUARD 2>/dev/null || true
+    iptables -I INPUT 1 -p udp --dport "$WG_PORT" -j NSP_EXIT_GUARD
+  fi
+else
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    for p in $ALLOC_PORTS; do ufw allow "\${p}/tcp" >/dev/null 2>&1 || true; done
+    if [ "$WG_READY" = "1" ]; then ufw allow "\${WG_PORT}/udp" >/dev/null 2>&1 || true; fi
+  fi
+fi
+
 cat > /etc/systemd/system/nsp-exit-xray.service <<'UNIT'
 [Unit]
-Description=NSP Multi-IP Residential Exit Service (SS-2022)
+Description=NSP Multi-IP Residential Exit Service (VLESS+TLS)
 After=network-online.target
 Wants=network-online.target
 
@@ -2107,18 +2780,328 @@ systemctl is-active --quiet nsp-exit-xray.service
 
 echo ""
 echo "================================================================"
-echo "✅ 家宽出口服务已启动（0 常驻 Agent · SS-2022 强加密满血 TCP+UDP）"
+echo "✅ 家宽出口服务已启动（0 常驻 Agent · VLESS+TLS 单 TCP 口穿满血 TCP+UDP）"
+if [ "$WG_READY" = "1" ]; then
+  echo "✅ WireGuard 直播专网接口 (:\${WG_PORT}/udp · MTU 1256) 已同步就绪"
+  echo "   软路由本地 WG 配置文件已存至: $CONF_DIR/router_wg_client.conf"
+fi
+if [ -n "$WHITELIST_IPS" ]; then
+  echo "🛡️ 中转白名单防火墙已锁定，外网扫描器已拦截 ($WHITELIST_IPS)"
+fi
 echo "请复制下方整行 NSP-EXIT:// 导入码，粘贴至官网后台「家宽资源池」："
 echo "================================================================"
 cat "$CONF_DIR/last_import_code.txt"
 echo "================================================================"
-echo "（若本机为端口映射 NAT 小鸡，请将导入后卡片上的连接端口改为面板映射外网端口）"
+echo "（若本机为端口映射 NAT 小鸡，请确保起始端口填在 NAT 已映射的 TCP 端口段内）"
 `;
 
+  const wgSummary = enableWg ? ` + WG :${wgPort}` : "";
+  const wlSummary =
+    cleanWhitelistIps.length > 0
+      ? ` · 已锁 ${cleanWhitelistIps.length} 个中转白名单 IP`
+      : "";
   return {
     script,
-    summary: `端口段 ${startPort}-${endPort} · 自动识别 NAT / 多公网副 IP 并逐个实测出网`,
+    summary: `VLESS+TLS 端口段 ${startPort}-${endPort}${wgSummary}${wlSummary} · 单 TCP 口穿 TCP+UDP`,
+    ...(enforcedAccess !== undefined
+      ? {
+          managementAccess: {
+            mode: enforcedAccess.mode,
+            selectedJumpRole: enforcedAccess.selectedJumpRole,
+            requiresJump: enforcedAccess.requiresJump,
+            externalConstraint: enforcedAccess.externalConstraint,
+          },
+        }
+      : {}),
   };
+}
+
+interface ParsedBundleExitItem {
+  readonly hostLabel: string;
+  readonly primaryIp: string;
+  readonly sourceType: ResidentialExitSourceType;
+  readonly region: string | null;
+  readonly isp: string | null;
+  readonly label: string;
+  readonly exitClass: ResidentialExitClass;
+  readonly protocol: ResidentialExitProtocol;
+  readonly exitKeySuffix: string | null;
+  readonly connectHost: string;
+  readonly connectPort: number;
+  readonly egressIp: string | null;
+  readonly cipherOrFlow: string | null;
+  readonly creds: StoredExitCredentials | null;
+}
+
+function parseNspExitBundleLine(
+  line: string,
+  params: {
+    readonly allowLoopback: boolean;
+    readonly allowEvidenceOnlyNoCredProxy?: boolean;
+    readonly defRegion: string | null;
+    readonly defIsp: string | null;
+  },
+): ParsedBundleExitItem[] {
+  const rawB64 = line.slice("NSP-EXIT://".length).trim();
+  let bundle: Record<string, unknown>;
+  try {
+    bundle = JSON.parse(
+      Buffer.from(rawB64, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+  } catch {
+    throw new TrafficControlDomainError(400, "invalid_nsp_exit_bundle");
+  }
+  const bundleExits = Array.isArray(bundle.exits) ? bundle.exits : [];
+  if (bundleExits.length === 0) {
+    throw new TrafficControlDomainError(400, "empty_nsp_exit_bundle");
+  }
+  const hostLabel =
+    typeof bundle.hostLabel === "string" && bundle.hostLabel.trim().length > 0
+      ? bundle.hostLabel.trim().slice(0, 80)
+      : "家宽母机";
+  const primaryIp =
+    typeof bundle.primaryIp === "string" ? bundle.primaryIp.trim() : "";
+  const bRegion =
+    params.defRegion ??
+    (typeof bundle.region === "string" && bundle.region.trim()
+      ? bundle.region.trim()
+      : null);
+  const bIsp =
+    params.defIsp ??
+    (typeof bundle.isp === "string" && bundle.isp.trim()
+      ? bundle.isp.trim()
+      : null);
+
+  const items: ParsedBundleExitItem[] = [];
+  for (const rawEx of bundleExits) {
+    if (typeof rawEx !== "object" || rawEx === null) continue;
+    const ex = rawEx as Record<string, unknown>;
+    const rawCHost = typeof ex.connectHost === "string" ? ex.connectHost.trim() : "";
+    const cHost =
+      params.allowLoopback && (rawCHost === "::1" || rawCHost === "[::1]")
+        ? "::1"
+        : rawCHost;
+    const cPort = typeof ex.connectPort === "number" ? ex.connectPort : 0;
+    if (
+      !isStrictValidHostOrIp(cHost, params.allowLoopback) ||
+      !(cPort >= 1 && cPort <= 65535) ||
+      cPort === 20001
+    ) {
+      throw new TrafficControlDomainError(400, "invalid_exit_endpoint");
+    }
+    const egressIp =
+      typeof ex.egressIp === "string" &&
+      isStrictValidHostOrIp(ex.egressIp, params.allowLoopback)
+        ? ex.egressIp.trim()
+        : cHost;
+    const rawProto =
+      typeof ex.protocol === "string" && ex.protocol.trim().length > 0
+        ? ex.protocol.trim().toLowerCase()
+        : "shadowsocks";
+
+    const isEvidenceOnlyNoCred =
+      params.allowEvidenceOnlyNoCredProxy === true && ex.evidenceOnlyNoCred === true;
+
+    if (rawProto === "vless") {
+      if (isEvidenceOnlyNoCred) {
+        items.push({
+          hostLabel,
+          primaryIp: primaryIp || cHost,
+          sourceType: "managed_host",
+          region: bRegion,
+          isp: bIsp,
+          label:
+            typeof ex.label === "string" && ex.label.trim()
+              ? ex.label.trim().slice(0, 80)
+              : `家宽 ${egressIp}:${cPort}`,
+          exitClass: "proxy",
+          protocol: "vless",
+          exitKeySuffix: null,
+          connectHost: cHost,
+          connectPort: cPort,
+          egressIp,
+          cipherOrFlow:
+            typeof ex.cipherOrFlow === "string" && ex.cipherOrFlow.trim().length > 0
+              ? ex.cipherOrFlow.trim().slice(0, 64)
+              : null,
+          creds: null,
+        });
+        continue;
+      }
+      const uuid = typeof ex.uuid === "string" ? ex.uuid.trim() : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) {
+        throw new TrafficControlDomainError(
+          400,
+          "invalid_vless_uuid",
+          "VLESS+TLS 导入包 UUID 格式无效",
+        );
+      }
+      const streamSettings =
+        typeof ex.streamSettings === "object" &&
+        ex.streamSettings !== null &&
+        !Array.isArray(ex.streamSettings)
+          ? (ex.streamSettings as Record<string, unknown>)
+          : buildVlessTlsStreamSettings({
+              serverName:
+                typeof ex.tlsServerName === "string"
+                  ? ex.tlsServerName
+                  : "cdn.cloudflare-static.net",
+              certLines: Array.isArray(ex.tlsCertLines)
+                ? ex.tlsCertLines.filter((c): c is string => typeof c === "string")
+                : [],
+            });
+      items.push({
+        hostLabel,
+        primaryIp: primaryIp || cHost,
+        sourceType: "managed_host",
+        region: bRegion,
+        isp: bIsp,
+        label:
+          typeof ex.label === "string" && ex.label.trim()
+            ? ex.label.trim().slice(0, 80)
+            : `家宽 ${egressIp}:${cPort}`,
+        exitClass: "proxy",
+        protocol: "vless",
+        exitKeySuffix: null,
+        connectHost: cHost,
+        connectPort: cPort,
+        egressIp,
+        cipherOrFlow: null,
+        creds: { uuid, streamSettings },
+      });
+    } else if (rawProto === "wireguard") {
+      const wgSecretKey = validateWireguardBase64Key(
+        typeof ex.wgSecretKey === "string" ? ex.wgSecretKey : "",
+        "secretKey",
+      );
+      const wgPublicKey = validateWireguardBase64Key(
+        typeof ex.wgPublicKey === "string" ? ex.wgPublicKey : "",
+        "publicKey",
+      );
+      const wgAddress = Array.isArray(ex.wgAddress)
+        ? ex.wgAddress.filter((a): a is string => typeof a === "string")
+        : ["10.77.0.2/32"];
+      const wgMtu =
+        typeof ex.wgMtu === "number" &&
+        ex.wgMtu >= 1200 &&
+        ex.wgMtu <= 1500
+          ? ex.wgMtu
+          : 1256;
+      items.push({
+        hostLabel,
+        primaryIp: primaryIp || cHost,
+        sourceType: "managed_host",
+        region: bRegion,
+        isp: bIsp,
+        label:
+          typeof ex.label === "string" && ex.label.trim()
+            ? ex.label.trim().slice(0, 80)
+            : `家宽 ${egressIp} [WG 单线直播]`,
+        exitClass: "proxy",
+        protocol: "wireguard",
+        exitKeySuffix: "wg-proxy",
+        connectHost: cHost,
+        connectPort: cPort,
+        egressIp,
+        cipherOrFlow: `mtu=${wgMtu}`,
+        creds: { wgSecretKey, wgPublicKey, wgAddress, wgMtu },
+      });
+    } else if (rawProto === "freedom_redirect") {
+      items.push({
+        hostLabel,
+        primaryIp: primaryIp || cHost,
+        sourceType: "managed_host",
+        region: bRegion,
+        isp: bIsp,
+        label:
+          typeof ex.label === "string" && ex.label.trim()
+            ? ex.label.trim().slice(0, 80)
+            : `家宽 ${egressIp} [WG 软路由隧道]`,
+        exitClass: "wg_carrier",
+        protocol: "freedom_redirect",
+        exitKeySuffix: "wg",
+        connectHost: cHost,
+        connectPort: cPort,
+        egressIp,
+        cipherOrFlow: null,
+        creds: null,
+      });
+    } else if (rawProto === "shadowsocks") {
+      const method =
+        typeof ex.method === "string" && ex.method.trim()
+          ? ex.method.trim()
+          : "2022-blake3-aes-128-gcm";
+      if (isEvidenceOnlyNoCred) {
+        items.push({
+          hostLabel,
+          primaryIp: primaryIp || cHost,
+          sourceType: "managed_host",
+          region: bRegion,
+          isp: bIsp,
+          label:
+            typeof ex.label === "string" && ex.label.trim()
+              ? ex.label.trim().slice(0, 80)
+              : `家宽 ${egressIp}:${cPort}`,
+          exitClass: "proxy",
+          protocol: "shadowsocks",
+          exitKeySuffix: null,
+          connectHost: cHost,
+          connectPort: cPort,
+          egressIp,
+          cipherOrFlow: method,
+          creds: null,
+        });
+        continue;
+      }
+      const password = typeof ex.password === "string" ? ex.password.trim() : "";
+      validateSs2022Key(method, password);
+      items.push({
+        hostLabel,
+        primaryIp: primaryIp || cHost,
+        sourceType: "managed_host",
+        region: bRegion,
+        isp: bIsp,
+        label:
+          typeof ex.label === "string" && ex.label.trim()
+            ? ex.label.trim().slice(0, 80)
+            : `家宽 ${egressIp}:${cPort}`,
+        exitClass: "proxy",
+        protocol: "shadowsocks",
+        exitKeySuffix: null,
+        connectHost: cHost,
+        connectPort: cPort,
+        egressIp,
+        cipherOrFlow: method,
+        creds: { password },
+      });
+    } else if (rawProto === "socks" && isEvidenceOnlyNoCred) {
+      items.push({
+        hostLabel,
+        primaryIp: primaryIp || cHost,
+        sourceType: "managed_host",
+        region: bRegion,
+        isp: bIsp,
+        label:
+          typeof ex.label === "string" && ex.label.trim()
+            ? ex.label.trim().slice(0, 80)
+            : `家宽 ${egressIp}:${cPort}`,
+        exitClass: "proxy",
+        protocol: "socks",
+        exitKeySuffix: null,
+        connectHost: cHost,
+        connectPort: cPort,
+        egressIp,
+        cipherOrFlow: null,
+        creds: null,
+      });
+    } else {
+      throw new TrafficControlDomainError(400, "unsupported_bundle_protocol");
+    }
+  }
+  if (items.length === 0) {
+    throw new TrafficControlDomainError(400, "empty_nsp_exit_bundle");
+  }
+  return items;
 }
 
 export function importResidentialExitsBatch(
@@ -2126,6 +3109,8 @@ export function importResidentialExitsBatch(
     readonly database: DatabaseConnection;
     readonly encKeyring: TokenHmacKeyring;
     readonly allowLocalLoopback?: boolean;
+    readonly allowEvidenceOnlyNoCredProxy?: boolean;
+    readonly nodeEnv?: "development" | "test" | "production";
     readonly now?: () => Date;
   },
   input: {
@@ -2138,13 +3123,20 @@ export function importResidentialExitsBatch(
     readonly monthlyCostNote?: string | null;
     readonly monthlyCapBytes?: number;
     readonly upstreamExpiresAt?: string | null;
+    readonly rejectExisting?: boolean;
   },
   adminUserId: number,
 ): {
   readonly importedCount: number;
+  readonly importedExitIds: readonly number[];
   readonly overview: ResidentialExitPoolOverview;
 } {
   const allowLoopback = options.allowLocalLoopback === true;
+  if (options.allowEvidenceOnlyNoCredProxy === true && options.nodeEnv === "production") {
+    throw new TrafficControlDomainError(403, "exit_evidence_only_disabled");
+  }
+  const allowEvidenceOnlyNoCredProxy =
+    options.allowEvidenceOnlyNoCredProxy === true && options.nodeEnv !== "production";
   const lines = input.rawText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -2179,89 +3171,20 @@ export function importResidentialExitsBatch(
     upstreamExpiresIso = new Date(ms).toISOString();
   }
 
-  interface ParsedImportItem {
-    readonly hostLabel: string;
-    readonly primaryIp: string;
-    readonly sourceType: ResidentialExitSourceType;
-    readonly region: string | null;
-    readonly isp: string | null;
-    readonly label: string;
-    readonly protocol: "socks" | "shadowsocks";
-    readonly connectHost: string;
-    readonly connectPort: number;
-    readonly egressIp: string | null;
-    readonly cipherOrFlow: string | null;
-    readonly creds: StoredExitCredentials | null;
-  }
-
-  const parsedItems: ParsedImportItem[] = [];
+  const parsedItems: ParsedBundleExitItem[] = [];
   const defRegion = input.defaultRegion?.trim() || null;
   const defIsp = input.defaultIsp?.trim() || null;
 
   for (const line of lines) {
     if (line.startsWith("NSP-EXIT://")) {
-      const rawB64 = line.slice("NSP-EXIT://".length).trim();
-      let bundle: Record<string, unknown>;
-      try {
-        bundle = JSON.parse(
-          Buffer.from(rawB64, "base64url").toString("utf8"),
-        ) as Record<string, unknown>;
-      } catch {
-        throw new TrafficControlDomainError(400, "invalid_nsp_exit_bundle");
-      }
-      const bundleExits = Array.isArray(bundle.exits) ? bundle.exits : [];
-      if (bundleExits.length === 0) {
-        throw new TrafficControlDomainError(400, "empty_nsp_exit_bundle");
-      }
-      const hostLabel =
-        typeof bundle.hostLabel === "string" && bundle.hostLabel.trim().length > 0
-          ? bundle.hostLabel.trim().slice(0, 80)
-          : "家宽母机";
-      const primaryIp =
-        typeof bundle.primaryIp === "string" ? bundle.primaryIp.trim() : "";
-      const bRegion =
-        defRegion ??
-        (typeof bundle.region === "string" && bundle.region.trim() ? bundle.region.trim() : null);
-      const bIsp =
-        defIsp ??
-        (typeof bundle.isp === "string" && bundle.isp.trim() ? bundle.isp.trim() : null);
-
-      for (const rawEx of bundleExits) {
-        if (typeof rawEx !== "object" || rawEx === null) continue;
-        const ex = rawEx as Record<string, unknown>;
-        const cHost = typeof ex.connectHost === "string" ? ex.connectHost.trim() : "";
-        const cPort = typeof ex.connectPort === "number" ? ex.connectPort : 0;
-        if (!isStrictValidHostOrIp(cHost, allowLoopback) || !(cPort >= 1 && cPort <= 65535) || cPort === 20001) {
-          throw new TrafficControlDomainError(400, "invalid_exit_endpoint");
-        }
-        const method =
-          typeof ex.method === "string" && ex.method.trim()
-            ? ex.method.trim()
-            : "2022-blake3-aes-128-gcm";
-        const password = typeof ex.password === "string" ? ex.password.trim() : "";
-        validateSs2022Key(method, password);
-        const egressIp =
-          typeof ex.egressIp === "string" && isStrictValidHostOrIp(ex.egressIp, allowLoopback)
-            ? ex.egressIp.trim()
-            : cHost;
-        parsedItems.push({
-          hostLabel,
-          primaryIp: primaryIp || cHost,
-          sourceType: "managed_host",
-          region: bRegion,
-          isp: bIsp,
-          label:
-            typeof ex.label === "string" && ex.label.trim()
-              ? ex.label.trim().slice(0, 80)
-              : `家宽 ${egressIp}:${cPort}`,
-          protocol: "shadowsocks",
-          connectHost: cHost,
-          connectPort: cPort,
-          egressIp,
-          cipherOrFlow: method,
-          creds: { password },
-        });
-      }
+      parsedItems.push(
+        ...parseNspExitBundleLine(line, {
+          allowLoopback,
+          allowEvidenceOnlyNoCredProxy,
+          defRegion,
+          defIsp,
+        }),
+      );
       continue;
     }
 
@@ -2289,7 +3212,9 @@ export function importResidentialExitsBatch(
         region: defRegion,
         isp: defIsp,
         label: remark || `${defRegion ?? "家宽"} (${cHost}:${cPort})`,
+        exitClass: "proxy",
         protocol: "socks",
+        exitKeySuffix: null,
         connectHost: cHost,
         connectPort: cPort,
         egressIp: isIP(cHost) !== 0 ? cHost : null,
@@ -2321,7 +3246,9 @@ export function importResidentialExitsBatch(
         region: defRegion,
         isp: defIsp,
         label: customLabel || `${defRegion ?? "家宽"} (${cHost}:${cPort})`,
+        exitClass: "proxy",
         protocol: "socks",
+        exitKeySuffix: null,
         connectHost: cHost,
         connectPort: cPort,
         egressIp: isIP(cHost) !== 0 ? cHost : null,
@@ -2336,6 +3263,7 @@ export function importResidentialExitsBatch(
 
   const nowIso = (options.now ? options.now() : new Date()).toISOString();
   let importedCount = 0;
+  const importedExitIds: number[] = [];
 
   const tx = options.database.transaction(() => {
     for (const item of parsedItems) {
@@ -2372,7 +3300,14 @@ export function importResidentialExitsBatch(
         hostId = hostRow.id;
       }
 
-      const exitKey = `${item.connectHost.toLowerCase()}:${item.connectPort}`;
+      const exitKey = item.exitKeySuffix
+        ? `${item.connectHost.toLowerCase()}:${item.exitKeySuffix}`
+        : `${item.connectHost.toLowerCase()}:${item.connectPort}`;
+      if (input.rejectExisting && options.database
+        .prepare("SELECT id FROM residential_exits WHERE exit_key = ? COLLATE NOCASE")
+        .all(exitKey).length > 0) {
+        throw new TrafficControlDomainError(409, "exit_already_in_pool");
+      }
       const encCred =
         item.creds !== null
           ? encryptTrafficSecret(
@@ -2391,12 +3326,13 @@ export function importResidentialExitsBatch(
              cred_key_version, cred_nonce, cred_ciphertext, cred_tag,
              allocation_mode, max_accounts, purity_status, health_status,
              upstream_expires_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, 'proxy', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean', 'untested', ?, ?, ?)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean', 'untested', ?, ?, ?)
            ON CONFLICT(exit_key) DO UPDATE SET
              host_id = excluded.host_id,
              label = excluded.label,
              region = COALESCE(excluded.region, residential_exits.region),
              isp = COALESCE(excluded.isp, residential_exits.isp),
+             exit_class = excluded.exit_class,
              protocol = excluded.protocol,
              connect_host = excluded.connect_host,
              connect_port = excluded.connect_port,
@@ -2417,6 +3353,7 @@ export function importResidentialExitsBatch(
           item.label,
           item.region,
           item.isp,
+          item.exitClass,
           item.protocol,
           item.connectHost,
           item.connectPort,
@@ -2432,14 +3369,22 @@ export function importResidentialExitsBatch(
           nowIso,
           nowIso,
         );
-      syncExitNoteMirror(options.database, {
-        exitKey,
-        label: item.label,
-        region: item.region,
-        egressIp: item.egressIp,
-        connectHost: item.connectHost,
-        nowIso,
-      });
+      const savedRow = options.database
+        .prepare("SELECT id FROM residential_exits WHERE exit_key = ?")
+        .all(exitKey)[0] as { id: number } | undefined;
+      if (savedRow) {
+        importedExitIds.push(savedRow.id);
+      }
+      if (item.exitClass !== "wg_carrier") {
+        syncExitNoteMirror(options.database, {
+          exitKey,
+          label: item.label,
+          region: item.region,
+          egressIp: item.egressIp,
+          connectHost: item.connectHost,
+          nowIso,
+        });
+      }
       importedCount += 1;
     }
 
@@ -2447,7 +3392,7 @@ export function importResidentialExitsBatch(
       eventType: "residential_exits_imported",
       actorAdminId: adminUserId,
       summary: `Imported ${importedCount} residential exit(s) (${allocMode})`,
-      details: { importedCount, allocMode },
+      details: { importedCount, allocMode, importedExitIds },
       createdAt: nowIso,
     });
   });
@@ -2455,6 +3400,7 @@ export function importResidentialExitsBatch(
 
   return {
     importedCount,
+    importedExitIds,
     overview: listResidentialExitPool(options.database, options.now),
   };
 }
@@ -2658,40 +3604,46 @@ export function deleteResidentialExit(
   adminUserId: number,
   now?: () => Date,
 ): ResidentialExitPoolOverview {
-  const existing = database
-    .prepare("SELECT * FROM residential_exits WHERE id = ?")
-    .all(exitId)[0] as ExitRow | undefined;
-  if (!existing) {
-    throw new TrafficControlDomainError(404, "residential_exit_not_found");
-  }
-  const boundCount = (
-    database
-      .prepare(
-        `SELECT COUNT(*) AS cnt
-         FROM traffic_account_bindings b
-         LEFT JOIN residential_exit_node_mounts m
-           ON m.node_id = b.node_id AND lower(m.outbound_tag) = lower(COALESCE(b.outbound_tag, ''))
-         WHERE (m.exit_id = ?)
-            OR (m.exit_id IS NULL AND lower(COALESCE(b.desired_exit_group_key, b.exit_group_key, '')) = ?)`,
-      )
-      .all(exitId, existing.exit_key.toLowerCase())[0] as { cnt: number }
-  ).cnt;
-  if (boundCount > 0) {
-    throw new TrafficControlDomainError(
-      409,
-      "exit_in_use_by_accounts",
-      `该家宽当前仍挂载着 ${boundCount} 条客户线路，禁止直接删除`,
-    );
-  }
   const nowIso = (now ? now() : new Date()).toISOString();
-  database.prepare("DELETE FROM residential_exits WHERE id = ?").run(exitId);
-  recordTrafficEvent(database, {
-    eventType: "residential_exit_deleted",
-    actorAdminId: adminUserId,
-    summary: `Deleted idle residential exit ${existing.label} (${existing.exit_key})`,
-    details: { exitId, exitKey: existing.exit_key },
-    createdAt: nowIso,
-  });
+  database.transaction(() => {
+    const existing = database
+      .prepare("SELECT * FROM residential_exits WHERE id = ?")
+      .all(exitId)[0] as ExitRow | undefined;
+    if (!existing) {
+      throw new TrafficControlDomainError(404, "residential_exit_not_found");
+    }
+    const egress = canonicalRouterIp(resolveEffectiveExitEgressIp(existing));
+    if (egress !== null && liveRouterExitClaims(database,egress).length > 0) {
+      throw new TrafficControlDomainError(409,"exit_in_use_by_accounts");
+    }
+    const boundCount = (
+      database
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM traffic_account_bindings b
+           LEFT JOIN residential_exit_node_mounts m
+             ON m.node_id = b.node_id AND lower(m.outbound_tag) = lower(COALESCE(b.outbound_tag, ''))
+           WHERE (m.exit_id = ?)
+              OR (m.exit_id IS NULL AND lower(COALESCE(b.desired_exit_group_key, b.exit_group_key, '')) = ?)`,
+        )
+        .all(exitId, existing.exit_key.toLowerCase())[0] as { cnt: number }
+    ).cnt;
+    if (boundCount > 0) {
+      throw new TrafficControlDomainError(
+        409,
+        "exit_in_use_by_accounts",
+        `该家宽当前仍挂载着 ${boundCount} 条客户线路，禁止直接删除`,
+      );
+    }
+    database.prepare("DELETE FROM residential_exits WHERE id = ?").run(exitId);
+    recordTrafficEvent(database, {
+      eventType: "residential_exit_deleted",
+      actorAdminId: adminUserId,
+      summary: `Deleted idle residential exit ${existing.label} (${existing.exit_key})`,
+      details: { exitId, exitKey: existing.exit_key },
+      createdAt: nowIso,
+    });
+  }).immediate();
   return listResidentialExitPool(database, now);
 }
 
@@ -2706,7 +3658,9 @@ async function applySingleNodeExitOutboundUpsert(params: {
   readonly actorAdminId: number | null;
   readonly reason: string;
   readonly nowIso: string;
+  readonly now?: () => Date;
 }): Promise<void> {
+  requireNodeRoutingEvidence(params.database, params.nodeRow.id, Date.parse(params.nowIso));
   if (
     params.xuiClient.getXrayTemplate === undefined ||
     params.xuiClient.updateXrayTemplate === undefined
@@ -2755,6 +3709,13 @@ async function applySingleNodeExitOutboundUpsert(params: {
   const nextJson = JSON.stringify(nextObj, null, 2);
   validateXrayConfigIntegrity(nextJson, params.allowLocalLoopback);
 
+  const cutoverNow = params.now?.().getTime() ?? Date.parse(params.nowIso);
+  const currentExit = params.database.prepare("SELECT * FROM residential_exits WHERE id = ?")
+    .all(params.exitRow.id)[0] as ExitRow | undefined;
+  if (!currentExit) throw new TrafficControlDomainError(404, "residential_exit_not_found");
+  assertUpstreamAvailable(params.database, currentExit, cutoverNow);
+  requireNodeRoutingEvidence(params.database, params.nodeRow.id, cutoverNow);
+
   // Save snapshot BEFORE touching remote Xray template
   params.database
     .prepare(
@@ -2792,6 +3753,9 @@ export async function syncResidentialExitToNodes(
   exitId: number,
   nodeIds: readonly number[],
   adminUserId: number,
+  syncParams?: {
+    readonly allowWgCarrierSync?: boolean;
+  },
 ): Promise<{
   readonly syncedNodes: readonly string[];
   readonly queuedIdleNodes: readonly string[];
@@ -2806,7 +3770,10 @@ export async function syncResidentialExitToNodes(
   if (!exitRow) {
     throw new TrafficControlDomainError(404, "residential_exit_not_found");
   }
-  if (exitRow.exit_class === "wg_carrier") {
+  if (
+    exitRow.exit_class === "wg_carrier" &&
+    syncParams?.allowWgCarrierSync !== true
+  ) {
     throw new TrafficControlDomainError(
       409,
       "wg_carrier_tunnel_immutable",
@@ -2815,9 +3782,13 @@ export async function syncResidentialExitToNodes(
   }
   const nowDate = options.now ? options.now() : new Date();
   const nowMs = nowDate.getTime();
+  assertUpstreamAvailable(options.database, exitRow, nowMs);
   const nowIso = nowDate.toISOString();
   const allowLoopback = options.allowLocalLoopback === true;
 
+  for (const nodeId of new Set(nodeIds)) {
+    requireNodeRoutingEvidence(options.database, nodeId, nowMs);
+  }
   const syncedNodes: string[] = [];
   const queuedIdleNodes: string[] = [];
 
@@ -2833,10 +3804,16 @@ export async function syncResidentialExitToNodes(
         "SELECT outbound_tag FROM residential_exit_node_mounts WHERE exit_id = ? AND node_id = ?",
       )
       .all(exitId, nodeId) as Array<{ readonly outbound_tag: string }>;
+    const defaultOutboundTag =
+      exitRow.exit_class === "wg_carrier"
+        ? `nsp-exit-${exitRow.id}-live`
+        : exitRow.protocol === "wireguard"
+          ? `nsp-exit-${exitRow.id}-wg`
+          : `nsp-exit-${exitRow.id}`;
     const tagsToSync =
       existingMounts.length > 0
         ? existingMounts.map((m) => m.outbound_tag)
-        : [`nsp-exit-${exitRow.id}`];
+        : [defaultOutboundTag];
 
     const streamActivity = evaluateNodeStreamActivity(
       options.database,
@@ -2874,6 +3851,7 @@ export async function syncResidentialExitToNodes(
         actorAdminId: adminUserId,
         reason: `Sync residential exit ${exitRow.label} (${tag})`,
         nowIso,
+        now: options.now ?? (() => new Date()),
       });
       options.database
         .prepare(
@@ -3131,6 +4109,7 @@ export async function switchNon443InboundPortResidentialExit(
     {
       isBackupLeg: isBackupBindingLeg(binding.role, binding.client_email),
       sourceIsWgCarrier: false,
+      nowMs: (options.now?.() ?? new Date()).getTime(),
     },
   );
 
@@ -3158,6 +4137,11 @@ export async function switchNon443InboundPortResidentialExit(
   const nodeRow = options.database
     .prepare("SELECT * FROM xui_nodes WHERE id = ?")
     .all(binding.node_id)[0] as Record<string, unknown> & { id: number; code: string };
+  const evidenceAt = (options.now?.() ?? new Date()).getTime();
+  requireNodeRoutingEvidence(options.database, binding.node_id, evidenceAt);
+  if (evaluateNodeStreamActivity(options.database, binding.node_id, evidenceAt).hasActiveStream) {
+    throw new TrafficControlDomainError(409, "node_stream_active_cannot_restart_xray");
+  }
   const auth = __trafficInternal.decryptNodeAuth(nodeRow as never, options.encKeyring);
   const snap = await options.xuiClient.getXrayTemplate!(auth);
   if (!snap) {
@@ -3261,7 +4245,9 @@ export async function flushPendingResidentialExitSyncsForNode(params: {
   readonly allowLocalLoopback?: boolean;
   readonly nodeRow: Record<string, unknown> & { id: number; code: string };
   readonly nowIso: string;
+  readonly now?: () => Date;
 }): Promise<number> {
+  if (getNodeRoutingEvidence(params.database, params.nodeRow.id, Date.parse(params.nowIso)) !== "ready") return 0;
   const pending = params.database
     .prepare(
       `SELECT m.id, m.exit_id, m.outbound_tag
@@ -3282,6 +4268,7 @@ export async function flushPendingResidentialExitSyncsForNode(params: {
       .all(item.exit_id)[0] as ExitRow | undefined;
     if (!exitRow || exitRow.exit_class === "wg_carrier") continue;
     try {
+      assertUpstreamAvailable(params.database, exitRow, Date.parse(params.nowIso));
       await applySingleNodeExitOutboundUpsert({
         database: params.database,
         encKeyring: params.encKeyring,
@@ -3293,6 +4280,7 @@ export async function flushPendingResidentialExitSyncsForNode(params: {
         actorAdminId: null,
         reason: `Auto-apply deferred residential exit ${exitRow.label} (${item.outbound_tag})`,
         nowIso: params.nowIso,
+        now: params.now,
       });
       params.database
         .prepare(
@@ -3571,14 +4559,25 @@ export async function detectResidentialExitEgressIp(
   }
 
   const nowIso = (options.now ? options.now() : new Date()).toISOString();
+  let nextSocksUdpTag = ex.cipher_or_flow;
+  if (!isRfc5737TestNetIp(resolved[0]!.address)) {
+    const udpOk = await probeSocks5UdpCapability({
+      host: resolved[0]!.address,
+      port: ex.connect_port,
+      username: creds?.username,
+      password: creds?.password,
+      timeoutMs: 1_800,
+    });
+    nextSocksUdpTag = udpOk ? "udp_verified" : "quic_blocked";
+  }
   options.database
     .prepare(
       `UPDATE residential_exits
-       SET egress_ip = ?, region = COALESCE(region, ?), health_status = 'ok',
+       SET egress_ip = ?, cipher_or_flow = ?, region = COALESCE(region, ?), health_status = 'ok',
            consecutive_failures = 0, last_probed_at = ?, updated_at = ?
        WHERE id = ?`,
     )
-    .run(detectedIp, detectedLoc, nowIso, nowIso, exitId);
+    .run(detectedIp, nextSocksUdpTag, detectedLoc, nowIso, nowIso, exitId);
 
   syncExitNoteMirror(options.database, {
     exitKey: ex.exit_key,
@@ -3695,13 +4694,24 @@ export async function inspectResidentialExitsIpIntel(
           if (isIP(detectedIp) !== 0) {
             effectiveEgressByExitId.set(ex.id, detectedIp);
             socksEgressDetectedCount += 1;
+            let nextSocksUdpTag = ex.cipher_or_flow;
+            if (!isRfc5737TestNetIp(resolved[0]!.address)) {
+              const udpOk = await probeSocks5UdpCapability({
+                host: resolved[0]!.address,
+                port: ex.connect_port,
+                username: creds?.username,
+                password: creds?.password,
+                timeoutMs: 1_800,
+              });
+              nextSocksUdpTag = udpOk ? "udp_verified" : "quic_blocked";
+            }
             options.database
               .prepare(
                 `UPDATE residential_exits
-                 SET egress_ip = ?, updated_at = ?
+                 SET egress_ip = ?, cipher_or_flow = ?, updated_at = ?
                  WHERE id = ?`,
               )
-              .run(detectedIp, nowIso, ex.id);
+              .run(detectedIp, nextSocksUdpTag, nowIso, ex.id);
           }
         }),
       );
@@ -4050,4 +5060,2441 @@ function queryCloudflareTraceViaSocks5(params: {
       }
     });
   });
+}
+
+function isPrivateOrLoopbackIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((x) => Number.parseInt(x, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return false;
+  return (
+    parts[0] === 10 ||
+    parts[0] === 127 ||
+    parts[0] === 0 ||
+    (parts[0] === 172 && parts[1]! >= 16 && parts[1]! <= 31) ||
+    (parts[0] === 192 && parts[1] === 168) ||
+    (parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127)
+  );
+}
+
+function probeSocks5UdpCapability(params: {
+  readonly host: string;
+  readonly port: number;
+  readonly username?: string;
+  readonly password?: string;
+  readonly timeoutMs: number;
+}): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const tcpSock: Socket = netConnect({ host: params.host, port: params.port });
+    let udpSock: ReturnType<typeof createUdpSocket> | null = null;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        udpSock?.close();
+      } catch {
+        // Ignore
+      }
+      tcpSock.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), params.timeoutMs);
+
+    const hasUser = Boolean(params.username && params.username.length > 0);
+    let stage: "greeting" | "auth" | "udp_assoc" | "waiting_udp" = "greeting";
+    let buf = Buffer.alloc(0);
+
+    tcpSock.once("connect", () => {
+      tcpSock.write(
+        hasUser
+          ? Buffer.from([0x05, 0x02, 0x00, 0x02])
+          : Buffer.from([0x05, 0x01, 0x00]),
+      );
+    });
+    tcpSock.once("error", () => finish(false));
+    tcpSock.once("close", () => {
+      if (stage !== "waiting_udp") finish(false);
+    });
+
+    tcpSock.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === "greeting") {
+        if (buf.length < 2) return;
+        const ver = buf[0];
+        const method = buf[1];
+        buf = buf.subarray(2);
+        if (ver !== 0x05 || method === 0xff) {
+          finish(false);
+          return;
+        }
+        if (method === 0x02) {
+          const uBuf = Buffer.from(params.username ?? "", "utf8");
+          const pBuf = Buffer.from(params.password ?? "", "utf8");
+          if (uBuf.length > 255 || pBuf.length > 255) {
+            finish(false);
+            return;
+          }
+          stage = "auth";
+          tcpSock.write(
+            Buffer.concat([
+              Buffer.from([0x01, uBuf.length]),
+              uBuf,
+              Buffer.from([pBuf.length]),
+              pBuf,
+            ]),
+          );
+          return;
+        }
+        stage = "udp_assoc";
+        tcpSock.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        return;
+      }
+
+      if (stage === "auth") {
+        if (buf.length < 2) return;
+        const status = buf[1];
+        buf = buf.subarray(2);
+        if (status !== 0x00) {
+          finish(false);
+          return;
+        }
+        stage = "udp_assoc";
+        tcpSock.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        return;
+      }
+
+      if (stage === "udp_assoc") {
+        if (buf.length < 10) return;
+        if (buf[1] !== 0x00 || buf[3] !== 0x01) {
+          finish(false);
+          return;
+        }
+        const bndIp = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+        const bndPort = buf.readUInt16BE(8);
+        if (bndPort <= 0) {
+          finish(false);
+          return;
+        }
+        // If public SK5 server advertises an internal RFC1918 NAT IP (e.g. 10.30.10.140), UDP is unreachable from public internet!
+        if (
+          bndIp !== "0.0.0.0" &&
+          !isPrivateOrLoopbackIpv4(params.host) &&
+          isPrivateOrLoopbackIpv4(bndIp)
+        ) {
+          finish(false);
+          return;
+        }
+        const targetUdpHost = bndIp === "0.0.0.0" ? params.host : bndIp;
+        stage = "waiting_udp";
+        udpSock = createUdpSocket("udp4");
+        udpSock.once("error", () => finish(false));
+        udpSock.once("message", (msg) => {
+          finish(msg.length >= 16);
+        });
+        const dnsQuery = Buffer.from(
+          "a1b201000001000000000000076578616d706c6503636f6d0000010001",
+          "hex",
+        );
+        const socksUdpPkt = Buffer.concat([
+          Buffer.from([0x00, 0x00, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x35]),
+          dnsQuery,
+        ]);
+        udpSock.send(socksUdpPkt, bndPort, targetUdpHost, (err) => {
+          if (err) finish(false);
+        });
+      }
+    });
+  });
+}
+
+export async function upgradeResidentialHostWithBundle(
+  options: {
+    readonly database: DatabaseConnection;
+    readonly encKeyring: TokenHmacKeyring;
+    readonly xuiClient: XuiClient;
+    readonly ipIntelLookup?: IpIntelBatchLookup;
+    readonly allowLocalLoopback?: boolean;
+    readonly now?: () => Date;
+  },
+  hostId: number,
+  input: {
+    readonly rawBundle: string;
+    readonly skipPreProbe?: boolean;
+  },
+  adminUserId: number,
+): Promise<{
+  readonly upgradedExitId: number;
+  readonly consolidatedDuplicateCount: number;
+  readonly addedLiveChannelCount: number;
+  readonly syncedNodes: readonly string[];
+  readonly queuedIdleNodes: readonly string[];
+  readonly overview: ResidentialExitPoolOverview;
+}> {
+  const allowLoopback = options.allowLocalLoopback === true;
+  const hostRow = options.database
+    .prepare("SELECT * FROM residential_exit_hosts WHERE id = ?")
+    .all(hostId)[0] as HostRow | undefined;
+  if (!hostRow) {
+    throw new TrafficControlDomainError(404, "residential_host_not_found");
+  }
+  const bundleLine = input.rawBundle
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.startsWith("NSP-EXIT://"));
+  if (!bundleLine) {
+    throw new TrafficControlDomainError(
+      400,
+      "invalid_nsp_exit_bundle",
+      "请粘贴新机脚本生成的整行 NSP-EXIT:// 导入码",
+    );
+  }
+  const parsedItems = parseNspExitBundleLine(bundleLine, {
+    allowLoopback,
+    defRegion: hostRow.region,
+    defIsp: hostRow.isp,
+  });
+  const newProxyItem = parsedItems.find(
+    (it) => it.exitClass === "proxy" && it.protocol !== "wireguard",
+  );
+  if (!newProxyItem) {
+    throw new TrafficControlDomainError(
+      400,
+      "bundle_missing_proxy_exit",
+      "导入码中未找到可用的代理出口配置",
+    );
+  }
+  if (hostRow.source_type !== "managed_host" ||
+      !hostRow.primary_ip ||
+      hostRow.primary_ip.toLowerCase() !== newProxyItem.primaryIp.toLowerCase()) {
+    throw new TrafficControlDomainError(409, "residential_upgrade_host_mismatch");
+  }
+
+  const hostExits = options.database
+    .prepare(
+      "SELECT * FROM residential_exits WHERE host_id = ? ORDER BY id ASC",
+    )
+    .all(hostId) as ExitRow[];
+  const existingProxyExits = hostExits.filter(
+    (e) => e.exit_class === "proxy" && e.protocol !== "wireguard",
+  );
+
+  // Determine mounted relay nodes across all existing proxy exits of this host
+  const proxyIds = existingProxyExits.map((e) => e.id);
+  const existingMounts =
+    proxyIds.length > 0
+      ? (options.database
+          .prepare(
+            `SELECT * FROM residential_exit_node_mounts
+             WHERE exit_id IN (${proxyIds.map(() => "?").join(",")})
+             ORDER BY node_id ASC, id ASC`,
+          )
+          .all(...proxyIds) as Array<{
+          readonly id: number;
+          readonly exit_id: number;
+          readonly node_id: number;
+          readonly outbound_tag: string;
+        }>)
+      : [];
+  const mountedNodeIds = Array.from(
+    new Set(existingMounts.map((m) => m.node_id)),
+  );
+  const nowMs = (options.now ? options.now() : new Date()).getTime();
+  for (const nodeId of mountedNodeIds) requireNodeRoutingEvidence(options.database, nodeId, nowMs);
+  if (mountedNodeIds.some((nodeId) =>
+    !evaluateNodeStreamActivity(options.database, nodeId, nowMs).isSafeToRestartXray)) {
+    throw new TrafficControlDomainError(409, "node_stream_active_cannot_restart_xray");
+  }
+
+  // Safety Pre-Probe: verify the new VLESS+TLS port actually exits to the internet BEFORE touching existing :6001!
+  if (input.skipPreProbe || !options.xuiClient.testOutbounds) {
+    throw new TrafficControlDomainError(409, "exit_preprobe_required");
+  }
+  {
+    const fallbackNodeId =
+      (
+        options.database
+          .prepare(
+            "SELECT id FROM xui_nodes WHERE is_enabled = 1 ORDER BY id ASC LIMIT 1",
+          )
+          .all()[0] as { id: number } | undefined
+      )?.id;
+    const probeNodeIds = mountedNodeIds.length > 0 ? mountedNodeIds
+      : fallbackNodeId === undefined ? [] : [fallbackNodeId];
+    if (!probeNodeIds.length) {
+      throw new TrafficControlDomainError(409, "exit_preprobe_unavailable");
+    }
+    for (const probeNodeId of probeNodeIds) {
+      const probeNode = options.database
+        .prepare("SELECT * FROM xui_nodes WHERE id = ?")
+        .all(probeNodeId)[0] as
+        | (Record<string, unknown> & { id: number; code: string })
+        | undefined;
+      if (probeNode) {
+        const auth = __trafficInternal.decryptNodeAuth(
+          probeNode as never,
+          options.encKeyring,
+        );
+        const tempCred =
+          newProxyItem.creds !== null
+            ? encryptTrafficSecret(
+                JSON.stringify(newProxyItem.creds),
+                "res_exit_cred",
+                "__temp_upgrade_probe__",
+                options.encKeyring,
+              )
+            : null;
+        const tempRow: ExitRow = {
+          ...(existingProxyExits[0] ?? ({} as ExitRow)),
+          id: 0,
+          exit_key: "__temp_upgrade_probe__",
+          protocol: newProxyItem.protocol,
+          connect_host: newProxyItem.connectHost,
+          connect_port: newProxyItem.connectPort,
+          cipher_or_flow: newProxyItem.cipherOrFlow,
+          cred_key_version: tempCred?.keyVersion ?? null,
+          cred_nonce: tempCred?.nonce ?? null,
+          cred_ciphertext: tempCred?.ciphertext ?? null,
+          cred_tag: tempCred?.tag ?? null,
+        };
+        const synthOb = buildXrayOutboundObject(
+          tempRow,
+          "__precheck_upgrade__",
+          options.encKeyring,
+        );
+        let probeResults;
+        try {
+          probeResults = await options.xuiClient.testOutbounds(auth, {
+            outbounds: [synthOb],
+            mode: "http",
+          });
+        } catch {
+          throw new TrafficControlDomainError(502, "exit_preprobe_unavailable");
+        }
+        const probeResult = probeResults[0];
+        if (probeResults.length !== 1 || !probeResult || probeResult.tag !== synthOb.tag ||
+            probeResult.mode !== "http") {
+          throw new TrafficControlDomainError(502, "exit_preprobe_unavailable");
+        }
+        if (!probeResult.success ||
+            (probeResult.httpStatus !== undefined && probeResult.httpStatus !== 204)) {
+          throw new TrafficControlDomainError(
+            502,
+            "exit_preprobe_failed",
+            `经中转 ${probeNode.code} 预检新端口未通过，原端口未变更`,
+          );
+        }
+      } else {
+        throw new TrafficControlDomainError(409, "exit_preprobe_unavailable");
+      }
+    }
+  }
+
+  const nowIso = (options.now ? options.now() : new Date()).toISOString();
+  if (mountedNodeIds.some((nodeId) =>
+    !evaluateNodeStreamActivity(options.database, nodeId, Date.parse(nowIso)).isSafeToRestartXray)) {
+    throw new TrafficControlDomainError(409, "node_stream_active_cannot_restart_xray");
+  }
+  let upgradedExitId = 0;
+  let consolidatedDuplicateCount = 0;
+  let addedLiveChannelCount = 0;
+
+  const tx = options.database.transaction(() => {
+    options.database
+      .prepare(
+        `UPDATE residential_exit_hosts
+         SET source_type = 'managed_host',
+             primary_ip = COALESCE(primary_ip, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(newProxyItem.primaryIp, nowIso, hostId);
+
+    if (existingProxyExits.length > 0) {
+      // Pick the primary exit with the highest binding count (or first by ID)
+      let primaryExit = existingProxyExits[0]!;
+      let bestBindingCnt = -1;
+      for (const cand of existingProxyExits) {
+        const cnt = (
+          options.database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM traffic_account_bindings
+               WHERE lower(COALESCE(desired_exit_group_key, exit_group_key, '')) = ?`,
+            )
+            .all(cand.exit_key.toLowerCase())[0] as { cnt: number }
+        ).cnt;
+        if (cnt > bestBindingCnt) {
+          bestBindingCnt = cnt;
+          primaryExit = cand;
+        }
+      }
+      upgradedExitId = primaryExit.id;
+      const encCred =
+        newProxyItem.creds !== null
+          ? encryptTrafficSecret(
+              JSON.stringify(newProxyItem.creds),
+              "res_exit_cred",
+              primaryExit.exit_key.toLowerCase(),
+              options.encKeyring,
+            )
+          : null;
+      const cleanedLabel = primaryExit.label.replace(
+        /\s*\(:600\d\)\s*|\s*:600\d\s*/g,
+        "",
+      ).trim() || newProxyItem.label;
+
+      options.database
+        .prepare(
+          `UPDATE residential_exits
+           SET host_id = ?, label = ?, protocol = ?, connect_host = ?, connect_port = ?,
+               egress_ip = COALESCE(?, egress_ip), cipher_or_flow = ?,
+               cred_key_version = ?, cred_nonce = ?, cred_ciphertext = ?, cred_tag = ?,
+               health_status = 'ok', consecutive_failures = 0, last_probe_error = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          hostId,
+          cleanedLabel,
+          newProxyItem.protocol,
+          newProxyItem.connectHost,
+          newProxyItem.connectPort,
+          newProxyItem.egressIp,
+          newProxyItem.cipherOrFlow,
+          encCred?.keyVersion ?? null,
+          encCred?.nonce ?? null,
+          encCred?.ciphertext ?? null,
+          encCred?.tag ?? null,
+          nowIso,
+          primaryExit.id,
+        );
+
+      syncExitNoteMirror(options.database, {
+        exitKey: primaryExit.exit_key,
+        label: cleanedLabel,
+        region: primaryExit.region ?? hostRow.region,
+        egressIp: newProxyItem.egressIp ?? primaryExit.egress_ip,
+        connectHost: newProxyItem.connectHost,
+        nowIso,
+      });
+
+      // Consolidate duplicate legacy ports (:6002..:6005) sharing the same egress IP onto primaryExit
+      const targetEgressLower = (
+        newProxyItem.egressIp ?? newProxyItem.connectHost
+      ).toLowerCase();
+      const consolidatedKeys = existingProxyExits
+        .filter((exit) => exit.id === primaryExit.id ||
+          (exit.egress_ip ?? exit.connect_host).toLowerCase() === targetEgressLower)
+        .map((exit) => exit.exit_key.toLowerCase());
+      if (consolidatedKeys.length > 1) {
+        const slots = consolidatedKeys.map(() => "?").join(",");
+        const consumers = options.database.prepare(
+          `SELECT DISTINCT account_id FROM traffic_account_bindings
+           WHERE role <> 'backup' AND (lower(exit_group_key) IN (${slots})
+              OR lower(desired_exit_group_key) IN (${slots})) LIMIT 2`,
+        ).all(...consolidatedKeys, ...consolidatedKeys);
+        if (consumers.length > 1) {
+          throw new TrafficControlDomainError(409, "residential_upgrade_account_conflict");
+        }
+      }
+      for (const dup of existingProxyExits) {
+        if (dup.id === primaryExit.id) continue;
+        const dupEgress = (dup.egress_ip ?? dup.connect_host).toLowerCase();
+        if (dupEgress !== targetEgressLower) continue;
+
+        // Re-point any relay outbound tags mounted under dup onto primaryExit so they also upgrade to VLESS+TLS!
+        const dupMounts = options.database
+          .prepare(
+            "SELECT node_id, outbound_tag FROM residential_exit_node_mounts WHERE exit_id = ?",
+          )
+          .all(dup.id) as Array<{
+          readonly node_id: number;
+          readonly outbound_tag: string;
+        }>;
+        for (const dm of dupMounts) {
+          options.database
+            .prepare(
+              `INSERT OR IGNORE INTO residential_exit_node_mounts (
+                 exit_id, node_id, outbound_tag, sync_status, desired_action, created_at, updated_at
+               ) VALUES (?, ?, ?, 'pending_idle_sync', 'upsert', ?, ?)`,
+            )
+            .run(primaryExit.id, dm.node_id, dm.outbound_tag, nowIso, nowIso);
+        }
+        // Re-point any customer bindings referencing dup.exit_key to primaryExit.exit_key
+        options.database
+          .prepare(
+            `UPDATE traffic_account_bindings
+             SET exit_group_key = CASE WHEN lower(COALESCE(exit_group_key, '')) = ? THEN ? ELSE exit_group_key END,
+                 desired_exit_group_key = CASE WHEN lower(COALESCE(desired_exit_group_key, '')) = ? THEN ? ELSE desired_exit_group_key END,
+                 updated_at = ?
+             WHERE lower(COALESCE(exit_group_key, '')) = ? OR lower(COALESCE(desired_exit_group_key, '')) = ?`,
+          )
+          .run(
+            dup.exit_key.toLowerCase(),
+            primaryExit.exit_key,
+            dup.exit_key.toLowerCase(),
+            primaryExit.exit_key,
+            nowIso,
+            dup.exit_key.toLowerCase(),
+            dup.exit_key.toLowerCase(),
+          );
+        options.database
+          .prepare("DELETE FROM residential_exits WHERE id = ?")
+          .run(dup.id);
+        consolidatedDuplicateCount += 1;
+      }
+    } else {
+      const exitKey = `${newProxyItem.connectHost.toLowerCase()}:${newProxyItem.connectPort}`;
+      const encCred =
+        newProxyItem.creds !== null
+          ? encryptTrafficSecret(
+              JSON.stringify(newProxyItem.creds),
+              "res_exit_cred",
+              exitKey,
+              options.encKeyring,
+            )
+          : null;
+      const ins = options.database
+        .prepare(
+          `INSERT INTO residential_exits (
+             exit_key, host_id, label, region, isp, exit_class, protocol,
+             connect_host, connect_port, egress_ip, cipher_or_flow,
+             cred_key_version, cred_nonce, cred_ciphertext, cred_tag,
+             allocation_mode, max_accounts, purity_status, health_status,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'proxy', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'exclusive', 1, 'clean', 'ok', ?, ?)`,
+        )
+        .run(
+          exitKey,
+          hostId,
+          newProxyItem.label,
+          newProxyItem.region,
+          newProxyItem.isp,
+          newProxyItem.protocol,
+          newProxyItem.connectHost,
+          newProxyItem.connectPort,
+          newProxyItem.egressIp,
+          newProxyItem.cipherOrFlow,
+          encCred?.keyVersion ?? null,
+          encCred?.nonce ?? null,
+          encCred?.ciphertext ?? null,
+          encCred?.tag ?? null,
+          nowIso,
+          nowIso,
+        );
+      upgradedExitId = Number(ins.lastInsertRowid);
+    }
+
+    // Also register any accompanying WireGuard (-wg / -live) channels in the v2 bundle
+    for (const extra of parsedItems) {
+      if (extra === newProxyItem) continue;
+      if (extra.protocol !== "wireguard" && extra.protocol !== "freedom_redirect") {
+        continue;
+      }
+      const extraKey = extra.exitKeySuffix
+        ? `${extra.connectHost.toLowerCase()}:${extra.exitKeySuffix}`
+        : `${extra.connectHost.toLowerCase()}:${extra.connectPort}`;
+      if (options.database.prepare(
+        "SELECT id FROM residential_exits WHERE lower(exit_key) = ? AND (host_id IS NULL OR host_id <> ?)",
+      ).all(extraKey, hostId).length > 0) {
+        throw new TrafficControlDomainError(409, "exit_already_in_pool");
+      }
+      const encExtra =
+        extra.creds !== null
+          ? encryptTrafficSecret(
+              JSON.stringify(extra.creds),
+              "res_exit_cred",
+              extraKey,
+              options.encKeyring,
+            )
+          : null;
+      options.database
+        .prepare(
+          `INSERT INTO residential_exits (
+             exit_key, host_id, label, region, isp, exit_class, protocol,
+             connect_host, connect_port, egress_ip, cipher_or_flow,
+             cred_key_version, cred_nonce, cred_ciphertext, cred_tag,
+             allocation_mode, max_accounts, purity_status, health_status,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'exclusive', 1, 'clean', 'untested', ?, ?)
+           ON CONFLICT(exit_key) DO UPDATE SET
+             host_id = excluded.host_id,
+             label = excluded.label,
+             protocol = excluded.protocol,
+             connect_port = excluded.connect_port,
+             cred_key_version = COALESCE(excluded.cred_key_version, residential_exits.cred_key_version),
+             cred_nonce = COALESCE(excluded.cred_nonce, residential_exits.cred_nonce),
+             cred_ciphertext = COALESCE(excluded.cred_ciphertext, residential_exits.cred_ciphertext),
+             cred_tag = COALESCE(excluded.cred_tag, residential_exits.cred_tag),
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          extraKey,
+          hostId,
+          extra.label,
+          extra.region ?? hostRow.region,
+          extra.isp ?? hostRow.isp,
+          extra.exitClass,
+          extra.protocol,
+          extra.connectHost,
+          extra.connectPort,
+          extra.egressIp,
+          extra.cipherOrFlow,
+          encExtra?.keyVersion ?? null,
+          encExtra?.nonce ?? null,
+          encExtra?.ciphertext ?? null,
+          encExtra?.tag ?? null,
+          nowIso,
+          nowIso,
+        );
+      addedLiveChannelCount += 1;
+    }
+
+    options.database.prepare(
+      `UPDATE residential_exit_node_mounts SET sync_status = 'pending_idle_sync',
+         desired_action = 'upsert', last_error = NULL, updated_at = ? WHERE exit_id = ?`,
+    ).run(nowIso, upgradedExitId);
+    recordTrafficEvent(options.database, {
+      eventType: "residential_host_upgraded_bundle",
+      actorAdminId: adminUserId,
+      summary: `Upgraded host ${hostRow.label} to ${newProxyItem.protocol.toUpperCase()} :${newProxyItem.connectPort} (consolidated ${consolidatedDuplicateCount} legacy port(s), +${addedLiveChannelCount} WG channel(s))`,
+      details: {
+        hostId,
+        upgradedExitId,
+        protocol: newProxyItem.protocol,
+        connectPort: newProxyItem.connectPort,
+        consolidatedDuplicateCount,
+        addedLiveChannelCount,
+      },
+      createdAt: nowIso,
+    });
+  });
+  tx();
+
+  if (mountedNodeIds.length === 0) {
+    return {
+      upgradedExitId,
+      consolidatedDuplicateCount,
+      addedLiveChannelCount,
+      syncedNodes: [],
+      queuedIdleNodes: [],
+      overview: listResidentialExitPool(options.database, options.now),
+    };
+  }
+
+  const syncRes = await syncResidentialExitToNodes(options, upgradedExitId, mountedNodeIds, adminUserId)
+    .catch(() => { throw new TrafficControlDomainError(502, "residential_upgrade_sync_pending"); });
+  return {
+    upgradedExitId,
+    consolidatedDuplicateCount,
+    addedLiveChannelCount,
+    syncedNodes: syncRes.syncedNodes,
+    queuedIdleNodes: syncRes.queuedIdleNodes,
+    overview: syncRes.overview,
+  };
+}
+
+export type OneClickProvisionMode =
+  | "new_account"
+  | "attach_account"
+  | "mount_only";
+export type OneClickProvisionExitSource =
+  | "pool"
+  | "inline_import"
+  | "direct_node";
+export type OneClickProvisionPreset =
+  | "daily_ai"
+  | "mobile_live"
+  | "router_wg_live"
+  | "combo_live_and_ai"
+  | "backup_line";
+
+export interface OneClickProvisionInput {
+  readonly mode: OneClickProvisionMode;
+  readonly exitSource: OneClickProvisionExitSource;
+  readonly exitId?: number | null;
+  readonly routerTopology?: RouterTopologySelection;
+  readonly inlineRawText?: string | null;
+  readonly inlineRegion?: string | null;
+  readonly inlineIsp?: string | null;
+  readonly inlineAllocationMode?: ResidentialAllocationMode;
+  readonly nodeIds: readonly number[];
+  readonly preset: OneClickProvisionPreset;
+  readonly inboundIdByNodeId?: Readonly<Record<string, number>> | null;
+  readonly accountId?: number | null;
+  readonly accountKey?: string | null;
+  readonly displayName?: string | null;
+  readonly monthlyQuotaBytes?: number;
+  readonly cycleDays?: number;
+  readonly standaloneEndsAt?: string | null;
+  readonly serviceId?: number | null;
+  readonly grantId?: number | null;
+  readonly autoEnforce?: boolean;
+  readonly note?: string | null;
+  readonly deliverToBuyer?: DeliverToBuyerInput;
+  readonly skipPreProbe?: boolean;
+  readonly publicWebOrigin?: string;
+}
+
+export interface OneClickProvisionCreatedLegView {
+  readonly bindingId: number;
+  readonly nodeId: number;
+  readonly nodeCode: string;
+  readonly nodeLabel: string;
+  readonly inboundPort: number;
+  readonly clientEmail: string;
+  readonly role: TrafficBindingRole;
+  readonly routeStatus: string;
+  readonly exitLabel: string | null;
+  readonly excludeFromSub: boolean;
+  readonly shareLinks: readonly string[];
+}
+
+export interface OneClickProvisionProbeItem {
+  readonly nodeId: number;
+  readonly nodeCode: string;
+  readonly success: boolean;
+  readonly delayMs: number | null;
+  readonly error: string | null;
+}
+
+export interface OneClickProvisionResult {
+  readonly mode: OneClickProvisionMode;
+  readonly preset: OneClickProvisionPreset;
+  readonly account: TrafficAccountView | null;
+  readonly subPath: string | null;
+  readonly subscriptionUrl: string | null;
+  readonly clashSubscriptionUrl: string | null;
+  readonly createdLegs: readonly OneClickProvisionCreatedLegView[];
+  readonly probeResults: readonly OneClickProvisionProbeItem[];
+  readonly preflightStatus: "verified" | "skipped" | "not_applicable";
+  readonly deliveryStatus: "ready" | "pending" | "mount_only";
+  readonly syncedNodes: readonly string[];
+  readonly queuedIdleNodes: readonly string[];
+  readonly residentialPool: ResidentialExitPoolOverview;
+  readonly routerHandoff?: RouterHandoff & {
+    readonly slotGeneration?: number;
+    readonly peerSlots?: readonly RouterPeerLease[];
+  };
+}
+
+function buildAsciiSlug(raw: string, fallbackPrefix: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  if (cleaned.length >= 2) {
+    return cleaned;
+  }
+  return `${fallbackPrefix}-${randomBytes(3).toString("hex")}`;
+}
+
+interface PreparedRouterLeg {
+  readonly path: RouterLivePath;
+  readonly purpose: "live" | "daily";
+  readonly outboundTag: string;
+  readonly exitGroupKey: string;
+  readonly email: string;
+  readonly uuid: string;
+  readonly subId: string;
+}
+
+interface PreparedRouterRelay {
+  readonly nodeId: number;
+  readonly nodeCode: string;
+  readonly physicalRelayIp: string;
+  readonly auth: XuiNodeAuth;
+  readonly inbound: XuiInboundSummary;
+  readonly before: XuiXrayTemplateSnapshot;
+  readonly legs: readonly PreparedRouterLeg[];
+}
+
+function fixedLegExitKey(root: Record<string, unknown>, snapshot: XuiXrayTemplateSnapshot,
+  inboundTag: string, email: string, outboundTag: string, live: boolean, inboundPort = 443): string {
+  const outbounds = root.outbounds as Record<string, unknown>[];
+  const blackholes = new Set(outbounds.filter((item) => item.protocol === "blackhole").map((item) => item.tag));
+  const rules = (root.routing as {rules: Record<string,unknown>[]}).rules;
+  const owned = rules.filter((rule) => Array.isArray(rule.user) &&
+    rule.user.some((value) => typeof value === "string" && value.trim().toLowerCase() === email));
+  const plain = owned.every((rule) => rule.type === "field" && isDeepStrictEqual(rule.user,[email]) &&
+    isDeepStrictEqual(rule.inboundTag,[inboundTag]) &&
+    Object.keys(rule).every((key) => ["type","user","inboundTag","network","outboundTag","ruleTag"].includes(key)));
+  const correct = live ? owned.length === 2 &&
+    owned.some((rule) => rule.network === "udp" && rule.outboundTag === outboundTag) &&
+    owned.some((rule) => rule.network === "tcp" && blackholes.has(rule.outboundTag))
+    : owned.length === 1 && (owned[0]!.network === "tcp,udp" || owned[0]!.network === undefined) &&
+      owned[0]!.outboundTag === outboundTag;
+  const last = rules.lastIndexOf(owned.at(-1)!);
+  const shadowed = rules.slice(0,last).some((rule) => {
+    if (owned.includes(rule)) return false;
+    if (Array.isArray(rule.inboundTag) && rule.inboundTag.length > 0 &&
+        !rule.inboundTag.includes(inboundTag)) return false;
+    return !Array.isArray(rule.user) || rule.user.length === 0;
+  });
+  const resolved = parseXrayResidentialTopology(snapshot.xraySettingJson).resolveClient({
+    inboundPort,inboundTag,clientEmail:email,
+  });
+  if (!plain || !correct || shadowed || resolved.routeStatus !== "routed" || !resolved.exitGroupKey ||
+      resolved.outboundTag !== outboundTag || resolved.isWgCarrierOnly !== live) {
+    throw new TrafficControlDomainError(409,"router_fixed_role_unproven");
+  }
+  return resolved.exitGroupKey;
+}
+
+function readRouterResources(database: DatabaseConnection, selection: RouterTopologySelection, nowMs: number,
+  owningAccountId: number | null = null) {
+  const exitSelections = [
+    [selection.primaryExitId, selection.confirmedIps.primaryExit, "primary"] as const,
+    [selection.standbyExitId, selection.confirmedIps.standbyExit, "standby"] as const,
+  ] as const;
+  const exits = exitSelections.map(([id, confirmedIp, role]) => {
+    const row = database.prepare("SELECT * FROM residential_exits WHERE id = ?").all(id)[0] as ExitRow | undefined;
+    const ip = canonicalRouterIp(row?.egress_ip ?? null);
+    if (!row || !ip || ip !== canonicalRouterIp(confirmedIp)) {
+      throw new TrafficControlDomainError(409, "router_selection_changed");
+    }
+    const isPureWgStandby =
+      role === "standby" &&
+      row.host_id !== null &&
+      row.exit_class === "wg_carrier" &&
+      row.protocol === "freedom_redirect" &&
+      row.connect_port === 51820;
+    if (!isPureWgStandby && (row.host_id === null || row.exit_class !== "proxy" || row.protocol === "wireguard")) {
+      throw new TrafficControlDomainError(409, "router_exit_identity_unproven");
+    }
+    const host = database.prepare("SELECT * FROM residential_exit_hosts WHERE id = ?").all(row.host_id)[0] as HostRow | undefined;
+    if (host?.source_type !== "managed_host" || canonicalRouterIp(host.primary_ip) !== ip) {
+      throw new TrafficControlDomainError(409, "router_exit_identity_unproven");
+    }
+    const carriers = database.prepare(
+      "SELECT * FROM residential_exits WHERE host_id = ? AND exit_class = 'wg_carrier' AND protocol = 'freedom_redirect'",
+    ).all(row.host_id) as ExitRow[];
+    const carrier = carriers[0];
+    if (carriers.length !== 1 || !carrier || canonicalRouterIp(carrier.egress_ip) !== ip ||
+        carrier.connect_port !== 51820 || (isPureWgStandby && carrier.id !== row.id)) {
+      throw new TrafficControlDomainError(409, "router_carrier_unproven");
+    }
+    return { row, ip, carrier };
+  });
+  const [primary, standby] = exits as [typeof exits[number], typeof exits[number]];
+  if (primary.ip === standby.ip || primary.row.host_id === standby.row.host_id) {
+    throw new TrafficControlDomainError(409, "router_exits_must_be_independent");
+  }
+  assertResidentialExitAssignable(database, primary.row.exit_key, owningAccountId, { sourceIsWgCarrier: false, nowMs });
+  assertResidentialExitAssignable(database, primary.carrier.exit_key, owningAccountId, { sourceIsWgCarrier: true, nowMs });
+  const exitAliases = database.prepare(
+    "SELECT exit_key, egress_ip, connect_host FROM residential_exits WHERE id NOT IN (?, ?)",
+  ).all(primary.row.id, primary.carrier.id) as Pick<ExitRow, "exit_key" | "egress_ip" | "connect_host">[];
+  for (const alias of exitAliases) {
+    if (canonicalRouterIp(alias.egress_ip ?? alias.connect_host) === primary.ip) {
+      assertResidentialExitAssignable(database, alias.exit_key, owningAccountId, { checkExpiry: false });
+    }
+  }
+  if (standby.row.id !== standby.carrier.id) {
+    assertResidentialExitAssignable(database, standby.row.exit_key, owningAccountId, { isBackupLeg: true, sourceIsWgCarrier: false, nowMs });
+  }
+  assertResidentialExitAssignable(database, standby.carrier.exit_key, owningAccountId, { isBackupLeg: true, sourceIsWgCarrier: true, nowMs });
+  const relaySelections = [
+    [selection.primaryRelayId, selection.confirmedIps.primaryRelay],
+    [selection.secondaryRelayId, selection.confirmedIps.secondaryRelay],
+  ] as const;
+  const relays = relaySelections.map(([id, confirmedIp]) => {
+    const node = database.prepare("SELECT * FROM xui_nodes WHERE id = ?").all(id)[0] as
+      (Record<string, unknown> & { id: number; code: string; is_enabled: number; relay_ip: string | null }) | undefined;
+    const ip = canonicalRouterIp(node?.relay_ip ?? null);
+    if (!node || !ip || ip !== canonicalRouterIp(confirmedIp)) {
+      throw new TrafficControlDomainError(409, "router_selection_changed");
+    }
+    if (node.is_enabled !== 1) throw new TrafficControlDomainError(409, "router_relay_unavailable");
+    return node;
+  });
+  const relayIps = relays.map((relay) => canonicalRouterIp(relay.relay_ip));
+  if (relayIps[0] === relayIps[1]) {
+    throw new TrafficControlDomainError(409, "router_relays_must_be_independent");
+  }
+  return { primary, standby, relays };
+}
+
+function readRouterCapacity(database: DatabaseConnection, exit: ExitRow,
+  use: RouterExitCapacity["use"], egressIp: string): RouterExitCapacity {
+  const siblings = (database.prepare(`SELECT id, exit_key, egress_ip, connect_host, allocation_mode
+    FROM residential_exits`).all() as Pick<ExitRow, "id" | "exit_key" | "egress_ip" | "connect_host" | "allocation_mode">[])
+    .filter((row) => canonicalRouterIp(row.egress_ip ?? row.connect_host) === egressIp);
+  const ids = new Map(siblings.map((row) => [row.id, row]));
+  const names = new Map(siblings.map((row) => [row.exit_key.toLowerCase(), row]));
+  for (const row of siblings) {
+    const name = row.connect_host.toLowerCase();
+    if (!names.has(name) || row.allocation_mode === "exclusive") names.set(name,row);
+  }
+  const occupants = new Map<number, boolean>();
+  if (siblings.length > 0) {
+    const idSet = siblings.map(() => "?").join(",");
+    const nameSet = [...names].map(() => "?").join(",");
+    const bindings = database.prepare(`SELECT b.account_id, m.exit_id,
+        lower(COALESCE(b.desired_exit_group_key,b.exit_group_key,'')) AS exit_key
+      FROM traffic_account_bindings b LEFT JOIN residential_exit_node_mounts m
+      ON m.node_id=b.node_id AND lower(m.outbound_tag)=lower(COALESCE(b.outbound_tag,''))
+      WHERE m.exit_id IN (${idSet}) OR lower(COALESCE(b.desired_exit_group_key,b.exit_group_key,'')) IN (${nameSet})`)
+      .all(...ids.keys(),...names.keys()) as { account_id: number; exit_id: number | null; exit_key: string }[];
+    for (const binding of bindings) {
+      const matched = (binding.exit_id === null ? undefined : ids.get(binding.exit_id)) ?? names.get(binding.exit_key);
+      occupants.set(binding.account_id, occupants.get(binding.account_id) === true || matched?.allocation_mode === "exclusive");
+    }
+  }
+  const exclusive = exit.allocation_mode === "exclusive";
+  const limit = exclusive ? 1 : use === "primary" ? Math.min(2, exit.max_accounts) : 3;
+  return { egressIp, use, exclusive, limit,
+    existingAccounts: [...occupants].map(([accountId, exclusive]) => ({ accountId, exclusive })) };
+}
+
+function oldRouterWorkUnresolved(database: DatabaseConnection, selection: RouterTopologySelection): boolean {
+  return database.prepare(`SELECT 1 FROM traffic_control_events started
+      WHERE started.event_type='router_plan_started'
+      AND (json_extract(started.details_json,'$.selection.primaryRelayId') IN (?,?)
+        OR json_extract(started.details_json,'$.selection.secondaryRelayId') IN (?,?)
+        OR json_extract(started.details_json,'$.selection.primaryExitId') IN (?,?)
+        OR json_extract(started.details_json,'$.selection.standbyExitId') IN (?,?))
+      AND NOT EXISTS (SELECT 1 FROM traffic_control_events terminal
+        WHERE terminal.summary=started.summary AND terminal.id>started.id
+          AND terminal.event_type IN ('router_plan_ready','router_plan_rolled_back')) LIMIT 1`)
+    .all(selection.primaryRelayId,selection.secondaryRelayId,selection.primaryRelayId,selection.secondaryRelayId,
+      selection.primaryExitId,selection.standbyExitId,selection.primaryExitId,selection.standbyExitId).length > 0;
+}
+
+function normalizeRouterFixedKey(selection: RouterTopologySelection): string {
+  const roles = [selection.primaryRelayId,selection.secondaryRelayId,selection.primaryExitId,selection.standbyExitId,
+    ...[selection.confirmedIps.primaryRelay,selection.confirmedIps.secondaryRelay,
+      selection.confirmedIps.primaryExit,selection.confirmedIps.standbyExit].map(canonicalRouterIp)];
+  return `router-fixed:${createHash("sha256").update(JSON.stringify(roles)).digest("hex")}`;
+}
+
+function fixedPreparationUnresolved(database: DatabaseConnection, selection: RouterTopologySelection): boolean {
+  return pendingRouterFixedPreparation(database,[selection.primaryRelayId,selection.secondaryRelayId],
+    [selection.confirmedIps.primaryRelay,selection.confirmedIps.secondaryRelay].map(canonicalRouterIp));
+}
+
+async function getRouterFixedSites(
+  options: TrafficServiceRuntimeOptions & { readonly allowLocalLoopback?: boolean },
+  resources: ReturnType<typeof readRouterResources>,
+  inboundIds?: OneClickProvisionInput["inboundIdByNodeId"],
+) {
+  const {database,xuiClient} = options;
+  const allowLoopback = options.allowLocalLoopback === true;
+  const getXrayTemplate = xuiClient.getXrayTemplate;
+  if (!getXrayTemplate) throw new TrafficControlDomainError(409,"xray_template_not_supported");
+  const clock = () => (options.now?.() ?? new Date()).getTime();
+  const guarded = resources.relays.map((node) => ({
+    node, auth: __trafficInternal.decryptNodeAuth(node as never, options.encKeyring),
+  }));
+  const url0 = new URL(guarded[0]!.auth.baseUrl);
+  const url1 = new URL(guarded[1]!.auth.baseUrl);
+  const host0 = url0.hostname.replace(/^\[|\]$/g, "");
+  const host1 = url1.hostname.replace(/^\[|\]$/g, "");
+  const sameRelayEndpoint =
+    allowLoopback && host0 === "127.0.0.1" && host1 === "127.0.0.1"
+      ? url0.origin === url1.origin
+      : host0 === host1;
+  if (guarded.some(({ node, auth }) => {
+    const host = new URL(auth.baseUrl).hostname.replace(/^\[|\]$/g, "");
+    return getNodeRoutingEvidence(database,node.id,clock()) !== "ready" ||
+      canonicalRouterIp(node.relay_ip) === canonicalRouterIp(host);
+  }) || sameRelayEndpoint) {
+    throw new TrafficControlDomainError(409, "router_relay_not_safe");
+  }
+  return Promise.all(guarded.map(async ({node,auth}) => {
+    const before = await getXrayTemplate.call(xuiClient,auth);
+    const panelHost = new URL(auth.baseUrl).hostname.replace(/^\[|\]$/g, "");
+    const explicitInbound = inboundIds?.[String(node.id)];
+    const allowLoopbackHighPort =
+      allowLoopback && panelHost === "127.0.0.1" && explicitInbound !== undefined;
+    if (!before || (!allowLoopbackHighPort && !hasPort443CatchAllBlackhole(before.xraySettingJson))) {
+      throw new TrafficControlDomainError(409,"router_blackhole_required");
+    }
+    const inbounds = await xuiClient.listInbounds(auth);
+    const candidates = inbounds.filter((item) => item.enabled &&
+      (item.port === 443 || (allowLoopbackHighPort && item.port >= 1024 && item.port <= 65535)) &&
+      item.protocol.toLowerCase() === "vless" && item.security === "reality" &&
+      (explicitInbound === undefined || item.id === explicitInbound) &&
+      !isProtectedProbeIdentifier({inboundPort:item.port,inboundRemark:item.remark}));
+    const inbound = candidates[0];
+    if (candidates.length !== 1 || !inbound?.tag || inbound.defaultFlow !== "xtls-rprx-vision") {
+      throw new TrafficControlDomainError(409,"router_reality_inbound_unproven");
+    }
+    if (inbound.port === 443 && !hasPort443CatchAllBlackhole(before.xraySettingJson)) {
+      throw new TrafficControlDomainError(409,"router_blackhole_required");
+    }
+    try {
+      requireRouterFixedCatchAll(before,inbound.tag);
+    } catch {
+      throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
+    }
+    const location: RouterFixedRelayLocation = {
+      nodeId:node.id,managementTarget:routerManagementTarget(auth),physicalRelayIp:canonicalRouterIp(node.relay_ip)!,
+      inboundId:inbound.id,inboundTag:inbound.tag,
+    };
+    return {node,auth,before,inbound,inbounds,location};
+  }));
+}
+
+function routerTopologyMatches(left: XuiXrayTemplateSnapshot | null, right: XuiXrayTemplateSnapshot): boolean {
+  if (!left) return false;
+  const a = JSON.parse(left.xraySettingJson);
+  const b = JSON.parse(right.xraySettingJson);
+  return isDeepStrictEqual(a.outbounds,b.outbounds) && isDeepStrictEqual(a.routing,b.routing);
+}
+
+function readRouterFixedMount(database: DatabaseConnection, nodeId: number, exitId: number) {
+  const mounts = database.prepare(`SELECT outbound_tag,sync_status,desired_action FROM residential_exit_node_mounts
+    WHERE node_id=? AND exit_id=?`).all(nodeId,exitId) as Pick<MountRow,"outbound_tag"|"sync_status"|"desired_action">[];
+  const mount = mounts[0];
+  if (mounts.length > 1 || (mount && (mount.sync_status !== "synced" || mount.desired_action !== "upsert"))) {
+    throw new TrafficControlDomainError(409,"router_mount_state_unproven");
+  }
+  return mount;
+}
+
+function verifyRouterFixedOutbound(outbounds: Record<string,unknown>[], expected: Record<string,unknown>, required: boolean): void {
+  const matches = outbounds.filter((entry) => String(entry.tag).toLowerCase() === String(expected.tag).toLowerCase());
+  if (required ? matches.length !== 1 || !isDeepStrictEqual(matches[0],expected) : matches.length !== 0) {
+    throw new TrafficControlDomainError(409,"router_outbound_drift");
+  }
+}
+
+/** Called by trusted maintenance code, never by one-click delivery. */
+export async function prepareRouterFixedGroup(
+  options: TrafficServiceRuntimeOptions & {readonly allowLocalLoopback?: boolean},
+  selection: RouterTopologySelection,
+  requestedPeers: Readonly<Record<RouterPeerRole,RouterPeerSlot>>,
+  actorAdminId: number,
+  inboundIds?: OneClickProvisionInput["inboundIdByNodeId"],
+): Promise<PreparedRouterFixedGroup> {
+  const {database,xuiClient} = options;
+  const {getXrayTemplate,routerSlotRuntime:runtime} = xuiClient;
+  if (!getXrayTemplate || !runtime?.prepareFixedTopology || !runtime.readFixedTopology) {
+    throw new TrafficControlDomainError(409,"router_fixed_maintenance_unavailable");
+  }
+  const clock = () => (options.now?.() ?? new Date()).getTime();
+  const at = () => new Date(clock()).toISOString();
+  const key = normalizeRouterFixedKey(selection);
+  const relayIds = [selection.primaryRelayId,selection.secondaryRelayId] as const;
+  const assertNoPendingWork = () => {
+    if (oldRouterWorkUnresolved(database,selection) || fixedPreparationUnresolved(database,selection) ||
+      database.prepare(`SELECT 1 FROM router_slot_claims WHERE kind='relay_work' AND scope IN (?,?) LIMIT 1`)
+        .all(...relayIds.map(String)).length > 0) {
+      throw new TrafficControlDomainError(409,"router_plan_manual_recovery");
+    }
+  };
+  assertNoPendingWork();
+  const resources = readRouterResources(database,selection,clock());
+  const sites = await getRouterFixedSites(options,resources,inboundIds);
+  const primary = {hostId:resources.primary.row.host_id!,carrierExitId:resources.primary.carrier.id,egressIp:resources.primary.ip};
+  const standby = {hostId:resources.standby.row.host_id!,carrierExitId:resources.standby.carrier.id,egressIp:resources.standby.ip};
+  const [primaryInventory,standbyInventory] = await Promise.all([
+    awaitRouterRuntime(runtime.readPeerSlots(primary)),awaitRouterRuntime(runtime.readPeerSlots(standby)),
+  ]);
+  const peers = (["e1_business","e1_probe","e2_business"] as const).map((role) => {
+    const standbyRole = role === "e2_business";
+    const slot = requestedPeers[role];
+    const inventory = standbyRole ? standbyInventory : primaryInventory;
+    if (!slot || !inventory.some((candidate) => isDeepStrictEqual(candidate,slot))) {
+      throw new TrafficControlDomainError(409,"router_fixed_inventory_unproven");
+    }
+    return {role,...(standbyRole ? standby : primary),cidr:slot.cidr,serverAddress:slot.serverAddress,clientAddress:slot.clientAddress};
+  });
+  if (new Set(peers.map((peer) => peer.cidr)).size !== 3) {
+    throw new TrafficControlDomainError(409,"router_fixed_inventory_unproven");
+  }
+  for (const peer of peers) assertPeerSlot(peer);
+
+  const id = key.slice("router-fixed:".length);
+  const group: RouterFixedSlotGroup = {id,peers,relays:sites.map(({location},index) => {
+    const stem = `fixed-${id.slice(0,24)}-r${index+1}`;
+    return {...location,emails:{liveE1:`${stem}-a`,liveE2:`${stem}-b`,dailyE1:`${stem}-daily`}};
+  })};
+  const digestFor = (snapshot: XuiXrayTemplateSnapshot, relay: RouterFixedSlotGroup["relays"][number]) =>
+    fixedRouterRoutingDigest(snapshot,{fixedInboundTag:relay.inboundTag,
+      clients:Object.values(relay.emails).map((clientEmail) => ({clientEmail}))});
+  const verifyRunning = (auth: XuiNodeAuth, relay: RouterFixedSlotGroup["relays"][number], snapshot: XuiXrayTemplateSnapshot) =>
+    requireNativeFixedRouting(xuiClient,auth,{fixedInboundTag:relay.inboundTag,
+      clients:Object.values(relay.emails).map((clientEmail) => ({clientEmail}))},snapshot);
+  const recorded = readPreparedRouterFixedGroup(database,key);
+  if (recorded) {
+    if (!isDeepStrictEqual(group,recorded.group)) throw new TrafficControlDomainError(409,"router_fixed_inventory_changed");
+    for (const [index,{auth,before}] of sites.entries()) {
+      const relay = group.relays[index]!;
+      const actual = await awaitRouterRuntime(runtime.readFixedTopology(auth,relay,before));
+      const digest = recorded.routingDigests.find((item) => item.nodeId === relay.nodeId)?.digest;
+      if (!actual || digestFor(before,relay) !== digest || digestFor(actual,relay) !== digest) {
+        throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
+      }
+      await verifyRunning(auth,relay,before);
+      const root = validateXrayConfigIntegrity(before.xraySettingJson,options.allowLocalLoopback === true);
+      for (const exit of [resources.primary.carrier,resources.standby.carrier,resources.primary.row]) {
+        const mount = readRouterFixedMount(database,relay.nodeId,exit.id);
+        if (!mount) throw new TrafficControlDomainError(409,"router_mount_state_unproven");
+        verifyRouterFixedOutbound(root.outbounds as Record<string,unknown>[],
+          buildXrayOutboundObject(exit,mount.outbound_tag,options.encKeyring,options.allowLocalLoopback === true),true);
+      }
+    }
+    return recorded;
+  }
+  const occupiedPeers = await Promise.all(peers.map((peer) => awaitRouterRuntime(runtime.readPeer(peer))));
+  if (occupiedPeers.some((peer) => peer !== null)) {
+    throw new TrafficControlDomainError(409,"router_fixed_group_occupied");
+  }
+
+  const changes = await Promise.all(sites.map(async ({node,auth,before,inbound,inbounds},index) => {
+    if (!evaluateNodeStreamActivity(database,node.id,clock()).isSafeToRestartXray) {
+      throw new TrafficControlDomainError(409,"router_fixed_maintenance_unavailable");
+    }
+    const relay = group.relays[index]!;
+    const running = await awaitRouterRuntime(runtime.readFixedTopology!(auth,relay,before));
+    if (!routerTopologyMatches(running,before)) {
+      throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
+    }
+    await requireNativeFixedRouting(xuiClient,auth,{fixedInboundTag:relay.inboundTag,clients:[]},before);
+    const root = validateXrayConfigIntegrity(before.xraySettingJson,options.allowLocalLoopback === true);
+    const outbounds = [...root.outbounds as Record<string,unknown>[]];
+    const roles = [[relay.emails.liveE1,resources.primary.carrier,true],
+      [relay.emails.liveE2,resources.standby.carrier,true],[relay.emails.dailyE1,resources.primary.row,false]] as const;
+    const rules = (root.routing as {rules:Record<string,unknown>[]}).rules;
+    const localMounts: Array<{exitId:number;tag:string}> = [];
+    const intended = roles.map(([email,exit,live]) => {
+      if (rules.some((rule) => Array.isArray(rule.user) && rule.user.some((user) =>
+          typeof user === "string" && user.trim().toLowerCase() === email)) ||
+          inbounds.some((inbound) => inbound.clients.some((client) => client.clientEmail.trim().toLowerCase() === email))) {
+        throw new TrafficControlDomainError(409,"router_fixed_group_occupied");
+      }
+      const mount = readRouterFixedMount(database,node.id,exit.id);
+      const tag = mount?.outbound_tag ?? `nsp-exit-${exit.id}${live ? "-live" : ""}`;
+      const outbound = buildXrayOutboundObject(exit,tag,options.encKeyring,options.allowLocalLoopback === true);
+      verifyRouterFixedOutbound(outbounds,outbound,mount !== undefined);
+      if (!mount) {
+        outbounds.push(outbound);
+        localMounts.push({exitId:exit.id,tag});
+      }
+      return {email,exit,live,tag};
+    });
+    let json = JSON.stringify({...root,outbounds});
+    for (const {email,exit,live,tag} of intended) {
+      const candidate = applySurgicalPort443ClientRoute(json,{clientEmail:email,exitKey:exit.exit_key,
+        explicitOutboundTag:tag,role:live ? "live" : "app",channelMode:live ? "wg_carrier" : "socks_app",
+        inboundTag:relay.inboundTag,inboundPort:inbound.port});
+      const next = JSON.parse(candidate.xraySettingJson);
+      for (const rule of next.routing.rules) {
+        if (rule.user?.length === 1 && rule.user[0] === email) rule.inboundTag = [relay.inboundTag];
+      }
+      json = JSON.stringify(next);
+    }
+    const next = {...before,xraySettingJson:json};
+    requireRouterFixedCatchAll(next,relay.inboundTag);
+    const candidateRoot = validateXrayConfigIntegrity(json,options.allowLocalLoopback === true);
+    if ((inbound.port === 443 && !hasPort443CatchAllBlackhole(json)) ||
+        !isDeepStrictEqual(JSON.parse(json).routing.rules.filter((rule: {user?: string[]}) =>
+          !rule.user?.some((user) => Object.values(relay.emails).includes(user))),rules)) {
+      throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
+    }
+    for (const {email,live,tag} of intended) fixedLegExitKey(candidateRoot,next,relay.inboundTag,email,tag,live,inbound.port);
+    return {relay,auth,before,next,localMounts,digest:digestFor(next,relay)};
+  }));
+  database.transaction(() => {
+    assertNoPendingWork();
+    if (readPreparedRouterFixedGroup(database,key) ||
+        !isDeepStrictEqual(readRouterResources(database,selection,clock()),resources)) {
+      throw new TrafficControlDomainError(409,"router_fixed_inventory_changed");
+    }
+    for (const peer of peers) {
+      if (database.prepare("SELECT 1 FROM router_slot_claims WHERE kind='peer' AND scope=? AND slot=?")
+        .all(String(peer.hostId),peer.cidr).length ||
+        database.prepare(`SELECT 1 FROM traffic_control_events t JOIN json_each(t.details_json,'$.group.peers') p
+          WHERE t.event_type='router_fixed_prepare_started' AND t.summary<>?
+          AND (json_extract(p.value,'$.hostId')=? OR json_extract(p.value,'$.egressIp')=?)
+          AND json_extract(p.value,'$.cidr')=? LIMIT 1`).all(key,peer.hostId,peer.egressIp,peer.cidr).length) {
+        throw new TrafficControlDomainError(409,"router_fixed_group_occupied");
+      }
+    }
+    recordTrafficEvent(database,{eventType:"router_fixed_prepare_started",actorAdminId,summary:key,details:{group},createdAt:at()});
+  }).immediate();
+
+  try {
+    for (const {relay,auth,before,next} of changes) {
+      const now = clock();
+      if (getNodeRoutingEvidence(database,relay.nodeId,now) !== "ready" ||
+          !evaluateNodeStreamActivity(database,relay.nodeId,now).isSafeToRestartXray) {
+        throw new RouterSlotError("router_fixed_maintenance_unavailable");
+      }
+      const ack = await awaitRouterRuntime(runtime.prepareFixedTopology(auth,{groupId:id,relay,previous:before,next}));
+      if (ack?.groupId !== id || ack.managementTarget !== relay.managementTarget || ack.isolatedMaintenance !== true) {
+        throw new RouterSlotError("router_fixed_prepare_unknown");
+      }
+    }
+    for (const {relay,auth,next} of changes) {
+      const stored = await awaitRouterRuntime(getXrayTemplate.call(xuiClient,auth));
+      const running = await awaitRouterRuntime(runtime.readFixedTopology(auth,relay,stored));
+      if (!routerTopologyMatches(stored,next) || !routerTopologyMatches(running,next)) {
+        throw new RouterSlotError("router_fixed_routes_changed");
+      }
+      await verifyRunning(auth,relay,next);
+    }
+    const prepared = {group,routingDigests:changes.map(({relay,digest}) => ({nodeId:relay.nodeId,digest}))};
+    database.transaction(() => {
+      const now = at();
+      if (!isDeepStrictEqual(readRouterResources(database,selection,Date.parse(now)),resources)) {
+        throw new RouterSlotError("router_resource_changed");
+      }
+      for (const {relay,localMounts,next} of changes) {
+        for (const mount of localMounts) database.prepare(`INSERT INTO residential_exit_node_mounts
+          (exit_id,node_id,outbound_tag,sync_status,desired_action,last_synced_at,created_at,updated_at)
+          VALUES (?,?,?,'synced','upsert',?,?,?)`).run(mount.exitId,relay.nodeId,mount.tag,now,now,now);
+        setCachedNodeExitGroups(database,relay.nodeId,parseXrayResidentialTopology(next.xraySettingJson).exitGroups);
+      }
+      recordTrafficEvent(database,{eventType:"router_fixed_prepared",actorAdminId,summary:key,details:prepared,createdAt:now});
+    }).immediate();
+    return prepared;
+  } catch {
+    throw new TrafficControlDomainError(502,"router_fixed_prepare_manual_recovery");
+  }
+}
+
+async function provisionRouterTopology(
+  options: TrafficServiceRuntimeOptions & { readonly allowLocalLoopback?: boolean },
+  input: OneClickProvisionInput,
+  selection: RouterTopologySelection,
+  adminUserId: number,
+  adminEmail: string,
+): Promise<OneClickProvisionResult> {
+  const { database, xuiClient } = options;
+  if (input.mode !== "new_account" || input.preset !== "router_wg_live" ||
+      input.exitSource !== "pool" || input.exitId !== selection.primaryExitId ||
+      input.nodeIds.length !== 2 || input.nodeIds[0] !== selection.primaryRelayId ||
+      input.nodeIds[1] !== selection.secondaryRelayId || input.skipPreProbe ||
+      input.deliverToBuyer !== undefined || input.serviceId != null || input.grantId != null ||
+      input.accountId != null || input.accountKey != null) {
+    throw new TrafficControlDomainError(400, "invalid_router_topology");
+  }
+  const { getXrayTemplate, verifyRouterDailyPath, verifyRouterWireGuardPath, routerSlotRuntime } = xuiClient;
+  const at = () => (options.now?.() ?? new Date()).toISOString();
+  const clock = () => (options.now?.() ?? new Date()).getTime();
+  const accountKey = `router-${selection.requestId}`;
+  const digest = createHash("sha256").update(JSON.stringify([
+    selection.primaryRelayId, selection.secondaryRelayId, selection.primaryExitId, selection.standbyExitId,
+    ...[selection.confirmedIps.primaryRelay, selection.confirmedIps.secondaryRelay,
+      selection.confirmedIps.primaryExit, selection.confirmedIps.standbyExit].map(canonicalRouterIp),
+    ...input.nodeIds.map((node) => input.inboundIdByNodeId?.[String(node)] ?? null),
+    input.displayName?.trim() ?? "", input.monthlyQuotaBytes ?? 500 * 1024 * 1024 * 1024,
+    input.cycleDays ?? 30, input.standaloneEndsAt ?? null, input.autoEnforce !== false, input.note?.trim() ?? null,
+  ])).digest("hex");
+  function handoff(accountId: number, result: Pick<OneClickProvisionResult, "routerHandoff" | "syncedNodes" | "probeResults">) {
+    const account = listTrafficAccounts(database, options.now).find((item) => item.id === accountId) ?? null;
+    if (account === null || !result.routerHandoff) throw new TrafficControlDomainError(409, "router_plan_manual_recovery");
+    return {
+      ...result, mode: input.mode, preset: input.preset, account,
+      subPath: null, subscriptionUrl: null, clashSubscriptionUrl: null, createdLegs: [],
+      preflightStatus: "verified", deliveryStatus: "pending", queuedIdleNodes: [],
+      residentialPool: listResidentialExitPool(database, options.now),
+    } as const;
+  }
+  const previous = byRouterRequest(database, selection.requestId);
+  if (previous) {
+    if (previous.request_digest !== digest) throw new TrafficControlDomainError(409, "router_request_changed");
+    if (previous.state === "ready" && previous.account_id !== null) {
+      const prior = __trafficInternal.queryFirst<{ details_json: string }>(database,
+        `SELECT details_json FROM traffic_control_events WHERE account_id=? AND event_type='router_plan_ready'
+         AND json_extract(details_json,'$.generation')=? ORDER BY id DESC LIMIT 1`,
+        previous.account_id, previous.generation);
+      if (prior) return handoff(previous.account_id, JSON.parse(prior.details_json).result);
+    }
+    throw new TrafficControlDomainError(409, previous.state === "frozen" ? "router_plan_manual_recovery" : "router_request_already_used");
+  }
+  if (!getXrayTemplate || !verifyRouterDailyPath || !verifyRouterWireGuardPath) {
+    throw new TrafficControlDomainError(409, "router_path_evidence_unavailable");
+  }
+  if (!routerSlotRuntime?.readFixedTopology ||
+      !routerSlotRuntime.readFixedBaseline || !routerSlotRuntime.readRetiredCounters) {
+    throw new TrafficControlDomainError(409, "router_hot_runtime_unavailable");
+  }
+  if (oldRouterWorkUnresolved(database, selection) || fixedPreparationUnresolved(database,selection)) {
+    throw new TrafficControlDomainError(409,"router_plan_manual_recovery");
+  }
+
+  const resources = readRouterResources(database, selection, clock());
+  const prepared: PreparedRouterRelay[] = [];
+  const probeResults: OneClickProvisionProbeItem[] = [];
+  const sites = await getRouterFixedSites(options,resources,input.inboundIdByNodeId);
+  const catalogKey = normalizeRouterFixedKey(selection);
+  const preparedGroup = readPreparedRouterFixedGroup(database,catalogKey);
+  const group = preparedGroup?.group;
+  if (!group || !/^[a-zA-Z0-9._-]{1,96}$/.test(group.id) || !Array.isArray(group.relays) ||
+      group.relays.length !== 2 || !Array.isArray(group.peers) || group.peers.length !== 3) {
+    throw new TrafficControlDomainError(409,"router_fixed_inventory_unproven");
+  }
+  const usedEmails = new Set<string>();
+  for (const [index,{node,auth,before,inbound,inbounds,location}] of sites.entries()) {
+    const slot = group.relays.find((entry) => entry.nodeId === location.nodeId);
+    if (!slot || slot.managementTarget !== location.managementTarget || slot.physicalRelayIp !== location.physicalRelayIp ||
+        slot.inboundId !== inbound.id ||
+        slot.inboundTag !== location.inboundTag || !slot.emails) {
+      throw new TrafficControlDomainError(409,"router_fixed_inventory_unproven");
+    }
+    const root = validateXrayConfigIntegrity(before.xraySettingJson, options.allowLocalLoopback === true);
+    const outbounds = root.outbounds as Array<Record<string, unknown>>;
+    const paths = index === 0 ? ["R1E1","R1E2","R1E1"] as const : ["R2E1","R2E2","R2E1"] as const;
+    const legExits = [resources.primary.carrier,resources.standby.carrier,resources.primary.row];
+    const legs: PreparedRouterLeg[] = [];
+    for (const [legIndex,exit] of legExits.entries()) {
+      const daily = legIndex === 2;
+      const email = [slot.emails.liveE1,slot.emails.liveE2,slot.emails.dailyE1][legIndex];
+      if (typeof email !== "string" || !/^[a-z0-9][a-z0-9@._-]{0,95}$/.test(email) ||
+        usedEmails.has(email) || isProtectedProbeIdentifier({clientEmail:email}) ||
+        inbounds.some((item) => item.clients.some((client) => client.clientEmail.trim().toLowerCase() === email))) {
+        throw new TrafficControlDomainError(409,"router_fixed_inventory_unproven");
+      }
+      usedEmails.add(email);
+      const mount = readRouterFixedMount(database,node.id,exit.id);
+      if (!mount) throw new TrafficControlDomainError(409,"router_mount_state_unproven");
+      const tag = mount.outbound_tag;
+      const outbound = buildXrayOutboundObject(exit,tag,options.encKeyring,options.allowLocalLoopback === true);
+      verifyRouterFixedOutbound(outbounds,outbound,true);
+      const exitGroupKey = fixedLegExitKey(root,before,location.inboundTag,email,tag,!daily,inbound.port);
+      if (daily) {
+        const probe = await verifyRouterDailyPath.call(xuiClient,auth,{outbound,expectedEgressIp:resources.primary.ip});
+        if (probe.tag !== tag || probe.httpStatus !== 204 ||
+            canonicalRouterIp(probe.observedEgressIp) !== resources.primary.ip) {
+          throw new TrafficControlDomainError(502,"router_daily_path_unverified");
+        }
+        probeResults.push({nodeId:node.id,nodeCode:node.code,success:true,delayMs:probe.delayMs,error:null});
+      } else {
+        const expectedEgressIp = legIndex === 0 ? resources.primary.ip : resources.standby.ip;
+        const evidence = await verifyRouterWireGuardPath.call(xuiClient,auth,{outbound,expectedEgressIp});
+        if (evidence.tag !== tag || !evidence.handshake ||
+            canonicalRouterIp(evidence.observedEgressIp) !== expectedEgressIp) {
+          throw new TrafficControlDomainError(502,"router_wireguard_path_unverified");
+        }
+        probeResults.push({nodeId:node.id,nodeCode:node.code,success:true,delayMs:null,error:null});
+      }
+      legs.push({path:paths[legIndex]!,purpose:daily ? "daily" : "live",
+        outboundTag:tag,exitGroupKey,email,uuid:randomUUID(),subId:randomBytes(8).toString("hex")});
+    }
+    prepared.push({nodeId:node.id,nodeCode:node.code,physicalRelayIp:location.physicalRelayIp,auth,inbound,before,legs});
+  }
+  const relayIdentity: RouterLeasedRelay[] = prepared.map((relay) => {
+    const identity = {nodeId:relay.nodeId,managementTarget:routerManagementTarget(relay.auth),physicalRelayIp:relay.physicalRelayIp,
+      fixedInboundTag:relay.inbound.tag,
+      ...(relay.inbound.port !== 443 ? { fixtureInboundPort: relay.inbound.port } : {}),
+      clients:relay.legs.map((leg) => ({inboundId:relay.inbound.id,clientUuid:leg.uuid,clientEmail:leg.email,
+        subId:leg.subId,flow:leg.purpose === "daily" ? "" : relay.inbound.defaultFlow}))};
+    const digest = fixedRouterRoutingDigest(relay.before,identity);
+    if (preparedGroup?.routingDigests.find((entry) => entry.nodeId === relay.nodeId)?.digest !== digest) {
+      throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
+    }
+    return {...identity,fixedRoutingDigest:digest};
+  });
+  const primary = {hostId:resources.primary.row.host_id!,carrierExitId:resources.primary.carrier.id,egressIp:resources.primary.ip};
+  const standby = {hostId:resources.standby.row.host_id!,carrierExitId:resources.standby.carrier.id,egressIp:resources.standby.ip};
+  let reserved: ReturnType<typeof reserveRouterSlots>;
+  try {
+    const [primarySlots, standbySlots] = await Promise.all([
+      awaitRouterRuntime(routerSlotRuntime.readPeerSlots(primary)), awaitRouterRuntime(routerSlotRuntime.readPeerSlots(standby)),
+    ]).catch(() => { throw new RouterSlotError("router_peer_inventory_unproven"); });
+    const peerCandidates = (["e1_business","e1_probe","e2_business"] as const).map((role) => {
+      const peer = group.peers.find((entry) => entry.role === role);
+      const selected = role === "e2_business" ? standby : primary;
+      const inventory = role === "e2_business" ? standbySlots : primarySlots;
+      const slot = peer && {cidr:peer.cidr,serverAddress:peer.serverAddress,clientAddress:peer.clientAddress};
+      if (!peer || !slot || peer.hostId !== selected.hostId || peer.carrierExitId !== selected.carrierExitId ||
+          peer.egressIp !== selected.egressIp || !inventory.some((entry) => isDeepStrictEqual(entry,slot))) {
+        throw new RouterSlotError("router_fixed_inventory_unproven");
+      }
+      return {role,...selected,slots:[slot]};
+    });
+    reserved = reserveRouterSlots(database, {
+      requestId:selection.requestId,digest,relays:relayIdentity,peers:peerCandidates,fixedGroupId:group.id,deferredDevicePeers:true,
+      ...(routerSlotRuntime.readManagedMeter ? {managedMeter:true as const} : {}),
+      readCapacity: () => {
+        if (oldRouterWorkUnresolved(database,selection) || fixedPreparationUnresolved(database,selection) ||
+          !isDeepStrictEqual(readPreparedRouterFixedGroup(database,catalogKey),preparedGroup)) {
+          throw new RouterSlotError("router_plan_manual_recovery");
+        }
+        const current = readRouterResources(database, selection, clock());
+        if (!isDeepStrictEqual(current, resources)) throw new RouterSlotError("router_resource_changed");
+        return [readRouterCapacity(database, current.primary.row, "primary", current.primary.ip),
+          readRouterCapacity(database, current.standby.row, "backup", current.standby.ip)];
+      },
+      now: at(),
+    });
+  } catch (err) {
+    if (err instanceof RouterSlotError) throw new TrafficControlDomainError(409, err.code);
+    throw err;
+  }
+  const generation = reserved.generation;
+  let lease = routerBindingPlan(reserved);
+  const mutate = (name: string, write: (fence: RouterMutationFence) => Promise<RouterMutationTerminal>) =>
+    performRouterMutation(database, generation, "applying", name, at, write);
+  const matchingRelay = async (relay: PreparedRouterRelay, identity: RouterLeasedRelay) => {
+    const observed = await awaitRouterRuntime(routerSlotRuntime.readRelay(relay.auth, identity, generation));
+    if (!observed || observed.generation !== generation || observed.clients.length !== identity.clients.length) {
+      throw new RouterSlotError("router_identity_readback_unproven");
+    }
+    const matched = new Map<string, XuiRemoteClient>();
+    for (const client of identity.clients) {
+      const matches = observed.clients.filter((row) =>
+        row.clientEmail.toLowerCase() === client.clientEmail || row.clientUuid === client.clientUuid);
+      const actual = matches[0];
+      if (matches.length !== 1 || !actual || actual.clientUuid !== client.clientUuid ||
+          actual.clientEmail.toLowerCase() !== client.clientEmail || actual.inboundId !== client.inboundId ||
+          actual.inboundPort !== relay.inbound.port || actual.flow !== client.flow || actual.subId !== client.subId ||
+          actual.enabled || actual.rawCountersVerified !== true || !hasVerifiedXuiCounters(actual)) throw new RouterSlotError("router_identity_readback_unproven");
+      matched.set(client.clientUuid, actual);
+    }
+    return matched;
+  };
+  let committed = false;
+  const boundLocalScopes: Array<{ readonly auth: XuiNodeAuth; readonly identity: RouterLeasedRelay }> = [];
+  try {
+    if (routerSlotRuntime.bindLocalGenerationScope) {
+      for (const [index, relay] of prepared.entries()) {
+        const identity = lease.relays[index]!;
+        await awaitRouterRuntime(routerSlotRuntime.bindLocalGenerationScope(relay.auth, generation, identity));
+        boundLocalScopes.push({ auth: relay.auth, identity });
+      }
+    }
+    const baselineRelays = [];
+    for (const [index,relay] of prepared.entries()) {
+      const identity = lease.relays[index]!;
+      await requireRouterFixedRouting(routerSlotRuntime,relay.auth,identity,() => getXrayTemplate.call(xuiClient,relay.auth),xuiClient);
+      if (getNodeRoutingEvidence(database,relay.nodeId,clock()) !== "ready") {
+        throw new RouterSlotError("router_relay_changed");
+      }
+      baselineRelays.push(await readRouterFixedBaseline(routerSlotRuntime,relay.auth,
+        {generation,operation:`stage_relay:${relay.nodeId}`},identity));
+    }
+    lease = {...lease,relays:baselineRelays};
+    const occupiedPeers = await Promise.all(lease.peers.map((peer) => awaitRouterRuntime(routerSlotRuntime.readPeer(peer))));
+    if (occupiedPeers.some((peer) => peer !== null)) throw new RouterSlotError("router_fixed_group_occupied");
+    saveRouterFixedBaselines(database,generation,lease,at());
+    const account = await createManagedTrafficAccount(options, {
+      accountKey, displayName: input.displayName?.trim() ?? "",
+      monthlyQuotaBytes: input.monthlyQuotaBytes ?? 500 * 1024 * 1024 * 1024,
+      cycleDays: input.cycleDays ?? 30, standaloneEndsAt: input.standaloneEndsAt ?? null,
+      isLiveProtected: true, autoEnforce: input.autoEnforce !== false, note: input.note ?? null,
+    }, adminUserId, adminEmail, (id, createdAt) => linkRouterAccount(database, generation, id, createdAt));
+    const baselines = new Map(lease.relays.flatMap((relay) => relay.initialCounters ?? [])
+      .map((sample) => [sample.clientUuid,sample]));
+    for (const [index,relay] of prepared.entries()) {
+      const identity = lease.relays[index]!;
+      await mutate(`stage_relay:${relay.nodeId}`, (fence) => routerSlotRuntime.writeRelay(relay.auth,fence,{
+        action:"stage_fixed",relay:identity,
+      }));
+      await requireRouterFixedRouting(routerSlotRuntime,relay.auth,identity,() => getXrayTemplate.call(xuiClient,relay.auth),xuiClient);
+      for (const [uuid,sample] of await matchingRelay(relay,identity)) {
+        const baseline = baselines.get(uuid);
+        if (!baseline || sample.rawUp !== baseline.rawUp || sample.rawDown !== baseline.rawDown) {
+          throw new RouterSlotError("router_fixed_baseline_changed");
+        }
+      }
+    }
+    const createdAt = at();
+    const result = database.transaction(() => {
+      const current = readRouterResources(database,selection,Date.parse(createdAt),account.id);
+      if (!isDeepStrictEqual(current,resources)) throw new RouterSlotError("router_resource_changed");
+      const handoffPaths: Array<{ purpose: PreparedRouterLeg["purpose"]; path: RouterLivePath; relayId: number; exitId: number; bindingId: number }> = [];
+      for (const relay of prepared) for (const leg of relay.legs) {
+        const sample = baselines.get(leg.uuid)!;
+        const inserted = database.prepare(`INSERT INTO traffic_account_bindings
+          (account_id,node_id,inbound_id,inbound_port,inbound_remark,client_comment,client_uuid,client_email,sub_id,
+           role,exit_group_key,outbound_tag,route_status,exclude_from_sub,remote_enabled,last_raw_up,last_raw_down,last_polled_at,created_at,updated_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'routed',1,0,?,?,?,?,?)`)
+          .run(account.id,relay.nodeId,relay.inbound.id,relay.inbound.port,relay.inbound.remark,`Router ${leg.purpose} ${leg.path}`,
+            leg.uuid,leg.email,leg.subId,leg.purpose === "daily" ? "app" : leg.path.endsWith("E2") ? "backup" : "live",
+            leg.exitGroupKey,leg.outboundTag,sample.rawUp,sample.rawDown,createdAt,createdAt,createdAt);
+        handoffPaths.push({ purpose: leg.purpose, path: leg.path, relayId: relay.nodeId,
+          exitId: leg.path.endsWith("E2") ? selection.standbyExitId : selection.primaryExitId, bindingId: Number(inserted.lastInsertRowid) });
+      }
+      const readHostAuthoritativeRegion = (hostId: number): string | null => {
+        const row = database
+          .prepare("SELECT region FROM residential_exit_hosts WHERE id = ? LIMIT 1")
+          .all(hostId)[0] as { readonly region: string | null } | undefined;
+        return typeof row?.region === "string" && row.region.trim().length > 0 ? row.region.trim() : null;
+      };
+      const reconcileRegion = (dbRegion: string | null, invRegion: string | null | undefined): string | null => {
+        if (invRegion === undefined) return dbRegion;
+        if (isAuthoritativeTaiwanRegion(invRegion)) {
+          // Fail closed if DB records a non-TW region while inventory claims TW.
+          if (dbRegion !== null && !isAuthoritativeTaiwanRegion(dbRegion)) return dbRegion;
+          return "TW";
+        }
+        // Trusted inventory non-TW or explicit null (unknown) never falls back to DB "TW".
+        return invRegion;
+      };
+      const primaryPkgCtx = xuiClient.readResidentialManagementPackageContext?.(primary) ?? null;
+      const standbyPkgCtx = xuiClient.readResidentialManagementPackageContext?.(standby) ?? null;
+      const packageJumpMaxAgeMs =
+        primaryPkgCtx?.maxJumpVerificationAgeMs ?? standbyPkgCtx?.maxJumpVerificationAgeMs;
+      const activation = createRouterActivationPlan(database,account.id,handoffPaths,createdAt,true);
+      const routerHandoff: NonNullable<OneClickProvisionResult["routerHandoff"]> = {
+        slotGeneration: generation, peerSlots: lease.peers,
+        blueprint: routerBlueprintHandoff(selection, {
+          R1: { host: canonicalRouterIp(resources.relays[0]?.relay_ip ?? null), port: prepared[0]?.inbound.port ?? null },
+          R2: { host: canonicalRouterIp(resources.relays[1]?.relay_ip ?? null), port: prepared[1]?.inbound.port ?? null },
+          E1: { host: resources.primary.carrier.connect_host, port: resources.primary.carrier.connect_port },
+          E2: { host: resources.standby.carrier.connect_host, port: resources.standby.carrier.connect_port },
+        }, {
+          bundleVersion: `xr30-gen-${generation}`,
+          now: new Date(createdAt),
+          ...(packageJumpMaxAgeMs !== undefined ? { maxJumpVerificationAgeMs: packageJumpMaxAgeMs } : {}),
+          approvedManagementJump:
+            primaryPkgCtx?.approvedManagementJump ?? standbyPkgCtx?.approvedManagementJump ?? null,
+          backupApprovedManagementJump:
+            primaryPkgCtx?.backupApprovedManagementJump ?? standbyPkgCtx?.backupApprovedManagementJump ?? null,
+          e1: {
+            nodeLabel: `e1-host-${primary.hostId}`,
+            hostId: primary.hostId,
+            carrierExitId: primary.carrierExitId,
+            authoritativeRegion: reconcileRegion(
+              readHostAuthoritativeRegion(primary.hostId),
+              primaryPkgCtx?.authoritativeRegion,
+            ),
+            managementWhitelist: primaryPkgCtx?.managementWhitelist ?? null,
+            backupManagementWhitelist: primaryPkgCtx?.backupManagementWhitelist ?? null,
+            ...(options.allowLocalLoopback === true && primaryPkgCtx?.allowLocalLoopback === true
+              ? { allowLocalLoopback: true }
+              : {}),
+          },
+          e2: {
+            nodeLabel: `e2-host-${standby.hostId}`,
+            hostId: standby.hostId,
+            carrierExitId: standby.carrierExitId,
+            authoritativeRegion: reconcileRegion(
+              readHostAuthoritativeRegion(standby.hostId),
+              standbyPkgCtx?.authoritativeRegion,
+            ),
+            managementWhitelist: standbyPkgCtx?.managementWhitelist ?? null,
+            backupManagementWhitelist: standbyPkgCtx?.backupManagementWhitelist ?? null,
+            ...(options.allowLocalLoopback === true && standbyPkgCtx?.allowLocalLoopback === true
+              ? { allowLocalLoopback: true }
+              : {}),
+          },
+        }),
+        activation: { deliveryId: activation.deliveryId, configurationVersion: activation.configurationVersion },
+        live: ROUTER_LIVE_PATHS.map((path) => handoffPaths.find((item) => item.purpose === "live" && item.path === path)!),
+        dailyOverseas: ROUTER_DAILY_PATHS.map((path) => ({
+          ...handoffPaths.find((item) => item.purpose === "daily" && item.path === path)!, path,
+        })),
+        startupPolicy: ROUTER_STARTUP_POLICY,
+      };
+      const result = { routerHandoff, probeResults, syncedNodes: prepared.map((relay) => relay.nodeCode) };
+      completeRouterLease(database,generation,account.id,createdAt);
+      recordTrafficEvent(database,{ eventType:"router_plan_ready",accountId:account.id,actorAdminId:adminUserId,
+        summary:accountKey,details:{ generation, routerActivation:activation,result },createdAt });
+      appendRouterDelivery(database,{accountId:account.id,generation,deliveryId:activation.deliveryId,
+        configurationVersion:activation.configurationVersion,phase:"staged"},createdAt,adminUserId);
+      return result;
+    }).immediate();
+    committed = true;
+    return handoff(account.id,result);
+  } catch (failure) {
+    if (committed) throw new TrafficControlDomainError(502,"router_plan_result_unavailable");
+    const applied = appliedRouterOperations(database,generation);
+    try {
+      if (unresolvedRouterOperations(database,generation)) throw new RouterSlotError("router_operation_completion_unknown");
+      if (applied.size > 0 && !(failure instanceof RouterSlotError && failure.code === "router_operation_rejected")) {
+        throw new RouterSlotError("router_stage_readback_unproven");
+      }
+      const owned = [...prepared.entries()].reverse().filter(([,relay]) => applied.has(`stage_relay:${relay.nodeId}`));
+      const closeAdmission = xuiClient.closeFixedRouterAdmission;
+      if (closeAdmission) {
+        for (const [i,relay] of owned) {
+          await mutate(`close_admission:${relay.nodeId}`,(fence) => closeAdmission(relay.auth,fence,lease.relays[i]!));
+        }
+      }
+      const settlements = [];
+      for (const [i,relay] of owned) {
+        const identity = lease.relays[i]!;
+        const operation = `rollback_relay:${relay.nodeId}`;
+        const settlement = await readRouterRetirement(routerSlotRuntime,relay.auth,{generation,operation},identity);
+        const settled = (sample: {clientUuid: string; rawUp: number; rawDown: number}) => {
+          const baseline = identity.initialCounters?.find((entry) => entry.clientUuid === sample.clientUuid);
+          return baseline !== undefined && sample.rawUp === baseline.rawUp && sample.rawDown === baseline.rawDown;
+        };
+        if (!settlement.counters.every(settled)) throw new RouterSlotError("router_retired_meter_unsettled");
+        settlements.push({relay,identity,operation,settlement,settled});
+      }
+      for (const {relay,identity,operation,settlement,settled} of settlements) {
+        await mutate(operation,(fence) => routerSlotRuntime.writeRelay(relay.auth,fence,
+          {action:"remove_fixed",relay:identity,settlement}));
+        await requireRouterFixedRouting(routerSlotRuntime,relay.auth,identity,() => getXrayTemplate.call(xuiClient,relay.auth),xuiClient);
+        await requireRouterRetirement(routerSlotRuntime,relay.auth,{generation,operation},identity,settled,settlement);
+      }
+      finishRouterRelease(database,generation,"applying",at());
+      if (routerSlotRuntime.releaseLocalGenerationScope) {
+        for (const bound of [...boundLocalScopes].reverse()) {
+          await awaitRouterRuntime(
+            routerSlotRuntime.releaseLocalGenerationScope(bound.auth, generation, bound.identity),
+          ).catch(() => undefined);
+        }
+      }
+    } catch {
+      freezeRouterLease(database,generation,at());
+      throw new TrafficControlDomainError(502,"router_plan_manual_recovery");
+    }
+    if (applied.size === 0 && failure instanceof RouterSlotError &&
+      ["router_fixed_baseline_unproven","router_slot_counters_unproven","router_fixed_routes_changed",
+        "router_relay_changed","router_fixed_group_occupied"]
+        .includes(failure.code)) {
+      throw new TrafficControlDomainError(409,failure.code);
+    }
+    throw new TrafficControlDomainError(502,"router_plan_rolled_back");
+  }
+}
+
+function exactLegacyExitSibling(
+  chosen: ExitRow,
+  siblings: readonly ExitRow[],
+  matchesProtocol: (exit: ExitRow) => boolean,
+): ExitRow | null {
+  const expected = canonicalRouterIp(chosen.egress_ip);
+  if (expected === null) return null;
+  const candidates = siblings.filter((exit) => matchesProtocol(exit) &&
+    canonicalRouterIp(exit.egress_ip) === expected);
+  if (candidates.length > 1) {
+    throw new TrafficControlDomainError(409, "residential_exit_sibling_ambiguous");
+  }
+  return candidates[0] ?? null;
+}
+
+async function verifyLegacyExitSibling(
+  options: TrafficServiceRuntimeOptions,
+  chosen: ExitRow,
+  candidate: ExitRow,
+  nodeRows: readonly (Record<string, unknown> & { id: number; code: string })[],
+): Promise<boolean> {
+  const xuiClient = options.xuiClient;
+  const verifyHttp = xuiClient.verifyRouterDailyPath?.bind(xuiClient);
+  const verifyWireGuard = xuiClient.verifyRouterWireGuardPath?.bind(xuiClient);
+  const expectedEgressIp = canonicalRouterIp(chosen.egress_ip);
+  const isCarrier = candidate.exit_class === "wg_carrier";
+  if (expectedEgressIp === null || !verifyHttp || (isCarrier && !verifyWireGuard)) return false;
+  const chosenTag = `__same_ip_selected_${chosen.id}__`;
+  const siblingTag = `__same_ip_sibling_${candidate.id}__`;
+  const selectedOutbound = buildXrayOutboundObject(chosen, chosenTag, options.encKeyring);
+  const siblingOutbound = buildXrayOutboundObject(candidate, siblingTag, options.encKeyring);
+  for (const node of nodeRows) {
+    const auth = __trafficInternal.decryptNodeAuth(node as never, options.encKeyring);
+    const selected = await verifyHttp(auth, { outbound: selectedOutbound, expectedEgressIp }).catch(() => null);
+    if (!selected || selected.tag !== chosenTag || selected.httpStatus !== 204 || !selected.observedEgressIp) return false;
+    if (canonicalRouterIp(selected.observedEgressIp) !== expectedEgressIp) {
+      throw new TrafficControlDomainError(502, "residential_selected_egress_mismatch");
+    }
+    if (isCarrier && verifyWireGuard) {
+      const observed = await verifyWireGuard(auth, { outbound: siblingOutbound, expectedEgressIp }).catch(() => null);
+      if (!observed || observed.tag !== siblingTag || !observed.handshake ||
+          canonicalRouterIp(observed.observedEgressIp) !== expectedEgressIp) return false;
+    } else {
+      const observed = await verifyHttp(auth, { outbound: siblingOutbound, expectedEgressIp }).catch(() => null);
+      if (!observed || observed.tag !== siblingTag || observed.httpStatus !== 204 ||
+          canonicalRouterIp(observed.observedEgressIp) !== expectedEgressIp) return false;
+    }
+  }
+  return true;
+}
+
+export async function oneClickProvisionResidentialLine(
+  options: TrafficServiceRuntimeOptions & {
+    readonly ipIntelLookup?: IpIntelBatchLookup;
+    readonly allowLocalLoopback?: boolean;
+  },
+  input: OneClickProvisionInput,
+  adminUserId: number,
+  adminEmail = "admin@local",
+): Promise<OneClickProvisionResult> {
+  if (input.routerTopology) {
+    return provisionRouterTopology(options, input, input.routerTopology, adminUserId, adminEmail);
+  }
+  const allowLoopback = options.allowLocalLoopback === true;
+  if (
+    !["new_account", "attach_account", "mount_only"].includes(input.mode) ||
+    !["pool", "inline_import", "direct_node"].includes(input.exitSource) ||
+    ![
+      "daily_ai",
+      "mobile_live",
+      "router_wg_live",
+      "combo_live_and_ai",
+      "backup_line",
+    ].includes(input.preset)
+  ) {
+    throw new TrafficControlDomainError(400, "invalid_provision_parameters");
+  }
+  const uniqueNodeIds = Array.from(new Set(input.nodeIds));
+  if (uniqueNodeIds.length === 0 || uniqueNodeIds.length > 20) {
+    throw new TrafficControlDomainError(400, "invalid_target_nodes");
+  }
+  if (input.mode === "mount_only" && input.exitSource === "direct_node") {
+    throw new TrafficControlDomainError(
+      400,
+      "mount_only_requires_residential_exit",
+      "直连单跳机无需挂载家宽出站，请选择「新开客户」或「并入老客户」",
+    );
+  }
+  if (input.skipPreProbe && input.exitSource !== "direct_node" && input.mode !== "mount_only") {
+    throw new TrafficControlDomainError(409, "exit_preprobe_required");
+  }
+  if (
+    input.exitSource === "direct_node" &&
+    input.preset === "router_wg_live"
+  ) {
+    throw new TrafficControlDomainError(
+      409,
+      "router_wg_requires_wg_carrier",
+      "纯直连单跳机无 :51820 WireGuard 家宽专网载体，请改选「手机单线直播」或「日常养号/AI」",
+    );
+  }
+
+  const nodeRows = uniqueNodeIds.map((nid) => {
+    const row = options.database
+      .prepare("SELECT * FROM xui_nodes WHERE id = ?")
+      .all(nid)[0] as
+      | (Record<string, unknown> & {
+          id: number;
+          code: string;
+          label: string;
+          is_enabled: 0 | 1;
+        })
+      | undefined;
+    if (!row) {
+      throw new TrafficControlDomainError(404, "node_not_found");
+    }
+    if (row.is_enabled === 0) {
+      throw new TrafficControlDomainError(
+        409,
+        "node_disabled",
+        `中转节点 ${row.code} 当前已停用`,
+      );
+    }
+    return row;
+  });
+
+  if (input.mode === "attach_account") {
+    if (
+      typeof input.accountId !== "number" ||
+      !Number.isSafeInteger(input.accountId) ||
+      input.accountId < 1
+    ) {
+      throw new TrafficControlDomainError(400, "invalid_account_id");
+    }
+    const existingAcct = options.database
+      .prepare("SELECT id FROM traffic_accounts WHERE id = ?")
+      .all(input.accountId)[0];
+    if (!existingAcct) {
+      throw new TrafficControlDomainError(404, "account_not_found");
+    }
+  } else if (input.mode === "new_account") {
+    const dn = (input.displayName ?? "").trim();
+    if (dn.length === 0 || dn.length > 120) {
+      throw new TrafficControlDomainError(
+        400,
+        "invalid_display_name",
+        "请填写客户名称或备注",
+      );
+    }
+  }
+
+  // Step 1: Resolve or inline-import target residential exit(s)
+  let primaryExitRow: ExitRow | null = null;
+  let siblingWgUserExit: ExitRow | null = null;
+  let siblingWgCarrierExit: ExitRow | null = null;
+
+  if (input.exitSource === "inline_import") {
+    const rawText = (input.inlineRawText ?? "").trim();
+    if (rawText.length === 0) {
+      throw new TrafficControlDomainError(
+        400,
+        "invalid_exit_import_lines",
+        "请粘贴新家宽导入码或 SK5 节点信息",
+      );
+    }
+    const imp = importResidentialExitsBatch(
+      {
+        database: options.database,
+        encKeyring: options.encKeyring,
+        allowLocalLoopback: allowLoopback,
+        now: options.now,
+      },
+      {
+        rawText,
+        defaultRegion: input.inlineRegion ?? null,
+        defaultIsp: input.inlineIsp ?? null,
+        allocationMode: input.inlineAllocationMode ?? "exclusive",
+        rejectExisting: true,
+      },
+      adminUserId,
+    );
+    if (imp.importedExitIds.length > 0) {
+      const importedRows = options.database
+        .prepare(
+          `SELECT * FROM residential_exits WHERE id IN (${imp.importedExitIds.map(() => "?").join(",")}) ORDER BY id ASC`,
+        )
+        .all(...imp.importedExitIds) as ExitRow[];
+      primaryExitRow =
+        importedRows.find(
+          (r) => r.exit_class === "proxy" && r.protocol !== "wireguard",
+        ) ??
+        importedRows[0] ??
+        null;
+    }
+  } else if (input.exitSource === "pool") {
+    if (
+      typeof input.exitId !== "number" ||
+      !Number.isSafeInteger(input.exitId) ||
+      input.exitId < 1
+    ) {
+      throw new TrafficControlDomainError(400, "residential_exit_not_found");
+    }
+    primaryExitRow =
+      (options.database
+        .prepare("SELECT * FROM residential_exits WHERE id = ?")
+        .all(input.exitId)[0] as ExitRow | undefined) ?? null;
+    if (!primaryExitRow) {
+      throw new TrafficControlDomainError(404, "residential_exit_not_found");
+    }
+  }
+
+  if (primaryExitRow !== null) {
+    const siblings = options.database
+      .prepare(
+        `SELECT * FROM residential_exits
+         WHERE (lower(connect_host) = ? AND host_id IS NULL AND ? IS NULL)
+            OR host_id = ?
+         ORDER BY id ASC`,
+      )
+      .all(
+        primaryExitRow.connect_host.toLowerCase(),
+        primaryExitRow.host_id,
+        primaryExitRow.host_id,
+      ) as ExitRow[];
+    if (primaryExitRow.exit_class === "wg_carrier") {
+      siblingWgCarrierExit = primaryExitRow;
+      if (input.preset !== "router_wg_live") {
+        const proxy = exactLegacyExitSibling(primaryExitRow, siblings,
+          (exit) => exit.exit_class === "proxy" && exit.protocol !== "wireguard");
+        if (!proxy || !await verifyLegacyExitSibling(options, proxy, primaryExitRow, nodeRows)) {
+          throw new TrafficControlDomainError(409, "residential_exit_sibling_unverified");
+        }
+        primaryExitRow = proxy;
+      }
+    } else if (input.preset === "router_wg_live" || input.preset === "combo_live_and_ai") {
+      const carrier = exactLegacyExitSibling(primaryExitRow, siblings, (exit) => exit.exit_class === "wg_carrier");
+      if (carrier && (input.preset === "router_wg_live" ||
+          (!input.skipPreProbe && await verifyLegacyExitSibling(options, primaryExitRow, carrier, nodeRows)))) {
+        siblingWgCarrierExit = carrier;
+      }
+    }
+    if (input.preset === "mobile_live" || (input.preset === "combo_live_and_ai" && siblingWgCarrierExit === null)) {
+      const wg = primaryExitRow.protocol === "wireguard" ? primaryExitRow :
+        exactLegacyExitSibling(primaryExitRow, siblings, (exit) => exit.protocol === "wireguard");
+      if (wg && (wg.id === primaryExitRow.id ||
+          (!input.skipPreProbe && await verifyLegacyExitSibling(options, primaryExitRow, wg, nodeRows)))) {
+        siblingWgUserExit = wg;
+      }
+    }
+  }
+
+  if (
+    input.preset === "router_wg_live" &&
+    input.exitSource !== "direct_node" &&
+    siblingWgCarrierExit === null
+  ) {
+    throw new TrafficControlDomainError(
+      409,
+      "router_wg_requires_wg_carrier",
+      "该家宽未开启 :51820 WireGuard 软路由专网接口（外采 SK5 不支持软路由 WG 隧道），请改选「手机单线直播」或「日常养号 / AI」",
+    );
+  }
+
+  const forAccountId =
+    input.mode === "attach_account" ? (input.accountId ?? null) : null;
+  const isBackupPreset = input.preset === "backup_line";
+
+  // Pre-check 1户1真实IP assignability BEFORE touching any 3x-ui relay!
+  const assignmentNow = (options.now?.() ?? new Date()).getTime();
+  if (primaryExitRow !== null) assertUpstreamAvailable(options.database, primaryExitRow, assignmentNow);
+  if (input.mode !== "mount_only" && primaryExitRow !== null) {
+    const usesCarrier = siblingWgCarrierExit !== null &&
+      (input.preset === "router_wg_live" || input.preset === "combo_live_and_ai");
+    if (usesCarrier && siblingWgCarrierExit !== null) {
+      assertResidentialExitAssignable(
+        options.database,
+        siblingWgCarrierExit.exit_key,
+        forAccountId,
+        { isBackupLeg: isBackupPreset, sourceIsWgCarrier: true, nowMs: assignmentNow },
+      );
+    }
+    if (input.preset !== "router_wg_live") {
+      const live = (input.preset === "mobile_live" ||
+        (input.preset === "combo_live_and_ai" && !usesCarrier))
+        ? siblingWgUserExit ?? primaryExitRow : primaryExitRow;
+      assertResidentialExitAssignable(
+        options.database,
+        live.exit_key,
+        forAccountId,
+        { isBackupLeg: isBackupPreset, sourceIsWgCarrier: false, nowMs: assignmentNow },
+      );
+      if (input.preset === "combo_live_and_ai" && live.id !== primaryExitRow.id) {
+        assertResidentialExitAssignable(options.database, primaryExitRow.exit_key, forAccountId,
+          { isBackupLeg: false, sourceIsWgCarrier: false, nowMs: assignmentNow });
+      }
+    }
+  }
+
+  const exitsToMount: ExitRow[] = [];
+  if (input.exitSource !== "direct_node") {
+    if (input.preset === "router_wg_live" && siblingWgCarrierExit) {
+      exitsToMount.push(siblingWgCarrierExit);
+    } else if (input.preset === "mobile_live") {
+      if (siblingWgUserExit ?? primaryExitRow) exitsToMount.push((siblingWgUserExit ?? primaryExitRow)!);
+    } else if (input.preset === "combo_live_and_ai") {
+      const live = siblingWgCarrierExit ?? siblingWgUserExit;
+      if (live) exitsToMount.push(live);
+      const appExit = primaryExitRow;
+      if (appExit && !exitsToMount.some((e) => e.id === appExit.id)) {
+        exitsToMount.push(appExit);
+      }
+    } else if (primaryExitRow) {
+      exitsToMount.push(primaryExitRow);
+    }
+    if (exitsToMount.length === 0 ||
+        (input.preset !== "router_wg_live" && primaryExitRow?.exit_class !== "proxy")) {
+      throw new TrafficControlDomainError(409, "residential_exit_not_found");
+    }
+  }
+
+  // A WireGuard carrier forwards tunnel packets and is not an HTTP proxy.
+  const probeTargets = exitsToMount.filter((exit) => exit.exit_class !== "wg_carrier");
+  const probeResults: OneClickProvisionProbeItem[] = [];
+  const healthUpdates: Array<{ exitId: number; nodeCode: string; delay: number | null }> = [];
+  if (probeTargets.length > 0 && input.skipPreProbe !== true) {
+    const testOutbounds = options.xuiClient.testOutbounds?.bind(options.xuiClient);
+    if (!testOutbounds) {
+      throw new TrafficControlDomainError(409, "exit_preprobe_unavailable");
+    }
+    const nowIso = (options.now ? options.now() : new Date()).toISOString();
+    for (const probeTargetExit of probeTargets) {
+    const synthOb = buildXrayOutboundObject(
+      probeTargetExit,
+      `__precheck_${probeTargetExit.id}__`,
+      options.encKeyring,
+    );
+    for (const nodeRow of nodeRows) {
+      const auth = __trafficInternal.decryptNodeAuth(
+        nodeRow as never,
+        options.encKeyring,
+      );
+      let resList;
+      try {
+        resList = await testOutbounds(auth, {
+          outbounds: [synthOb],
+          mode: "http",
+        });
+      } catch {
+        throw new TrafficControlDomainError(502, "exit_preprobe_unavailable");
+      }
+      const r0 = resList[0];
+      if (resList.length !== 1 || !r0 || r0.tag !== synthOb.tag ||
+          r0.mode !== "http") {
+        throw new TrafficControlDomainError(502, "exit_preprobe_unavailable");
+      }
+      probeResults.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        success: r0.success,
+        delayMs: r0.delayMs,
+        error: r0.error,
+      });
+      if (!r0.success || (r0.httpStatus !== undefined && r0.httpStatus !== 204)) {
+        throw new TrafficControlDomainError(
+          502,
+          "exit_preprobe_failed",
+          `中转机 ${nodeRow.code} 的出口预检未通过，未创建客户线路`,
+        );
+      }
+      healthUpdates.push({ exitId: probeTargetExit.id, nodeCode: nodeRow.code, delay: r0.delayMs });
+    }
+    }
+    options.database.transaction(() => {
+      for (const update of healthUpdates) options.database
+        .prepare(
+          `UPDATE residential_exits
+           SET health_status = 'ok', consecutive_failures = 0, last_latency_ms = ?,
+               last_probe_node_code = ?, last_probe_mode = 'http', last_probe_error = NULL,
+               last_probed_at = ?
+           WHERE id = ?`,
+        )
+        .run(update.delay, update.nodeCode, nowIso, update.exitId);
+    })();
+  }
+  const preflightStatus = input.skipPreProbe && probeTargets.length > 0
+    ? "skipped" : probeResults.length > 0 ? "verified" : "not_applicable";
+
+  // Step 3: Ensure required exit outbounds are mounted on all target relays
+  const syncedNodesSet = new Set<string>();
+  const queuedIdleNodesSet = new Set<string>();
+
+  for (const exMount of exitsToMount) {
+    const alreadySyncedRows = options.database
+      .prepare(
+        `SELECT DISTINCT node_id FROM residential_exit_node_mounts
+         WHERE exit_id = ? AND sync_status = 'synced' AND desired_action = 'upsert'`,
+      )
+      .all(exMount.id) as Array<{ readonly node_id: number }>;
+    const alreadySyncedSet = new Set(alreadySyncedRows.map((r) => r.node_id));
+    const missingNodeIds =
+      input.mode === "mount_only"
+        ? uniqueNodeIds
+        : uniqueNodeIds.filter((nid) => !alreadySyncedSet.has(nid));
+
+    if (missingNodeIds.length > 0) {
+      const syncRes = await syncResidentialExitToNodes(
+        {
+          database: options.database,
+          encKeyring: options.encKeyring,
+          xuiClient: options.xuiClient,
+          allowLocalLoopback: allowLoopback,
+          now: options.now,
+        },
+        exMount.id,
+        missingNodeIds,
+        adminUserId,
+        { allowWgCarrierSync: true },
+      );
+      for (const c of syncRes.syncedNodes) syncedNodesSet.add(c);
+      for (const c of syncRes.queuedIdleNodes) queuedIdleNodesSet.add(c);
+    }
+  }
+
+  if (input.mode === "mount_only") {
+    return {
+      mode: input.mode,
+      preset: input.preset,
+      account: null,
+      subPath: null,
+      subscriptionUrl: null,
+      clashSubscriptionUrl: null,
+      createdLegs: [],
+      probeResults,
+      preflightStatus,
+      deliveryStatus: "mount_only",
+      syncedNodes: Array.from(syncedNodesSet),
+      queuedIdleNodes: Array.from(queuedIdleNodesSet),
+      residentialPool: listResidentialExitPool(options.database, options.now),
+    };
+  }
+
+  if (queuedIdleNodesSet.size > 0) {
+    throw new TrafficControlDomainError(
+      409,
+      "relay_streaming_cannot_mount_new_outbound",
+      `中转机 ${Array.from(queuedIdleNodesSet).join(", ")} 当前有主播正在直播保护中，新家宽出站已排入下播待同步队列；请先改选该中转机上已挂载的家宽，或改选其他空闲中转机立即开号`,
+    );
+  }
+
+  // Step 4: Smart encrypted inbound selection on each selected relay
+  const exitCountryTag =
+    primaryExitRow?.geo_country_code?.trim().toUpperCase() ??
+    detectRegionTag(primaryExitRow?.region) ??
+    detectRegionTag(primaryExitRow?.label);
+
+  const chosenInboundByNodeId = new Map<
+    number,
+    { readonly id: number; readonly port: number }
+  >();
+
+  for (const nodeRow of nodeRows) {
+    const auth = __trafficInternal.decryptNodeAuth(
+      nodeRow as never,
+      options.encKeyring,
+    );
+    const inbounds = await options.xuiClient.listInbounds(auth);
+    const explicitId = input.inboundIdByNodeId?.[String(nodeRow.id)];
+    if (typeof explicitId === "number" && Number.isSafeInteger(explicitId)) {
+      const found = inbounds.find((i) => i.id === explicitId && i.enabled);
+      if (!found) {
+        throw new TrafficControlDomainError(
+          404,
+          "inbound_not_found_or_disabled",
+          `节点 ${nodeRow.code} 上未找到指定入站 (ID=${explicitId})`,
+        );
+      }
+      if ((found.security ?? "none") === "none") {
+        throw new TrafficControlDomainError(
+          409,
+          "unencrypted_inbound_rejected",
+          `安全拦截：节点 ${nodeRow.code}:${found.port} 未开启 Reality/TLS 加密，禁止用于客户过墙入站`,
+        );
+      }
+      chosenInboundByNodeId.set(nodeRow.id, { id: found.id, port: found.port });
+      continue;
+    }
+
+    const encryptedCandidates = inbounds.filter(
+      (inb) =>
+        inb.enabled &&
+        !isProtectedProbeIdentifier({
+          inboundPort: inb.port,
+          inboundRemark: inb.remark,
+        }) &&
+        (inb.security === "reality" || inb.security === "tls"),
+    );
+    if (encryptedCandidates.length === 0) {
+      throw new TrafficControlDomainError(
+        409,
+        "no_encrypted_inbound_available",
+        `节点 ${nodeRow.code} 上没有可用的 VLESS+Reality / TLS 加密入站端口`,
+      );
+    }
+
+    encryptedCandidates.sort((a, b) => {
+      const rank = (inb: (typeof encryptedCandidates)[number]): number => {
+        const isVless = inb.protocol.toLowerCase() === "vless";
+        if (isVless && inb.port === 443) return 0;
+        const remarkRegion = detectRegionTag(inb.remark);
+        if (isVless && exitCountryTag && remarkRegion === exitCountryTag) {
+          return 1;
+        }
+        if (isVless && remarkRegion === null) return 2;
+        if (isVless && inb.clients.length === 0) return 3;
+        if (isVless) return 4;
+        return 5;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (a.clients.length !== b.clients.length) {
+        return a.clients.length - b.clients.length;
+      }
+      return a.port - b.port;
+    });
+    const best = encryptedCandidates[0]!;
+    chosenInboundByNodeId.set(nodeRow.id, { id: best.id, port: best.port });
+  }
+
+  // Step 5: Create account (if new_account) & build leg specifications
+  const needsLiveProtection =
+    input.preset === "mobile_live" ||
+    input.preset === "router_wg_live" ||
+    input.preset === "combo_live_and_ai";
+
+  let targetAccountId: number;
+  let baseSlug: string;
+  let customerDisplayName: string;
+
+  if (input.mode === "new_account") {
+    customerDisplayName = (input.displayName ?? "").trim();
+    const rawKey = (input.accountKey ?? "").trim();
+    if (rawKey.length > 0) {
+      baseSlug = buildAsciiSlug(rawKey, "cust");
+    } else {
+      const regionHint = (exitCountryTag ?? "line").toLowerCase();
+      let candidateKey = buildAsciiSlug(
+        customerDisplayName,
+        `cust-${regionHint}`,
+      );
+      const exists = options.database
+        .prepare("SELECT id FROM traffic_accounts WHERE account_key = ?")
+        .all(candidateKey)[0];
+      if (exists) {
+        candidateKey = `${candidateKey.slice(0, 20)}-${randomBytes(2).toString("hex")}`;
+      }
+      baseSlug = candidateKey;
+    }
+
+    const createdAcct = await createManagedTrafficAccount(
+      options,
+      {
+        accountKey: rawKey.length > 0 ? rawKey : baseSlug,
+        displayName: customerDisplayName,
+        monthlyQuotaBytes:
+          typeof input.monthlyQuotaBytes === "number" &&
+          Number.isSafeInteger(input.monthlyQuotaBytes) &&
+          input.monthlyQuotaBytes >= 0
+            ? input.monthlyQuotaBytes
+            : 500 * 1024 * 1024 * 1024,
+        cycleDays: input.cycleDays ?? 30,
+        standaloneEndsAt: input.standaloneEndsAt ?? null,
+        serviceId: input.serviceId ?? null,
+        grantId: input.grantId ?? null,
+        isLiveProtected: needsLiveProtection,
+        autoEnforce: input.autoEnforce !== false,
+        note: input.note ?? null,
+      },
+      adminUserId,
+      adminEmail,
+    );
+    targetAccountId = createdAcct.id;
+  } else {
+    targetAccountId = input.accountId!;
+    const row = options.database
+      .prepare(
+        "SELECT account_key, display_name FROM traffic_accounts WHERE id = ?",
+      )
+      .all(targetAccountId)[0] as {
+      readonly account_key: string;
+      readonly display_name: string;
+    };
+    baseSlug = buildAsciiSlug(row.account_key, "cust");
+    customerDisplayName = row.display_name;
+  }
+
+  interface PlannedLeg {
+    readonly nodeId: number;
+    readonly nodeCode: string;
+    readonly inboundId: number;
+    readonly role: TrafficBindingRole;
+    readonly terminalProfile: TrafficTerminalProfile;
+    readonly targetExitKey: string | null;
+    readonly excludeFromSub: boolean;
+    readonly emailPrefix: string;
+    readonly commentSuffix: string;
+  }
+
+  const plannedLegs: PlannedLeg[] = [];
+  for (const nodeRow of nodeRows) {
+    const chosenInb = chosenInboundByNodeId.get(nodeRow.id)!;
+    const isDirect = input.exitSource === "direct_node";
+
+    if (input.preset === "daily_ai") {
+      plannedLegs.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        inboundId: chosenInb.id,
+        role: "app",
+        terminalProfile: "socks_app",
+        targetExitKey: isDirect ? null : (primaryExitRow?.exit_key ?? null),
+        excludeFromSub: false,
+        emailPrefix: "app",
+        commentSuffix: "日常养号/AI",
+      });
+    } else if (input.preset === "mobile_live") {
+      const liveExit = siblingWgUserExit ?? primaryExitRow;
+      plannedLegs.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        inboundId: chosenInb.id,
+        role: "live",
+        terminalProfile: "wireguard_full",
+        targetExitKey: isDirect ? null : (liveExit?.exit_key ?? null),
+        excludeFromSub: false,
+        emailPrefix: "live",
+        commentSuffix: "手机单线直播",
+      });
+    } else if (input.preset === "router_wg_live") {
+      plannedLegs.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        inboundId: chosenInb.id,
+        role: "live",
+        terminalProfile: "wg_carrier",
+        targetExitKey: siblingWgCarrierExit!.exit_key,
+        excludeFromSub: true,
+        emailPrefix: "live",
+        commentSuffix: "软路由WG专网直播",
+      });
+    } else if (input.preset === "backup_line") {
+      plannedLegs.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        inboundId: chosenInb.id,
+        role: "backup",
+        terminalProfile: "socks_app",
+        targetExitKey: isDirect ? null : (primaryExitRow?.exit_key ?? null),
+        excludeFromSub: false,
+        emailPrefix: "bak",
+        commentSuffix: "应急备胎线",
+      });
+    } else if (input.preset === "combo_live_and_ai") {
+      const useRouterWg = !isDirect && siblingWgCarrierExit !== null;
+      const liveExit = useRouterWg
+        ? siblingWgCarrierExit
+        : (siblingWgUserExit ?? primaryExitRow);
+      plannedLegs.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        inboundId: chosenInb.id,
+        role: "live",
+        terminalProfile: useRouterWg ? "wg_carrier" : "wireguard_full",
+        targetExitKey: isDirect ? null : (liveExit?.exit_key ?? null),
+        excludeFromSub: useRouterWg,
+        emailPrefix: "live",
+        commentSuffix: useRouterWg ? "软路由WG直播" : "手机单线直播",
+      });
+      plannedLegs.push({
+        nodeId: nodeRow.id,
+        nodeCode: nodeRow.code,
+        inboundId: chosenInb.id,
+        role: "app",
+        terminalProfile: "socks_app",
+        targetExitKey: isDirect ? null : (primaryExitRow?.exit_key ?? null),
+        excludeFromSub: false,
+        emailPrefix: "app",
+        commentSuffix: "日常养号/AI",
+      });
+    }
+  }
+
+  const beforeBindingIds = new Set<number>(
+    (
+      options.database
+        .prepare("SELECT id FROM traffic_account_bindings WHERE account_id = ?")
+        .all(targetAccountId) as Array<{ readonly id: number }>
+    ).map((r) => r.id),
+  );
+
+  let latestAccountView: TrafficAccountView | null = null;
+  try {
+    for (const leg of plannedLegs) {
+      let candidateEmail = `${leg.emailPrefix}-${baseSlug}-${leg.nodeCode.toLowerCase()}`
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .slice(0, 52);
+      const emailTaken = options.database
+        .prepare(
+          "SELECT id FROM traffic_account_bindings WHERE node_id = ? AND lower(client_email) = lower(?)",
+        )
+        .all(leg.nodeId, candidateEmail)[0];
+      if (emailTaken) {
+        candidateEmail = `${candidateEmail.slice(0, 46)}-${randomBytes(2).toString("hex")}`;
+      }
+      if (input.exitSource === "direct_node") {
+        const node = nodeRows.find((row) => row.id === leg.nodeId)!;
+        const template = await options.xuiClient.getXrayTemplate?.(
+          __trafficInternal.decryptNodeAuth(node as never, options.encKeyring),
+        );
+        const inbound = chosenInboundByNodeId.get(leg.nodeId)!;
+        if (!template || parseXrayResidentialTopology(template.xraySettingJson)
+          .resolveClient({ inboundPort: inbound.port, clientEmail: candidateEmail })
+          .routeStatus !== "direct_datacenter_leak") {
+          throw new TrafficControlDomainError(409, "direct_route_unverified");
+        }
+      }
+      const exitCommentPart =
+        primaryExitRow !== null ? ` · ${primaryExitRow.label}` : "";
+      const mountedExit = leg.targetExitKey === null ? null : options.database.prepare(
+        `SELECT m.outbound_tag FROM residential_exit_node_mounts m
+         JOIN residential_exits e ON e.id = m.exit_id
+         WHERE m.node_id = ? AND lower(e.exit_key) = lower(?)
+           AND m.sync_status = 'synced' AND m.desired_action = 'upsert'`,
+      ).all(leg.nodeId, leg.targetExitKey) as ReadonlyArray<{ outbound_tag: string }> | null;
+      if (mountedExit !== null && mountedExit.length !== 1) {
+        throw new TrafficControlDomainError(409, "residential_outbound_binding_unverified");
+      }
+      latestAccountView = await addBindingToTrafficAccount(
+        options,
+        targetAccountId,
+        {
+          mode: "create_remote",
+          nodeId: leg.nodeId,
+          inboundId: leg.inboundId,
+          clientEmail: candidateEmail,
+          comment: `${customerDisplayName} (${leg.commentSuffix}${exitCommentPart})`.slice(
+            0,
+            120,
+          ),
+          role: leg.role,
+          terminalProfile: leg.terminalProfile,
+          excludeFromSub: leg.excludeFromSub,
+          ...(leg.targetExitKey !== null
+            ? { targetExitKey: leg.targetExitKey, holdUntilRouteApplied: true,
+                verifiedOutboundTag: mountedExit![0]!.outbound_tag }
+            : { confirmPort443Routing: true }),
+        },
+        adminUserId,
+      );
+    }
+
+  } catch (err) {
+    if (input.mode === "new_account") {
+      const cnt = (
+        options.database
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM traffic_account_bindings WHERE account_id = ?",
+          )
+          .all(targetAccountId)[0] as { cnt: number }
+      ).cnt;
+      if (cnt === 0) {
+        options.database
+          .prepare("DELETE FROM traffic_accounts WHERE id = ?")
+          .run(targetAccountId);
+      }
+    }
+    throw err;
+  }
+
+  let finalAccount =
+    latestAccountView ??
+    listTrafficAccounts(options.database, options.now).find(
+      (a) => a.id === targetAccountId,
+    ) ??
+    null;
+
+  const newBindings = finalAccount?.bindings.filter((b) => !beforeBindingIds.has(b.id)) ?? [];
+  const routesReady = newBindings.length === plannedLegs.length && newBindings.every((b) =>
+    b.routeStatus === (input.exitSource === "direct_node" ? "direct_datacenter_leak" : "routed"));
+  const createdLegs: OneClickProvisionCreatedLegView[] = [];
+  if (finalAccount !== null) {
+    for (const b of finalAccount.bindings) {
+      if (beforeBindingIds.has(b.id)) continue;
+      let shareLinks: readonly string[] = [];
+      if (routesReady && !b.excludeFromSub) {
+        try {
+          shareLinks = (await fetchTrafficBindingShareLinks(options, targetAccountId, b.id)).links;
+        } catch {
+          // A transient link lookup failure must not expose an unverified link.
+        }
+      }
+      createdLegs.push({
+        bindingId: b.id,
+        nodeId: b.nodeId,
+        nodeCode: b.nodeCode,
+        nodeLabel: b.nodeLabel,
+        inboundPort: b.inboundPort,
+        clientEmail: b.clientEmail,
+        role: b.role,
+        routeStatus: b.routeStatus,
+        exitLabel: b.exitLabel,
+        excludeFromSub: b.excludeFromSub,
+        shareLinks,
+      });
+    }
+  }
+
+  const subscriberLegs = createdLegs.filter((leg) => !leg.excludeFromSub);
+  const deliveryReady = routesReady && subscriberLegs.every((leg) => leg.shareLinks.length > 0);
+  const subscriptionReady = deliveryReady && subscriberLegs.length > 0;
+  if (subscriptionReady && input.mode === "new_account" && input.deliverToBuyer?.enabled === true) {
+    const { deliverTrafficAccountToBuyer } = await import("./traffic-service.js");
+    finalAccount = await deliverTrafficAccountToBuyer(options, targetAccountId, input.deliverToBuyer, {
+      adminUserId,
+      adminEmail,
+    });
+  }
+  const tokenInfo = subscriptionReady ? ensureOrRotateTrafficAccountSubToken(
+    options.database, options.encKeyring, targetAccountId, false, adminUserId,
+    options.now, input.publicWebOrigin ?? options.publicWebOrigin,
+  ) : null;
+  const origin = (input.publicWebOrigin ?? options.publicWebOrigin ?? "").trim().replace(/\/+$/, "");
+  const subscriptionUrl = tokenInfo === null ? null : `${origin}${tokenInfo.subPath}`;
+  const clashSubscriptionUrl = subscriptionUrl === null ? null : `${subscriptionUrl}?format=clash`;
+
+  return {
+    mode: input.mode,
+    preset: input.preset,
+    account: finalAccount,
+    subPath: tokenInfo?.subPath ?? null,
+    subscriptionUrl,
+    clashSubscriptionUrl,
+    createdLegs: deliveryReady ? createdLegs : createdLegs.map((leg) => ({ ...leg, shareLinks: [] })),
+    probeResults,
+    preflightStatus,
+    deliveryStatus: deliveryReady ? "ready" : "pending",
+    syncedNodes: Array.from(syncedNodesSet),
+    queuedIdleNodes: Array.from(queuedIdleNodesSet),
+    residentialPool: listResidentialExitPool(options.database, options.now),
+  };
 }
