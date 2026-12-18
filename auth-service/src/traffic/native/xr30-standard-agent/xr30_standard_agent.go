@@ -1431,7 +1431,8 @@ func verifyWlanEnabledReadback(root, stateDir string, allowlist uciAllowlist) bo
 		if allowlist == nil && (sec.Options["nsp_managed"] != "1" || !strings.HasPrefix(sec.Options["nsp_owner_scope"], "nsp52-")) {
 			continue
 		}
-		if sec.Options["encryption"] != "psk2" || sec.Options["disabled"] != "0" || len(sec.Options["key"]) < 8 {
+		enc := sec.Options["encryption"]
+		if (enc != "psk2" && enc != "psk2+ccmp") || sec.Options["disabled"] != "0" || len(sec.Options["key"]) < 8 {
 			continue
 		}
 		if sec.Name == "nsp_live_5g" && sec.Options["network"] == "lan_live" {
@@ -1486,6 +1487,50 @@ func verifyPasswall2GlobalSelectionTransition(beforeSec, afterSec uciSection) bo
 	}
 	for k := range afterSec.Options {
 		if _, allowed := passwall2AllowedGlobalKeys[k]; allowed {
+			continue
+		}
+		if _, ok := beforeSec.Options[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyPasswall2GlobalDelayTransition(beforeSec, afterSec uciSection) bool {
+	if beforeSec.Anonymous != afterSec.Anonymous || beforeSec.Type != "global_delay" || afterSec.Type != "global_delay" || beforeSec.Name != afterSec.Name {
+		return false
+	}
+	if len(beforeSec.Lists) != len(afterSec.Lists) {
+		return false
+	}
+	for k, bvals := range beforeSec.Lists {
+		avals, ok := afterSec.Lists[k]
+		if !ok || len(bvals) != len(avals) {
+			return false
+		}
+		for i := range bvals {
+			if bvals[i] != avals[i] {
+				return false
+			}
+		}
+	}
+	for k, bv := range beforeSec.Options {
+		if k == "start_delay" {
+			av, ok := afterSec.Options[k]
+			if !ok || (av != bv && av != "10") {
+				return false
+			}
+			continue
+		}
+		if av, ok := afterSec.Options[k]; !ok || av != bv {
+			return false
+		}
+	}
+	for k, av := range afterSec.Options {
+		if k == "start_delay" {
+			if av != "10" && av != beforeSec.Options[k] {
+				return false
+			}
 			continue
 		}
 		if _, ok := beforeSec.Options[k]; !ok {
@@ -2063,10 +2108,18 @@ func verifyScopedUciConfigsWithPasswall2(root string, before map[string]uciPacka
 			return fmt.Errorf("protected_uci_nonowned_mutated:%s", pkg)
 		}
 		seenPasswall2Global := false
+		seenPasswall2Delay := false
 		for i := range nonOwnedBefore {
 			if pkg == "passwall2" && allowPasswall2GlobalSelection && !seenPasswall2Global && nonOwnedBefore[i].Type == "global" {
 				seenPasswall2Global = true
 				if !verifyPasswall2GlobalSelectionTransition(nonOwnedBefore[i], nonOwnedAfter[i]) {
+					return fmt.Errorf("protected_uci_nonowned_mutated:%s", pkg)
+				}
+				continue
+			}
+			if pkg == "passwall2" && allowPasswall2GlobalSelection && !seenPasswall2Delay && nonOwnedBefore[i].Type == "global_delay" {
+				seenPasswall2Delay = true
+				if !verifyPasswall2GlobalDelayTransition(nonOwnedBefore[i], nonOwnedAfter[i]) {
 					return fmt.Errorf("protected_uci_nonowned_mutated:%s", pkg)
 				}
 				continue
@@ -4228,13 +4281,52 @@ func runSyncApply(cfg agentConfig) (map[string]any, error) {
 	// Clear journal ONLY after pre-commit verification, durable writes, and both ACKs succeeded!
 	_ = os.Remove(journalPath)
 
-	// Start PassWall2 strictly AFTER pre-commit UCI barrier & durable ACKs on live OpenWrt
+	// Activate owned live OpenWrt firewall/DHCP/Wi-Fi/cron/PassWall2 strictly AFTER pre-commit UCI barrier & durable ACKs
 	// (Kwrt's passwall2 init hooks dhcp.@dnsmasq[0], which must not run before UCI barrier!).
-	if liveOpenWrtRoot && cfg.ExecuteOwned && passwall2ReadbackActive {
-		if _, err := os.Stat("/etc/init.d/passwall2"); err == nil {
-			ctxPw, cancelPw := context.WithTimeout(context.Background(), 20*time.Second)
-			_ = exec.CommandContext(ctxPw, "/etc/init.d/passwall2", "start").Run()
-			cancelPw()
+	if liveOpenWrtRoot && cfg.ExecuteOwned {
+		if hasSec52 {
+			if _, err := os.Stat("/etc/init.d/firewall"); err == nil {
+				ctxFw, cancelFw := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = exec.CommandContext(ctxFw, "/etc/init.d/firewall", "reload").Run()
+				cancelFw()
+			}
+			if _, err := os.Stat("/etc/init.d/dnsmasq"); err == nil {
+				ctxDns, cancelDns := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = exec.CommandContext(ctxDns, "/etc/init.d/dnsmasq", "reload").Run()
+				cancelDns()
+			}
+		}
+		if wlanReadbackEnabled {
+			if wifiBin, err := exec.LookPath("wifi"); err == nil {
+				ctxWifi, cancelWifi := context.WithTimeout(context.Background(), 20*time.Second)
+				_ = exec.CommandContext(ctxWifi, wifiBin, "reload").Run()
+				cancelWifi()
+			}
+		}
+		if seenTargets["/usr/bin/live-oom-protect.sh"] {
+			_ = os.MkdirAll("/etc/crontabs", 0o755)
+			cronLine := "* * * * * /usr/bin/live-oom-protect.sh >/dev/null 2>&1"
+			existingCron, _ := os.ReadFile("/etc/crontabs/root")
+			if !strings.Contains(string(existingCron), "/usr/bin/live-oom-protect.sh") {
+				newCron := strings.TrimRight(string(existingCron), "\n")
+				if newCron != "" {
+					newCron += "\n"
+				}
+				newCron += cronLine + "\n"
+				_ = os.WriteFile("/etc/crontabs/root", []byte(newCron), 0o600)
+				if _, err := os.Stat("/etc/init.d/cron"); err == nil {
+					ctxCr, cancelCr := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = exec.CommandContext(ctxCr, "/etc/init.d/cron", "reload").Run()
+					cancelCr()
+				}
+			}
+		}
+		if passwall2ReadbackActive {
+			if _, err := os.Stat("/etc/init.d/passwall2"); err == nil {
+				ctxPw, cancelPw := context.WithTimeout(context.Background(), 20*time.Second)
+				_ = exec.CommandContext(ctxPw, "/etc/init.d/passwall2", "start").Run()
+				cancelPw()
+			}
 		}
 	}
 

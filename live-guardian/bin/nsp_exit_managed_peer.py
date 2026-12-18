@@ -47,6 +47,38 @@ def is_valid_wg_pubkey(raw: str) -> bool:
         return False
 
 
+def save_persisted_peers_0600(peers_file: str, peers: dict[str, set[str]]) -> None:
+    if not peers_file:
+        return
+    doc = {"peers": [{"publicKey": pk, "allowedIps": sorted(ips)} for pk, ips in sorted(peers.items()) if ips]}
+    tmp = f"{peers_file}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, peers_file)
+    os.chmod(peers_file, 0o600)
+
+
+def restore_persisted_peers(iface: str, peers_file: str, approved_client_ips: set[str]) -> None:
+    if not peers_file or not os.path.isfile(peers_file):
+        return
+    try:
+        doc = read_0600_json(peers_file)
+        cur = wg_dump_peers(iface)
+        for item in doc.get("peers") or []:
+            pk = str(item.get("publicKey") or "").strip()
+            aips = [str(x).strip() for x in (item.get("allowedIps") or []) if str(x).strip() in approved_client_ips]
+            if is_valid_wg_pubkey(pk) and len(aips) == 1:
+                if pk not in cur or aips[0] not in cur[pk]:
+                    subprocess.run(["wg", "set", iface, "peer", pk, "allowed-ips", aips[0]], capture_output=True, text=True, timeout=5)
+    except Exception:
+        pass
+
+
 def ensure_wg_dns_vip(iface: str, dns_vip: str = "10.99.255.53") -> None:
     if not dns_vip:
         return
@@ -77,7 +109,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(cfg: dict):
+def make_handler(cfg: dict, peers_file: str = ""):
     token = str(cfg["apiToken"]).strip()
     iface = str(cfg["wgInterface"]).strip()
     host_id = int(cfg["hostId"])
@@ -169,6 +201,7 @@ def make_handler(cfg: dict):
                             return
                         peers_after = wg_dump_peers(iface)
                         present = pubkey in peers_after and want_ip32 in peers_after[pubkey]
+                        save_persisted_peers_0600(peers_file, peers_after)
                     else:  # remove
                         if pubkey in peers:
                             pr = subprocess.run(
@@ -180,6 +213,7 @@ def make_handler(cfg: dict):
                                 return
                         peers_after = wg_dump_peers(iface)
                         present = pubkey in peers_after
+                        save_persisted_peers_0600(peers_file, peers_after)
                 except Exception as exc:
                     self._send(500, {"success": False, "msg": str(exc)[:100]})
                     return
@@ -205,9 +239,16 @@ def main() -> int:
     ap.add_argument("--config", required=True, help="0600 JSON config file")
     args = ap.parse_args()
     cfg = read_0600_json(args.config)
-    ensure_wg_dns_vip(str(cfg["wgInterface"]).strip(), str(cfg.get("liveDnsVip", "10.99.255.53")).strip())
+    iface = str(cfg["wgInterface"]).strip()
+    peers_file = str(cfg.get("persistedPeersFile") or os.path.join(os.path.dirname(os.path.abspath(args.config)), "persisted_peers.json"))
+    approved_client_ips = {f"{str(s['clientAddress']).split('/')[0]}/32" for s in cfg.get("approvedSlots") or []}
+    ensure_wg_dns_vip(iface, str(cfg.get("liveDnsVip", "10.99.255.53")).strip())
+    restore_persisted_peers(iface, peers_file, approved_client_ips)
+    cur_peers = wg_dump_peers(iface)
+    if cur_peers:
+        save_persisted_peers_0600(peers_file, cur_peers)
     port = int(cfg.get("listenPort", 18451))
-    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg))
+    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg, peers_file))
     sys.stdout.write(json.dumps({"status": "listening", "bind": f"127.0.0.1:{port}", "wgInterface": cfg["wgInterface"]}) + "\n")
     sys.stdout.flush()
     try:

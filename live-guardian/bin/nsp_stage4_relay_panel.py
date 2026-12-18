@@ -94,6 +94,13 @@ class IsolatedRelayController:
         if self.clients:
             with self.lock:
                 self._sync_db_locked()
+                if self.allow_open_local:
+                    for c in self.clients.values():
+                        if c.get("lanePhase") == "open":
+                            try:
+                                self._xray_add_user(c)
+                            except Exception:
+                                pass
         self._start_watchdog()
 
     def _load_state(self):
@@ -310,6 +317,11 @@ class IsolatedRelayController:
                                 c["preparedMillis"] = int(time.time() * 1000)
                                 changed = True
                         elif c["lanePhase"] == "open" and (tick % 10 == 1):
+                            if self.allow_open_local:
+                                try:
+                                    self._xray_add_user(c)
+                                except Exception:
+                                    pass
                             prev_u, prev_d = c["rawUp"], c["rawDown"]
                             self._refresh_client_stats_locked(c)
                             if (c["rawUp"], c["rawDown"]) != (prev_u, prev_d):
