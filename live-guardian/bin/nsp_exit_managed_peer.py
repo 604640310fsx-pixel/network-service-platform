@@ -47,6 +47,15 @@ def is_valid_wg_pubkey(raw: str) -> bool:
         return False
 
 
+def ensure_wg_dns_vip(iface: str, dns_vip: str = "10.99.255.53") -> None:
+    if not dns_vip:
+        return
+    want = f"{dns_vip.split('/')[0]}/32"
+    pr = subprocess.run(["ip", "-4", "addr", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+    if pr.returncode == 0 and want not in pr.stdout:
+        subprocess.run(["ip", "addr", "add", want, "dev", iface], capture_output=True, text=True, timeout=5)
+
+
 def wg_dump_peers(iface: str) -> dict[str, set[str]]:
     """Returns {pubkey: set_of_allowed_ips} from real `wg show <iface> dump`."""
     pr = subprocess.run(["wg", "show", iface, "dump"], capture_output=True, text=True, timeout=5)
@@ -196,6 +205,7 @@ def main() -> int:
     ap.add_argument("--config", required=True, help="0600 JSON config file")
     args = ap.parse_args()
     cfg = read_0600_json(args.config)
+    ensure_wg_dns_vip(str(cfg["wgInterface"]).strip(), str(cfg.get("liveDnsVip", "10.99.255.53")).strip())
     port = int(cfg.get("listenPort", 18451))
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg))
     sys.stdout.write(json.dumps({"status": "listening", "bind": f"127.0.0.1:{port}", "wgInterface": cfg["wgInterface"]}) + "\n")

@@ -295,7 +295,11 @@ test("Section 5.1 WG peers/priorities/blackhole, 5.2 dual SSID separate networks
   // 2) Verify §5.2 separate radio1 SSID networks (lan_live vs existing lan), disabled when PSK absent (never open), live_wg zone + anti-leak rules + IPv6 disabled on dhcp.lan_live only!
   const wlanScript = full.files.find((f) => f.relativePath === "master-supplement/5.2-live-wlan/reconcile-br-live.sh")!;
   assert.ok(wlanScript.content.includes("network.nsp_br_live.name='br-live'"));
+  assert.ok(wlanScript.content.includes("network.nsp_br_live.bridge_empty='1'"));
+  assert.ok(wlanScript.content.includes("network.nsp_br_live.ipv6='0'"));
   assert.ok(wlanScript.content.includes("network.lan_live.device='br-live'"));
+  assert.ok(wlanScript.content.includes("network.lan_live.ipv6='0'"));
+  assert.ok(wlanScript.content.includes("network.lan_live.delegate='0'"));
   assert.ok(wlanScript.content.includes("wireless.nsp_live_5g.device='radio1'"));
   assert.ok(wlanScript.content.includes("wireless.nsp_live_5g.network='lan_live'"));
   assert.ok(wlanScript.content.includes("wireless.nsp_daily_5g.device='radio1'"));
@@ -326,7 +330,17 @@ test("Section 5.1 WG peers/priorities/blackhole, 5.2 dual SSID separate networks
   assert.ok(wlanScript.content.includes("firewall.nsp_fwd_live_to_wg.dest='live_wg'"));
   assert.ok(wlanScript.content.includes("firewall.nsp_rule_live_dhcp67.dest_port='67'"));
   assert.ok(wlanScript.content.includes("firewall.nsp_redirect_live_dns53.dest_ip='10.199.11.53'"));
+  assert.ok(wlanScript.content.includes("firewall.nsp_redirect_live_dns53.reflection='0'"));
   assert.ok(wlanScript.content.includes("firewall.nsp_redirect_live_dns53.target='DNAT'"));
+
+  const rmemFile = full.files.find((f) => f.relativePath === "master-supplement/5.9-sysctl-oom/99-nsp-live-rmem.conf")!;
+  assert.ok(rmemFile.content.includes("net.core.rmem_max=4194304"));
+  assert.ok(rmemFile.content.includes("net.ipv4.tcp_slow_start_after_idle=0"));
+  const oomFile = full.files.find((f) => f.relativePath === "master-supplement/5.9-sysctl-oom/live-oom-protect.sh")!;
+  assert.ok(oomFile.content.includes('/usr/sbin/tailscaled'));
+  assert.ok(oomFile.content.includes('/usr/sbin/hostapd'));
+  assert.ok(oomFile.content.includes('/tmp/etc/passwall2/bin/xray'));
+  assert.ok(oomFile.content.includes('1048576'));
   assert.ok(wlanScript.content.includes("firewall.nsp_rule_live_reject_dot853.dest_port='853'"));
   assert.ok(wlanScript.content.includes("firewall.nsp_rule_live_reject_ipv6.family='ipv6'"));
   assert.equal(wlanScript.content.includes("set network.lan="), false);

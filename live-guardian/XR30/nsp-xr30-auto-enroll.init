@@ -19,12 +19,23 @@ start_service() {
 	[ -x "$AGENT_BIN" ] || return 0
 	[ -f "$ENROLL_ENV" ] && [ ! -L "$ENROLL_ENV" ] || return 0
 
-	# Shorten Kwrt PassWall2 default 60s boot delay on fresh factory units before sync-apply baselines UCI
+	# Align Kwrt factory baseline before sync-apply snapshots UCI:
+	#   1) Shorten PassWall2 boot delay 60s -> 10s
+	#   2) Enable dnsmasq filter_aaaa=1 + 5 Apple Private Relay local NXDOMAIN rules
 	if uci -q get passwall2.@global_delay[0] >/dev/null 2>&1; then
 		if [ "$(uci -q get passwall2.@global_delay[0].start_delay 2>/dev/null || echo 60)" = "60" ]; then
 			uci set passwall2.@global_delay[0].start_delay='10'
 			uci commit passwall2
 		fi
+	fi
+	if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+		uci set dhcp.@dnsmasq[0].filter_aaaa='1'
+		for ic_dom in /mask.icloud.com/ /mask-h2.icloud.com/ /mask-api.icloud.com/ /mask.apple-dns.net/ /mask-h2.apple-dns.net/; do
+			uci del_list "dhcp.@dnsmasq[0].server=${ic_dom}" 2>/dev/null || true
+			uci add_list "dhcp.@dnsmasq[0].server=${ic_dom}"
+		done
+		uci commit dhcp
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
 	fi
 
 	procd_open_instance
@@ -53,6 +64,14 @@ start_service() {
 				-authorize-alert \
 				-authorize-passwall2 \
 				-authorize-recorder >/var/log/nsp-auto-enroll.log 2>&1; then
+				if [ -x /usr/bin/live-oom-protect.sh ]; then
+					mkdir -p /etc/crontabs
+					touch /etc/crontabs/root
+					if ! grep -Fq "/usr/bin/live-oom-protect.sh" /etc/crontabs/root 2>/dev/null; then
+						echo "* * * * * /usr/bin/live-oom-protect.sh >/dev/null 2>&1" >> /etc/crontabs/root
+						/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+					fi
+				fi
 				logger -t nsp-auto-enroll "auto-enroll completed on attempt ${ATTEMPT}"
 				exit 0
 			fi
