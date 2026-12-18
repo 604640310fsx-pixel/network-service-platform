@@ -6928,7 +6928,7 @@ def pin_master_card_to_group(app_id, app_secret, chat_id, message_id):
         out["pin"] = {"code": r_pin.get("code"), "msg": r_pin.get("msg")}
     except Exception as e:
         out["pin"] = {"error": str(e)}
-    log(f"Pinned master card msg={message_id} in chat={chat_id}: {out}")
+    log(f"Pinned master card msg={message_id} in chat_sha={_chat_sha_tag(chat_id)}: {out}")
     return out
 
 
@@ -7229,7 +7229,8 @@ def setup_group_menu_tree(app_id, app_secret, cid, chat_id, public_base_url, cfg
     return res
 
 
-def deploy_and_pin_master_card(app_id, app_secret, target_cid, chat_id):
+def deploy_and_pin_master_card(app_id, app_secret, target_cid, chat_id, cfg_path=None):
+    eff_cfg_path = cfg_path or CFG_PATH
     ws_dir = os.path.join(VIP_ROOT, target_cid)
     diag = build_deterministic_fallback_reply(ws_dir)
     card = build_vip_report_card_v2(ws_dir, diag, title="📌 TikTok 美区直播专线 · 实时主控台", color="indigo")
@@ -7238,10 +7239,11 @@ def deploy_and_pin_master_card(app_id, app_secret, target_cid, chat_id):
     pin_res = {}
     if new_mid:
         pin_res = pin_master_card_to_group(app_id, app_secret, chat_id, new_mid)
-        full_cfg = load_json(CFG_PATH, {})
-        if target_cid in (full_cfg.get("vip_customers") or {}):
-            full_cfg["vip_customers"][target_cid]["pinned_card_msg_id"] = new_mid
-            save_json_atomic(CFG_PATH, full_cfg)
+        with _GROUP_BIND_LOCK:
+            full_cfg = load_json(eff_cfg_path, {})
+            if target_cid in (full_cfg.get("vip_customers") or {}):
+                full_cfg["vip_customers"][target_cid]["pinned_card_msg_id"] = new_mid
+                save_json_atomic(eff_cfg_path, full_cfg)
     return res, new_mid, pin_res
 
 
@@ -11484,6 +11486,17 @@ def run_post_claim_sync(target_cid, cfg=None, cfg_path=None):
         else:
             vcfg_latest = vcfg
 
+    if (
+        app_id
+        and app_secret
+        and not str(vcfg_latest.get("pinned_card_msg_id") or "").strip()
+        and (not _is_sample_guard(full_cfg) or _sample_allows(full_cfg, vcfg_latest, "allow_feishu_card_push"))
+    ):
+        try:
+            deploy_and_pin_master_card(app_id, app_secret, target_cid, chat_id, cfg_path=eff_cfg_path)
+        except Exception as exc:
+            log(f"WARN: post-claim master card deploy skipped for [{target_cid}]: {type(exc).__name__}")
+
     receipt = _build_and_sign_claim_receipt(_merge_ram_creds(load_json(eff_cfg_path, {})), target_cid, vcfg_latest)
     receipt_path = os.path.join(STATE_DIR, f"group_claim_receipt_{target_cid}.json")
     save_json_atomic(receipt_path, receipt)
@@ -13137,7 +13150,7 @@ async def pinned_dashboard_sync_loop():
         if STOP_FLAG or any_speedtest_running():
             continue
         try:
-            cfg = load_json(CFG_PATH, {})
+            cfg = _merge_ram_creds(load_json(CFG_PATH, {}))
             fapp = cfg.get("feishu_app") or {}
             app_id = (fapp.get("app_id") or "").strip()
             app_secret = (fapp.get("app_secret") or "").strip()

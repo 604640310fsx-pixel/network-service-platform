@@ -55,7 +55,7 @@ export interface Xr30MasterSupplementCliConfig {
       readonly noAppleRelay?: {
         readonly enabled: true;
         readonly approvedDomains: readonly string[];
-        readonly targetNode: "_direct" | "nsp_pw_ha";
+        readonly targetNode: "_direct" | "nsp_pw_ha" | "_blackhole";
       };
       readonly originalSharedLanProfile?: Xr30Passwall2OriginalSharedLanProfileInput;
     };
@@ -578,7 +578,16 @@ export function buildXr30SupplementInputFromDerivedOrder(input: {
       e1ProbeIp: derived.e1ProbeIp,
       e1BackupProbeIp: derived.e1BackupProbeIp,
       e2ProbeIp: derived.e2ProbeIp,
-      ...(workerConfig !== undefined ? { workerConfig } : {}),
+      ...(workerConfig !== undefined
+        ? {
+            workerConfig: {
+              ...workerConfig,
+              ...(workerConfig.dailySsid === undefined && deviceLayout.freshNewDeviceWlan?.dailySsidRef
+                ? { dailySsid: deviceLayout.freshNewDeviceWlan.dailySsidRef }
+                : {}),
+            },
+          }
+        : {}),
     },
     orderBindingCommitment,
   };

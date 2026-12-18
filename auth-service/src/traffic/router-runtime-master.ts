@@ -1281,7 +1281,7 @@ export interface Xr30StandardSampleDeviceLayoutConfig {
     readonly noAppleRelay?: {
       readonly enabled: true;
       readonly approvedDomains: readonly string[];
-      readonly targetNode: "_direct" | "nsp_pw_ha";
+      readonly targetNode: "_direct" | "nsp_pw_ha" | "_blackhole";
     };
     readonly originalSharedLanProfile?: Xr30Passwall2OriginalSharedLanProfileInput;
   };

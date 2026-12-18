@@ -300,8 +300,8 @@ test("Section 5.1 WG peers/priorities/blackhole, 5.2 dual SSID separate networks
   assert.ok(wlanScript.content.includes("wireless.nsp_live_5g.network='lan_live'"));
   assert.ok(wlanScript.content.includes("wireless.nsp_daily_5g.device='radio1'"));
   assert.ok(wlanScript.content.includes("wireless.nsp_daily_5g.network='lan'"));
-  assert.ok(wlanScript.content.includes("wireless.nsp_live_5g.encryption='psk2'"));
-  assert.ok(wlanScript.content.includes("wireless.nsp_daily_5g.encryption='psk2'"));
+  assert.ok(wlanScript.content.includes("wireless.nsp_live_5g.encryption='psk2+ccmp'"));
+  assert.ok(wlanScript.content.includes("wireless.nsp_daily_5g.encryption='psk2+ccmp'"));
   assert.equal(wlanScript.content.includes("encryption='none'"), false);
   assert.ok(wlanScript.content.includes("dhcp.lan_live.start='100'"));
   assert.ok(wlanScript.content.includes("dhcp.lan_live.limit='50'"));
@@ -455,6 +455,33 @@ test("Section 5.1 WG peers/priorities/blackhole, 5.2 dual SSID separate networks
     extractScope(repeat58.files.find((f) => f.relativePath === "master-supplement/5.8-passwall2/reconcile-passwall2-daily.sh")!.content),
     extractScope(pwScript.content),
   );
+  const blackhole58 = composeXr30MasterSupplement(
+    master,
+    {
+      section58Passwall2Daily: {
+        enabled: true,
+        dailyLines: peersPublic.dailyLines,
+        r1Reality: VALID_ORDER_BINDINGS.r1Reality,
+        r2Reality: VALID_ORDER_BINDINGS.r2Reality,
+        liveSubnetCidr: "192.168.50.0/24",
+        approvedProbeUrl: "https://www.gstatic.com/generate_204",
+        noAppleRelay: {
+          enabled: true,
+          targetNode: "_blackhole",
+          approvedDomains: [
+            "domain:mask.icloud.com",
+            "domain:mask-h2.icloud.com",
+            "domain:mask-api.icloud.com",
+            "domain:doh.dns.apple.com",
+          ],
+        },
+      },
+    },
+    now,
+  );
+  const bhPw = blackhole58.files.find((f) => f.relativePath === "master-supplement/5.8-passwall2/reconcile-passwall2-daily.sh")!;
+  assert.ok(bhPw.content.includes("passwall2.nsp_pw_shunt.nsp_shunt_no_apple_relay='_blackhole'"));
+  assert.ok(bhPw.content.includes("domain:mask.icloud.com"));
 
   // 4) Verify standalone local-only §5.10 live-rec-report artifact is materialized with exact provenance and flow suppression!
   const reportFile = full.files.find((f) => f.relativePath === "master-supplement/5.10-observability/live-rec-report")!;

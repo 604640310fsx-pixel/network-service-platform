@@ -258,7 +258,7 @@ export interface Xr30SupplementSection58Passwall2DailyInput {
   readonly noAppleRelay?: {
     readonly enabled: true;
     readonly approvedDomains: readonly string[];
-    readonly targetNode: "_direct" | "nsp_pw_ha";
+    readonly targetNode: "_direct" | "nsp_pw_ha" | "_blackhole";
   };
   /** Optional opt-in XR30 original shared-LAN profile (split interface + list-CIDR live bypass ACLs, dedicated Private/TS direct shunt rule, geoview=0, and separate manager-gated enable/rollback helper). */
   readonly originalSharedLanProfile?: Xr30Passwall2OriginalSharedLanProfileInput;
@@ -1056,7 +1056,7 @@ function renderSection52LiveWlanScript(input: Xr30SupplementSection52Input): str
     "        reconcile_uci set wireless.nsp_live_5g.mode='ap'",
     "        reconcile_uci set wireless.nsp_live_5g.network='lan_live'",
     `        reconcile_uci set wireless.nsp_live_5g.ssid='${liveSsidRef}'`,
-    "        reconcile_uci set wireless.nsp_live_5g.encryption='psk2'",
+    "        reconcile_uci set wireless.nsp_live_5g.encryption='psk2+ccmp'",
     "        reconcile_uci set wireless.nsp_live_5g.disabled=\"$LIVE_SSID_DISABLED\"",
     "        if [ -n \"$LIVE_PSK\" ]; then reconcile_uci set \"wireless.nsp_live_5g.key=$LIVE_PSK\"; fi",
     "        reconcile_uci set wireless.nsp_daily_5g=wifi-iface",
@@ -1066,7 +1066,7 @@ function renderSection52LiveWlanScript(input: Xr30SupplementSection52Input): str
     "        reconcile_uci set wireless.nsp_daily_5g.mode='ap'",
     "        reconcile_uci set wireless.nsp_daily_5g.network='lan'",
     `        reconcile_uci set wireless.nsp_daily_5g.ssid='${dailySsidRef}'`,
-    "        reconcile_uci set wireless.nsp_daily_5g.encryption='psk2'",
+    "        reconcile_uci set wireless.nsp_daily_5g.encryption='psk2+ccmp'",
     "        reconcile_uci set wireless.nsp_daily_5g.disabled=\"$DAILY_SSID_DISABLED\"",
     "        if [ -n \"$DAILY_PSK\" ]; then reconcile_uci set \"wireless.nsp_daily_5g.key=$DAILY_PSK\"; fi",
     "",
@@ -1568,13 +1568,15 @@ function renderSection58Passwall2Daily(input: Xr30SupplementSection58Passwall2Da
   }
 
   let noAppleDomains: string[] | null = null;
-  let noAppleTarget: "_direct" | "nsp_pw_ha" | null = null;
+  let noAppleTarget: "_direct" | "nsp_pw_ha" | "_blackhole" | null = null;
   if (input.noAppleRelay?.enabled) {
     if (
       !Array.isArray(input.noAppleRelay.approvedDomains) ||
       input.noAppleRelay.approvedDomains.length === 0 ||
       input.noAppleRelay.approvedDomains.length > 32 ||
-      (input.noAppleRelay.targetNode !== "_direct" && input.noAppleRelay.targetNode !== "nsp_pw_ha")
+      (input.noAppleRelay.targetNode !== "_direct" &&
+        input.noAppleRelay.targetNode !== "nsp_pw_ha" &&
+        input.noAppleRelay.targetNode !== "_blackhole")
     ) {
       reject("router_supplement_58_invalid", 400);
     }
@@ -2641,7 +2643,10 @@ export function composeXr30MasterSupplement(
             lan_if: validateSafeInterface(wc.lanIf ?? "br-lan", "router_supplement_worker_config_invalid"),
             mgmt_lan_port: validateSafeInterface(wc.mgmtLanPort ?? "lan1", "router_supplement_worker_config_invalid"),
             daily_wdev: validateSafeInterface(wc.dailyWdev ?? "phy1-ap1", "router_supplement_worker_config_invalid"),
-            daily_ssid: validateSafeTag(wc.dailySsid ?? "DAILY_5G", "router_supplement_worker_config_invalid"),
+            daily_ssid: validateSafeTag(
+              wc.dailySsid ?? input.section52LiveWlan?.dailySsidRef ?? "OpenWrt_5G",
+              "router_supplement_worker_config_invalid",
+            ),
             approved_download_profile: "original_4x50mb_9s",
             approved_max_total_down_kbps: 0,
             approved_max_total_up_kbps: 21000,
