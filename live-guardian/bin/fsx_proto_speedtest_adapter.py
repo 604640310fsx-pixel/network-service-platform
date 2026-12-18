@@ -1061,6 +1061,39 @@ def _nonneg_int_or_none(v):
     return v
 
 
+def _extract_passive_exit_tk_rtt_ms(rows_raw) -> tuple:
+    """
+    Extracts passive US-exit RTT (`p[13]` = `tk_rtt`) from validated 20-column exit-rec rows,
+    matching `collector_and_guard.py` (`win_60` average, fallback to latest valid sample today).
+    Returns `(rtt_ms: float | None, sample_count: int)`. Never invents a default value.
+    """
+    if not isinstance(rows_raw, list) or not rows_raw:
+        return None, 0
+    parsed = []
+    for raw_ln in rows_raw:
+        clean_ln = _validate_passive_20col_row_strict(raw_ln)
+        if not clean_ln:
+            continue
+        p = clean_ln.split()
+        if len(p) != 20 or p[13] == "-":
+            continue
+        try:
+            hms_p = [int(x) for x in p[0].split(":")]
+            sec_v = hms_p[0] * 3600 + hms_p[1] * 60 + hms_p[2]
+            fv = float(p[13])
+        except Exception:
+            continue
+        if math.isfinite(fv) and 0.1 <= fv <= 5000.0:
+            parsed.append((sec_v, fv))
+    if not parsed:
+        return None, 0
+    latest_sec = parsed[-1][0]
+    win_vals = [fv for sec_v, fv in parsed if 0 <= (latest_sec - sec_v) <= 120]
+    if win_vals:
+        return round(sum(win_vals) / len(win_vals), 1), len(win_vals)
+    return round(parsed[-1][1], 1), 1
+
+
 def collect_post_success_six_metrics_supplement(
     cfg: dict,
     auth_meta: dict,
@@ -1072,7 +1105,8 @@ def collect_post_success_six_metrics_supplement(
     Bounded ONE-SHOT post-success reader for R1/R2 own 3+3 traffic & E1/E2 exact TK RTT.
       - Runs ONLY AFTER `completed_doc["status"] == "completed"` and verified worker result exists.
       - NEVER invoked during lease/authorization or before measurement.
-      - Uses existing protected `fnos_outer_idle_probe_config_path`, existing pins, and forced `:` only.
+      - Uses existing protected `fnos_outer_idle_probe_config_path`, existing pins, and forced action
+        (`nsp-xr30-passive-v2` for V2.1 passive-only tenants, `:` for legacy `xr30-fsx`).
       - Returns sanitized `xr30_speedtest_six_metrics_supplement_v1` dict bound to `request_id`, or `None`.
     """
     if (
@@ -1097,14 +1131,24 @@ def collect_post_success_six_metrics_supplement(
     except Exception:
         return None
 
+    probe_action = (
+        PASSIVE_ACTION_V2_LITERAL
+        if outer_cfg.get("passive_action_literal") == PASSIVE_ACTION_V2_LITERAL
+        else ":"
+    )
     t0_wall = time.time()
-    raw_map = _probe_four_parallel(outer_cfg, eph_dir)
+    raw_map = _probe_four_parallel(outer_cfg, eph_dir, remote_action=probe_action)
     t1_wall = time.time()
 
     relays_out = {}
     for rk in ALLOWED_RELAY_ROLES:
         rr = raw_map.get(rk)
-        if not isinstance(rr, dict) or rr.get("ok") is not True or rr.get("kind") != RELAY_REPLY_KIND or rr.get("role") != rk:
+        if (
+            not isinstance(rr, dict)
+            or rr.get("ok") is not True
+            or rr.get("kind") not in (RELAY_REPLY_KIND, RELAY_PASSIVE_REPLY_KIND)
+            or rr.get("role") != rk
+        ):
             continue
         obs_cst = _parse_fresh_obs_cst(rr.get("observed_utc_epoch"), rr.get("observed_at_cst"), t0_wall, t1_wall)
         up_b = _nonneg_int_or_none(rr.get("own_up_bytes"))
@@ -1124,10 +1168,36 @@ def collect_post_success_six_metrics_supplement(
     exits_out = {}
     for ek in ALLOWED_EXIT_ROLES:
         er = raw_map.get(ek)
-        if not isinstance(er, dict) or er.get("ok") is not True or er.get("kind") != EXIT_REPLY_KIND or er.get("role") != ek:
+        if (
+            not isinstance(er, dict)
+            or er.get("ok") is not True
+            or er.get("kind") not in (EXIT_REPLY_KIND, EXIT_PASSIVE_REPLY_KIND)
+            or er.get("role") != ek
+        ):
             continue
         obs_cst = _parse_fresh_obs_cst(er.get("observed_utc_epoch"), er.get("observed_at_cst"), t0_wall, t1_wall)
         if not obs_cst:
+            continue
+        if er.get("kind") == EXIT_PASSIVE_REPLY_KIND:
+            rtt_val, sample_cnt = _extract_passive_exit_tk_rtt_ms(er.get("rows"))
+            exits_out[ek] = {
+                "role": ek,
+                "us_to_tiktok_rtt_ms": rtt_val,
+                "observed_at_cst": obs_cst,
+                "tk_rtt_probe": {
+                    "enabled": True,
+                    "sent": sample_cnt,
+                    "received": sample_cnt if rtt_val is not None else 0,
+                    "rtt_ms": rtt_val,
+                    "status": "ok_passive_observed" if rtt_val is not None else "passive_no_rtt_sample",
+                },
+                "exit_rec_diag": {
+                    "diagnostic_only": True,
+                    "host_metrics_unknown": bool(er.get("host_metrics_unknown", True)),
+                    "packet_loss_pct": "UNKNOWN",
+                    "status": "host_metrics_unknown",
+                },
+            }
             continue
         tk_p = er.get("tk_rtt_probe") if isinstance(er.get("tk_rtt_probe"), dict) else {}
         rtt_raw = er.get("us_to_tiktok_rtt_ms")

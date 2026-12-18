@@ -285,14 +285,19 @@ class IsolatedRelayController:
 
     def _start_watchdog(self):
         def _loop():
+            tick = 0
             while True:
                 time.sleep(1.0)
+                tick += 1
                 with self.lock:
                     now_ms = int(time.time() * 1000)
                     changed = False
                     for c in list(self.clients.values()):
                         if c["lanePhase"] == "trial":
+                            prev_u, prev_d = c["rawUp"], c["rawDown"]
                             self._refresh_client_stats_locked(c)
+                            if (c["rawUp"], c["rawDown"]) != (prev_u, prev_d):
+                                changed = True
                             used = (c["rawUp"] + c["rawDown"]) - c["trialStartBytes"]
                             dl = c.get("trialDeadlineMillis") or 0
                             cap = c.get("trialRawBytes") or 0
@@ -303,6 +308,11 @@ class IsolatedRelayController:
                                     pass
                                 c["lanePhase"] = "prepared"
                                 c["preparedMillis"] = int(time.time() * 1000)
+                                changed = True
+                        elif c["lanePhase"] == "open" and (tick % 10 == 1):
+                            prev_u, prev_d = c["rawUp"], c["rawDown"]
+                            self._refresh_client_stats_locked(c)
+                            if (c["rawUp"], c["rawDown"]) != (prev_u, prev_d):
                                 changed = True
                     if changed:
                         self._sync_db_locked()
