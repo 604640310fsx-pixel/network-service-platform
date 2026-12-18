@@ -920,6 +920,7 @@ function renderSection51WireguardScript(input: Xr30SupplementSection51Input): st
     "        reconcile_uci set network.nsp_rule_live_dns_t100.nsp_managed='1'",
     `        reconcile_uci set network.nsp_rule_live_dns_t100.nsp_owner_scope='${ownerScope}'`,
     "        reconcile_uci set network.nsp_rule_live_dns_t100.priority='95'",
+    `        reconcile_uci set network.nsp_rule_live_dns_t100.in='${liveIf}'`,
     `        reconcile_uci set network.nsp_rule_live_dns_t100.dest='${liveDnsVip}/32'`,
     `        reconcile_uci set network.nsp_rule_live_dns_t100.lookup='${table100}'`,
     "        reconcile_uci set network.nsp_rule_live_src_t100=rule",
