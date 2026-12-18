@@ -1443,6 +1443,10 @@ test("Stage 3 full offline integration: Tenant A happy path + Tenant B failure/r
     assert.equal(workerJsonA.fnos_endpoint, `http://127.0.0.1:${gatewayProc.port}`);
     assert.equal(workerJsonA.approved_download_profile, "original_4x50mb_9s");
     assert.equal(workerJsonA.approved_max_total_down_kbps, 0);
+    assert.equal(workerJsonA.approved_max_total_up_kbps, 21000);
+    assert.equal(workerJsonA.approved_down_bytes_per_stream, 50000000);
+    assert.equal(workerJsonA.approved_up_bytes_per_stream, 4000000);
+    assert.equal(workerJsonA.approved_streams, 2);
     assert.equal(workerJsonA.speedtest_script_path, "/etc/nsp-speedtest/xr30-idle-speedtest.sh");
     assert.equal(workerJsonA.expected_script_sha256, sha256(readFileSync(installedIdleScriptPath)));
     assert.equal(workerJsonA.passive_rec_script_path, "/etc/nsp-speedtest/xr30-live-rec-readonly.sh");
