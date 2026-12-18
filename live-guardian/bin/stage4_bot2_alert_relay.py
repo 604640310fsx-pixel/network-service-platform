@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-Stage 4 Isolated Single-Order Bot #2 Alert Relay (`stage4_bot2_alert_relay.py`)
+fnOS Isolated Multi-Tenant Feishu Alert Relay (`stage4_bot2_alert_relay.py`)
 
 Strict security & isolation guarantees:
-  - Binds EXCLUSIVELY to `127.0.0.1:<port>` on fnOS (NEVER 0.0.0.0, NEVER LAN/Tailscale/public).
-  - Authenticates requests strictly via constant-time comparison against the 0600 local token file
-    `~/.local/xr30-stage4-test/creds/stage4_alert_relay.token` on fixed path `POST /stage4-alert/<token>`.
+  - Binds EXCLUSIVELY to `127.0.0.1:<port>` or fnOS Tailscale IPv4 (`100.64.0.0/10`) (NEVER 0.0.0.0/LAN/public).
+  - Supports multi-tenant routing via:
+      1) Per-tenant path `POST /stage4-alert/<cid>/<token>` (or `POST /alert/<cid>/<token>`), authenticating
+         against `<creds_root>/<cid>/roam_alert.token` (or shared `--token-file`) and verifying caller source IP
+         against `worker_gateway_routes.json` (`routes[cid]["allowed_xr30_ip"]`) when configured.
+      2) Source-IP-mapped path `POST /stage4-alert/<token>`, resolving `<cid>` deterministically from caller
+         Tailscale IPv4 in `--worker-routes-file` (`worker_gateway_routes.json`) when multiple tenants exist,
+         falling back to single-tenant resolution only when `--worker-routes-file` has no match.
   - NEVER allows caller to specify chat_id / receive_id / target / webhook_url (400 fail-closed).
   - NEVER touches `~/.local/xr30-fsx` or legacy groups (`xr30-fsx` / `fsx` explicitly blocklisted).
-  - Requires EXACTLY ONE deployed Stage 4 tenant workspace in `--tenants-root` whose
-    `guardian_config.json` has `group_claim_state == "active_bound"` and verified
+  - Requires target tenant `guardian_config.json` to have `group_claim_state == "active_bound"` and verified
     `sha256(vip_chat_id) == vip_chat_id_sha256`; while unclaimed returns HTTP 409 and sends ZERO messages.
-  - Sends ONLY via Bot #2's own verified OpenAPI credentials (`<creds_root>/<cid>/feishu_app_<sha16>.secret.json`)
+  - Sends ONLY via that tenant's own verified OpenAPI credentials (`<creds_root>/<cid>/feishu_app_<sha16>.secret.json`)
     to official `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id`.
   - Never logs tokens, App Secret, or raw chat IDs.
 """
@@ -25,7 +29,6 @@ import re
 import signal
 import stat
 import sys
-import time
 import urllib.request
 
 CID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
@@ -58,13 +61,59 @@ def _read_regular_0600_utf8(path: str, max_bytes: int = 128 * 1024) -> str:
         os.close(fd)
 
 
-def _resolve_claimed_stage4_target(tenants_root: str, creds_root: str) -> tuple[bool, str, dict | None]:
-    troot = os.path.normpath(os.path.abspath(tenants_root))
-    st_t = os.lstat(troot)
-    if stat.S_ISLNK(st_t.st_mode) or not stat.S_ISDIR(st_t.st_mode) or st_t.st_uid != os.getuid():
-        return False, "tenants_root_untrusted", None
+def _is_strict_tailnet_ipv4(raw_ip: str) -> bool:
+    s = str(raw_ip or "").strip()
+    parts = s.split(".")
+    if len(parts) != 4:
+        return False
+    nums = []
+    for p in parts:
+        if not p.isdigit() or (len(p) > 1 and p.startswith("0")) or len(p) > 3:
+            return False
+        n = int(p)
+        if not (0 <= n <= 255):
+            return False
+        nums.append(n)
+    return nums[0] == 100 and 64 <= nums[1] <= 127
 
-    candidates = []
+
+def _load_worker_route_ip_maps(routes_file: str, allow_loopback_peer: bool = False) -> tuple[dict[str, str], dict[str, list[str]]]:
+    cid_to_ip: dict[str, str] = {}
+    ip_to_cids: dict[str, list[str]] = {}
+    rf = str(routes_file or "").strip()
+    if not rf or not os.path.isfile(rf) or os.path.islink(rf):
+        return cid_to_ip, ip_to_cids
+    try:
+        doc = json.loads(_read_regular_0600_utf8(rf, max_bytes=131072))
+    except Exception:
+        return cid_to_ip, ip_to_cids
+    routes = doc.get("routes") if isinstance(doc, dict) else None
+    if not isinstance(routes, dict):
+        return cid_to_ip, ip_to_cids
+    for cid_key, rspec in sorted(routes.items()):
+        if not isinstance(rspec, dict) or rspec.get("enabled") is not True:
+            continue
+        cid = str(rspec.get("client_id") or cid_key).strip()
+        if cid != cid_key or not CID_RE.fullmatch(cid) or cid in FORBIDDEN_CIDS:
+            continue
+        xr_ip = str(rspec.get("allowed_xr30_ip") or "").strip()
+        if not (_is_strict_tailnet_ipv4(xr_ip) or (allow_loopback_peer and xr_ip == "127.0.0.1")):
+            continue
+        cid_to_ip[cid] = xr_ip
+        ip_to_cids.setdefault(xr_ip, []).append(cid)
+    return cid_to_ip, ip_to_cids
+
+
+def _list_installed_stage4_tenants(tenants_root: str) -> tuple[bool, str, list[tuple[str, str]]]:
+    troot = os.path.normpath(os.path.abspath(tenants_root))
+    try:
+        st_t = os.lstat(troot)
+    except OSError:
+        return False, "tenants_root_untrusted", []
+    if stat.S_ISLNK(st_t.st_mode) or not stat.S_ISDIR(st_t.st_mode) or st_t.st_uid != os.getuid():
+        return False, "tenants_root_untrusted", []
+
+    candidates: list[tuple[str, str]] = []
     for entry in sorted(os.listdir(troot)):
         if not CID_RE.fullmatch(entry) or entry in FORBIDDEN_CIDS:
             continue
@@ -74,13 +123,12 @@ def _resolve_claimed_stage4_target(tenants_root: str, creds_root: str) -> tuple[
         gcfg = os.path.join(cpath, "config", "guardian_config.json")
         if os.path.isfile(gcfg) and not os.path.islink(gcfg):
             candidates.append((entry, gcfg))
+    return True, "ok", candidates
 
-    if len(candidates) == 0:
-        return False, "tenant_not_claimed_yet", None
-    if len(candidates) != 1:
-        return False, "ambiguous_multiple_stage4_tenants", None
 
-    cid, gcfg_path = candidates[0]
+def _validate_claimed_tenant_entry(cid: str, gcfg_path: str, creds_root: str) -> tuple[bool, str, dict | None]:
+    if not CID_RE.fullmatch(cid) or cid in FORBIDDEN_CIDS:
+        return False, "invalid_client_id", None
     try:
         cfg = json.loads(_read_regular_0600_utf8(gcfg_path))
     except Exception:
@@ -128,6 +176,80 @@ def _resolve_claimed_stage4_target(tenants_root: str, creds_root: str) -> tuple[
         "app_id": app_id,
         "app_secret": app_secret,
     }
+
+
+def _resolve_claimed_stage4_target(
+    tenants_root: str,
+    creds_root: str,
+    requested_cid: str = "",
+    peer_ip: str = "",
+    ip_to_cids: dict[str, list[str]] | None = None,
+) -> tuple[bool, str, dict | None]:
+    ok_l, why_l, candidates = _list_installed_stage4_tenants(tenants_root)
+    if not ok_l:
+        return False, why_l, None
+    if len(candidates) == 0:
+        return False, "tenant_not_claimed_yet", None
+
+    cand_map = dict(candidates)
+    req_cid = str(requested_cid or "").strip()
+    if req_cid:
+        if not CID_RE.fullmatch(req_cid) or req_cid in FORBIDDEN_CIDS:
+            return False, "invalid_client_id", None
+        gcfg_path = cand_map.get(req_cid)
+        if not gcfg_path:
+            return False, "tenant_not_found", None
+        return _validate_claimed_tenant_entry(req_cid, gcfg_path, creds_root)
+
+    if ip_to_cids and peer_ip in ip_to_cids:
+        mapped = [c for c in ip_to_cids[peer_ip] if c in cand_map]
+        if len(mapped) == 1:
+            mcid = mapped[0]
+            return _validate_claimed_tenant_entry(mcid, cand_map[mcid], creds_root)
+        if len(mapped) > 1:
+            return False, "ambiguous_peer_ip_multiple_tenants", None
+
+    if len(candidates) != 1:
+        return False, "ambiguous_multiple_stage4_tenants", None
+
+    cid0, gcfg_path0 = candidates[0]
+    return _validate_claimed_tenant_entry(cid0, gcfg_path0, creds_root)
+
+
+def _read_tenant_alert_token(creds_root: str, cid: str) -> str:
+    if not cid or not CID_RE.fullmatch(cid) or cid in FORBIDDEN_CIDS:
+        return ""
+    p = os.path.join(os.path.normpath(os.path.abspath(creds_root)), cid, "roam_alert.token")
+    if not os.path.isfile(p) or os.path.islink(p):
+        return ""
+    try:
+        tok = _read_regular_0600_utf8(p, max_bytes=512).strip()
+        return tok if len(tok) >= 24 else ""
+    except Exception:
+        return ""
+
+
+def _parse_alert_post_path(raw_path: str) -> tuple[bool, str, str]:
+    """
+    Parses:
+      - `/stage4-alert/<token>` -> (True, "", token)
+      - `/stage4-alert/<cid>/<token>` -> (True, cid, token)
+      - `/alert/<cid>/<token>` -> (True, cid, token)
+    """
+    if not raw_path or "?" in raw_path:
+        return False, "", ""
+    for prefix in ("/stage4-alert/", "/alert/"):
+        if raw_path.startswith(prefix):
+            rest = raw_path[len(prefix):]
+            if not rest or rest.startswith("/") or rest.endswith("/"):
+                return False, "", ""
+            parts = rest.split("/")
+            if len(parts) == 1 and prefix == "/stage4-alert/":
+                return True, "", parts[0]
+            if len(parts) == 2 and CID_RE.fullmatch(parts[0]) and parts[0] not in FORBIDDEN_CIDS:
+                return True, parts[0], parts[1]
+            return False, "", ""
+    return False, "", ""
 
 
 def _send_via_bot2_openapi(target: dict, payload: dict) -> tuple[bool, str]:
@@ -183,26 +305,11 @@ def _send_via_bot2_openapi(target: dict, payload: dict) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _is_strict_tailnet_ipv4(raw_ip: str) -> bool:
-    s = str(raw_ip or "").strip()
-    parts = s.split(".")
-    if len(parts) != 4:
-        return False
-    nums = []
-    for p in parts:
-        if not p.isdigit() or (len(p) > 1 and p.startswith("0")) or len(p) > 3:
-            return False
-        n = int(p)
-        if not (0 <= n <= 255):
-            return False
-        nums.append(n)
-    return nums[0] == 100 and 64 <= nums[1] <= 127
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Stage 4 fnOS isolated Bot #2 single-order alert relay (loopback or Tailnet-only)")
+    ap = argparse.ArgumentParser(description="fnOS isolated multi-tenant Feishu alert relay (loopback or Tailnet-only)")
     ap.add_argument("--bind-host", default="127.0.0.1", help="Strict bind IP: 127.0.0.1 or fnOS Tailscale IPv4 (100.64.0.0/10)")
-    ap.add_argument("--allowed-source-ip", default="", help="Required exact XR30 Tailscale IPv4 when binding non-loopback")
+    ap.add_argument("--allowed-source-ip", default="", help="Optional exact XR30 Tailscale IPv4 (supplementing --worker-routes-file)")
+    ap.add_argument("--worker-routes-file", default="", help="Path to 0600 worker_gateway_routes.json for multi-tenant XR30 IP routing")
     ap.add_argument("--port", type=int, default=28473)
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--tenants-root", required=True)
@@ -211,11 +318,15 @@ def main() -> int:
 
     bind_host = str(args.bind_host or "127.0.0.1").strip()
     allowed_src = str(args.allowed_source_ip or "").strip()
+    worker_routes_file = str(args.worker_routes_file or "").strip()
     if bind_host != "127.0.0.1":
         if not _is_strict_tailnet_ipv4(bind_host):
             raise SystemExit("bind_host_must_be_loopback_or_tailscale_ipv4")
-        if not _is_strict_tailnet_ipv4(allowed_src) or allowed_src == bind_host:
-            raise SystemExit("allowed_source_ip_must_be_exact_xr30_tailscale_ipv4")
+        if allowed_src:
+            if not _is_strict_tailnet_ipv4(allowed_src) or allowed_src == bind_host:
+                raise SystemExit("allowed_source_ip_must_be_exact_xr30_tailscale_ipv4")
+        elif not worker_routes_file:
+            raise SystemExit("non_loopback_bind_requires_worker_routes_file_or_allowed_source_ip")
     elif allowed_src and allowed_src != "127.0.0.1":
         raise SystemExit("loopback_bind_allows_only_loopback_source")
 
@@ -231,11 +342,16 @@ def main() -> int:
             # Suppress raw request paths/tokens from logs
             return
 
-        def _peer_allowed(self) -> bool:
+        def _load_routes(self) -> tuple[dict[str, str], dict[str, list[str]]]:
+            return _load_worker_route_ip_maps(worker_routes_file, allow_loopback_peer=(bind_host == "127.0.0.1"))
+
+        def _peer_allowed(self, ip_to_cids: dict[str, list[str]]) -> tuple[bool, str]:
             peer_ip = str(self.client_address[0] or "").strip()
             if bind_host == "127.0.0.1":
-                return peer_ip == "127.0.0.1"
-            return peer_ip == allowed_src or peer_ip == bind_host
+                return peer_ip == "127.0.0.1", peer_ip
+            if peer_ip == bind_host or (allowed_src and peer_ip == allowed_src) or (peer_ip in ip_to_cids):
+                return True, peer_ip
+            return False, peer_ip
 
         def _reply(self, code: int, obj: dict):
             raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -247,27 +363,64 @@ def main() -> int:
             self.wfile.write(raw)
 
         def do_GET(self):
-            if not self._peer_allowed():
+            _, ip_to_cids = self._load_routes()
+            ok_peer, _ = self._peer_allowed(ip_to_cids)
+            if not ok_peer:
                 self._reply(403, {"ok": False, "reason": "peer_ip_forbidden"})
                 return
             if self.path == "/healthz":
-                ok_t, why_t, _ = _resolve_claimed_stage4_target(args.tenants_root, args.creds_root)
-                self._reply(200, {"ok": True, "claimed": ok_t, "state": why_t})
+                ok_l, why_l, candidates = _list_installed_stage4_tenants(args.tenants_root)
+                if not ok_l:
+                    self._reply(200, {"ok": True, "claimed": False, "state": why_l, "tenant_count": 0})
+                    return
+                claimed_cids = []
+                last_why = "tenant_not_claimed_yet"
+                for cid_i, gcfg_i in candidates:
+                    ok_i, why_i, _ = _validate_claimed_tenant_entry(cid_i, gcfg_i, args.creds_root)
+                    if ok_i:
+                        claimed_cids.append(cid_i)
+                    else:
+                        last_why = why_i
+                any_claimed = len(claimed_cids) > 0
+                self._reply(200, {
+                    "ok": True,
+                    "claimed": any_claimed,
+                    "state": "ok" if any_claimed else last_why,
+                    "tenant_count": len(candidates),
+                    "claimed_count": len(claimed_cids),
+                })
                 return
             self._reply(404, {"ok": False, "reason": "not_found"})
 
         def do_POST(self):
-            if not self._peer_allowed():
+            cid_to_ip, ip_to_cids = self._load_routes()
+            ok_peer, peer_ip = self._peer_allowed(ip_to_cids)
+            if not ok_peer:
                 self._reply(403, {"ok": False, "reason": "peer_ip_forbidden"})
                 return
-            prefix = "/stage4-alert/"
-            if not self.path.startswith(prefix) or "?" in self.path:
+            ok_path, req_cid, supplied_tok = _parse_alert_post_path(self.path)
+            if not ok_path:
                 self._reply(404, {"ok": False, "reason": "not_found"})
                 return
-            supplied_tok = self.path[len(prefix):]
-            if not hmac.compare_digest(supplied_tok, expected_token):
+
+            # Enforce per-tenant source IP binding when worker_gateway_routes.json maps req_cid
+            if req_cid and req_cid in cid_to_ip and bind_host != "127.0.0.1" and peer_ip != bind_host:
+                if peer_ip != cid_to_ip[req_cid]:
+                    self._reply(403, {"ok": False, "reason": "tenant_peer_ip_mismatch"})
+                    return
+
+            valid_tokens = [expected_token]
+            eff_tok_cid = req_cid
+            if not eff_tok_cid and peer_ip in ip_to_cids and len(ip_to_cids[peer_ip]) == 1:
+                eff_tok_cid = ip_to_cids[peer_ip][0]
+            if eff_tok_cid:
+                t_tok = _read_tenant_alert_token(args.creds_root, eff_tok_cid)
+                if t_tok:
+                    valid_tokens.append(t_tok)
+            if not any(hmac.compare_digest(supplied_tok, vt) for vt in valid_tokens):
                 self._reply(403, {"ok": False, "reason": "forbidden"})
                 return
+
             try:
                 clen = int(self.headers.get("Content-Length") or "0")
             except ValueError:
@@ -288,7 +441,13 @@ def main() -> int:
                 self._reply(400, {"ok": False, "reason": "target_override_forbidden"})
                 return
 
-            ok_t, why_t, target = _resolve_claimed_stage4_target(args.tenants_root, args.creds_root)
+            ok_t, why_t, target = _resolve_claimed_stage4_target(
+                args.tenants_root,
+                args.creds_root,
+                requested_cid=req_cid,
+                peer_ip=peer_ip,
+                ip_to_cids=ip_to_cids,
+            )
             if not ok_t or not target:
                 self._reply(409, {"ok": False, "reason": why_t})
                 return

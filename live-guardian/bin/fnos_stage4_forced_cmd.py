@@ -616,6 +616,10 @@ def _ensure_tenant_ai_and_daemons(args, cid: str, restart_bot: bool = False, ena
     bot_env = _build_tenant_env(args, cid, tenant_home, tenants_root)
     creds_dir = os.path.join(args.creds_root, cid)
     expected_bot_name = str(fapp.get("expected_bot_name") or "").strip()
+    if os.path.isdir(creds_dir) and not os.path.islink(creds_dir):
+        roam_tok_path = os.path.join(creds_dir, "roam_alert.token")
+        if not os.path.lexists(roam_tok_path):
+            _write_atomic_0600(roam_tok_path, secrets.token_urlsafe(32) + "\n")
 
     # 1. Ensure per-tenant feishu_ws_bot.py is running (strictly matched to THIS tenant creds_dir)
     bot_script = os.path.join(SCRIPT_DIR, "feishu_ws_bot.py")

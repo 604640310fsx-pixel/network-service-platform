@@ -593,7 +593,7 @@ func buildHTTPClient(authURL, connectIP, caCertPath, leafPin string, allowLoopba
 			return nil
 		},
 	}
-	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 15 * time.Second}
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig:   tlsCfg,
@@ -612,7 +612,7 @@ func buildHTTPClient(authURL, connectIP, caCertPath, leafPin string, allowLoopba
 			return dialer.DialContext(ctx, "tcp4", fixedAddr)
 		}
 	}
-	return &http.Client{Timeout: 60 * time.Second, Transport: tr}, nil
+	return &http.Client{Timeout: 90 * time.Second, Transport: tr}, nil
 }
 
 func postJSON(client *http.Client, endpoint, token string, body any) (int, []byte, error) {
@@ -634,6 +634,25 @@ func postJSON(client *http.Client, endpoint, token string, body any) (int, []byt
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	return resp.StatusCode, respBytes, err
+}
+
+func postJSONIdempotentRetry(client *http.Client, endpoint, token string, body any, maxAttempts int) (int, []byte, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastSt int
+	var lastRaw []byte
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		lastSt, lastRaw, lastErr = postJSON(client, endpoint, token, body)
+		if lastErr == nil && lastSt < 502 {
+			return lastSt, lastRaw, nil
+		}
+		if attempt < maxAttempts {
+			time.Sleep(time.Duration(attempt*350) * time.Millisecond)
+		}
+	}
+	return lastSt, lastRaw, lastErr
 }
 
 // ---- Wire Types (1-to-1 Match with Auth router-onboarding.ts / router-xr30-standard-sample.ts) ----
@@ -3461,16 +3480,22 @@ func runSyncApply(cfg agentConfig) (map[string]any, error) {
 	baseURL := strings.TrimRight(cfg.AuthURL, "/")
 
 	// 1) Fetch and verify both 7-file core bundle and order-bound standard supplement bundle.
-	st7, raw7, err := postJSON(client, baseURL+"/api/router-deliveries/"+cfg.DeliveryID+"/staged-bundle", token, map[string]any{})
+	st7, raw7, err := postJSONIdempotentRetry(client, baseURL+"/api/router-deliveries/"+cfg.DeliveryID+"/staged-bundle", token, map[string]any{}, 3)
 	if err != nil || st7 != 200 {
+		if st7 == 200 && err != nil {
+			return nil, errors.New("fetch_staged_bundle_body_truncated")
+		}
 		return nil, fmt.Errorf("fetch_staged_bundle_http_%d", st7)
 	}
 	coreBundle, coreDigests, err := verifyCoreBundle(raw7, cfg.DeliveryID, cfg.DeviceID, cfg.Generation, cfg.ConfigVersion)
 	if err != nil {
 		return nil, err
 	}
-	stStd, rawStd, err := postJSON(client, baseURL+"/api/router-deliveries/"+cfg.DeliveryID+"/standard-bundle", token, map[string]any{})
+	stStd, rawStd, err := postJSONIdempotentRetry(client, baseURL+"/api/router-deliveries/"+cfg.DeliveryID+"/standard-bundle", token, map[string]any{}, 3)
 	if err != nil || stStd != 200 {
+		if stStd == 200 && err != nil {
+			return nil, errors.New("fetch_standard_bundle_body_truncated")
+		}
 		return nil, fmt.Errorf("fetch_standard_bundle_http_%d", stStd)
 	}
 	stdBundle, stdDigests, err := verifyStandardBundle(rawStd, coreBundle)
