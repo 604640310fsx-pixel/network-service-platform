@@ -4698,7 +4698,14 @@ func runAutoEnroll(cfg agentConfig) (map[string]any, error) {
 		if _, wErr := os.Stat("/etc/nsp-speedtest/worker.json"); wErr == nil {
 			if _, iErr := os.Stat("/etc/init.d/nsp-speedtest"); iErr == nil {
 				ctxW, cancelW := context.WithTimeout(context.Background(), 15*time.Second)
-				if exec.CommandContext(ctxW, "/etc/init.d/nsp-speedtest", "restart").Run() == nil {
+				_ = exec.CommandContext(ctxW, "/etc/init.d/nsp-speedtest", "stop").Run()
+				for w := 0; w < 8; w++ {
+					if exec.CommandContext(ctxW, "pidof", "nsp-speedtest-worker").Run() != nil {
+						break
+					}
+					time.Sleep(500 * time.Millisecond)
+				}
+				if exec.CommandContext(ctxW, "/etc/init.d/nsp-speedtest", "start").Run() == nil {
 					workerStarted = true
 				}
 				cancelW()
