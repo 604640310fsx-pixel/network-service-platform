@@ -89,8 +89,41 @@ class IsolatedRelayController:
         self.generation: int | None = None
         self.phase: str = "vacant"  # vacant | prepared | removed
         self.clients: dict[str, dict] = {}  # keyed by clientUuid
+        self._load_state()
         self._init_db()
+        if self.clients:
+            with self.lock:
+                self._sync_db_locked()
         self._start_watchdog()
+
+    def _load_state(self):
+        if not os.path.isfile(self.state_path):
+            return
+        try:
+            st = json.load(open(self.state_path, "r", encoding="utf-8"))
+            if isinstance(st.get("instanceId"), str) and len(st["instanceId"]) == 32:
+                self.instance_id = st["instanceId"]
+            if st.get("generation") is not None:
+                self.generation = int(st["generation"])
+            if isinstance(st.get("phase"), str):
+                self.phase = st["phase"]
+            if isinstance(st.get("clients"), dict):
+                self.clients = st["clients"]
+        except Exception:
+            pass
+
+    def _save_state_locked(self):
+        tmp = f"{self.state_path}.tmp.{os.getpid()}"
+        payload = {
+            "instanceId": self.instance_id,
+            "generation": self.generation,
+            "phase": self.phase,
+            "clients": self.clients,
+        }
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.state_path)
 
     def _init_db(self):
         with sqlite3.connect(self.db_path) as db:
@@ -136,10 +169,11 @@ class IsolatedRelayController:
             db.commit()
 
     def _sync_db_locked(self):
+        self._save_state_locked()
         with sqlite3.connect(self.db_path) as db:
             clients_list = []
             for c in self.clients.values():
-                en = c["lanePhase"] == "trial"
+                en = c["lanePhase"] in ("trial", "open")
                 clients_list.append({
                     "id": c["clientUuid"],
                     "email": c["clientEmail"],

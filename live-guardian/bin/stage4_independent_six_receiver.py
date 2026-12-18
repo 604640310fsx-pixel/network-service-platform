@@ -87,8 +87,11 @@ class WitnessStore:
             return False, "invalid_witness_fields"
         now_iso = utc_now_iso()
         attempted_at = str(body.get("attemptedAt") or now_iso).strip()
+        kind = str(body.get("kind") or "received").strip()
+        if kind not in ("received", "formal_reached"):
+            return False, "invalid_witness_kind"
         record = {
-            "kind": "received",
+            "kind": kind,
             "witnessSource": "independent_receiver",
             "receiverHealthy": True,
             "generation": generation,
@@ -107,14 +110,14 @@ class WitnessStore:
             "observedEgressIp": peer_ip,
         }
         with self._lock:
-            # Deduplicate exact (generation, deliveryId, bindingId, kind, requestId, nonceSha256)
+            # Deduplicate exact (generation, deliveryId, bindingId, kind, requestId)
             self._checks = [
                 c for c in self._checks
                 if not (
                     c["generation"] == generation
                     and c["deliveryId"] == delivery_id
                     and c["bindingId"] == binding_id
-                    and c["kind"] == "received"
+                    and c["kind"] == kind
                     and c["requestId"] == request_id
                 )
             ]
