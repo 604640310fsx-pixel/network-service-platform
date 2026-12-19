@@ -786,7 +786,13 @@ def load_validated_post_success_outer_config(cfg_doc: dict, auth_meta: dict, vip
     }
 
 
-def _build_exit_jump_proxy_command(ssh_bin: str, eph_cfg: str, jump_alias: str, exit_role: str) -> str:
+def _build_exit_jump_proxy_command(
+    ssh_bin: str,
+    eph_cfg: str,
+    jump_alias: str,
+    exit_role: str,
+    exit_target_alias: str = "",
+) -> str:
     if ssh_bin != TRUSTED_SSH_BIN:
         raise ValueError("proxy_cmd_untrusted_ssh_bin")
     safe_cfg = _assert_safe_ssh_token_free_path(eph_cfg, "proxy_cmd_eph_cfg")
@@ -794,7 +800,12 @@ def _build_exit_jump_proxy_command(ssh_bin: str, eph_cfg: str, jump_alias: str, 
         raise ValueError("proxy_cmd_unsafe_jump_alias")
     if exit_role not in ALLOWED_EXIT_ROLES:
         raise ValueError("proxy_cmd_invalid_exit_role")
-    cmd = shlex.join([ssh_bin, "-F", safe_cfg, "-T", "--", jump_alias, exit_role])
+    target_token = exit_role
+    if exit_target_alias:
+        if not SAFE_ALIAS_RE.fullmatch(exit_target_alias):
+            raise ValueError("proxy_cmd_unsafe_exit_alias")
+        target_token = exit_target_alias
+    cmd = shlex.join([ssh_bin, "-F", safe_cfg, "-T", "--", jump_alias, target_token])
     if "%" in cmd or "\n" in cmd or "\r" in cmd or "\x00" in cmd:
         raise ValueError("proxy_cmd_forbidden_chars")
     return cmd
@@ -931,7 +942,8 @@ def _ssh_forced_action_probe(
             os.close(fd_k)
 
         if jump_stanza is not None:
-            proxy_cmd = _build_exit_jump_proxy_command(ssh_bin, eph_cfg, jump_stanza["alias"], role)
+            use_alias = stanza["alias"] if remote_action.startswith(PASSIVE_ACTION_V2_LITERAL) else ""
+            proxy_cmd = _build_exit_jump_proxy_command(ssh_bin, eph_cfg, jump_stanza["alias"], role, use_alias)
             blocks = [
                 _render_stanza(jump_stanza, eph_kh, proxy_command=""),
                 _render_stanza(stanza, eph_kh, proxy_command=proxy_cmd),

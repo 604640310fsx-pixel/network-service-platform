@@ -435,6 +435,7 @@ def main() -> int:
     ap.add_argument("--register-sqlite", default="", help="Optional NSP SQLite DB path to auto-register host & exits immediately")
     ap.add_argument("--register-creds-dir", default="", help="Optional NSP 0700 credentials dir to auto-update managed inventory & runtime master carriers")
     ap.add_argument("--management-base-url", default="", help="Management base URL for peer API (e.g. http://127.0.0.1:<local_tunnel_port>) when using --register-creds-dir")
+    ap.add_argument("--register-jump-targets", action="store_true", help="When --jump-ssh is used, also add us-host-<hostId> to /etc/nsp-r11-jump/targets.json on the jump host")
     ap.add_argument("--output-sealed-json", default="", help="Optional 0600 output file for full registration credentials")
     args = ap.parse_args()
 
@@ -670,6 +671,29 @@ def main() -> int:
                 _atomic_write_0600(inv_path, json.dumps(inv_doc, indent=2) + "\n")
         registered_nsp = True
 
+    jump_registered = False
+    if args.register_jump_targets and args.jump_ssh.strip():
+        j_spec = args.jump_ssh.strip()
+        j_host, j_port = (j_spec.rsplit(":", 1)[0], j_spec.rsplit(":", 1)[1]) if ":" in j_spec else (j_spec, "22")
+        j_py = (
+            "import json, os, sys; req = json.loads(sys.stdin.read()); "
+            "os.makedirs('/etc/nsp-r11-jump', mode=0o700, exist_ok=True); "
+            "p = '/etc/nsp-r11-jump/targets.json'; "
+            "d = json.load(open(p)) if os.path.isfile(p) else {}; "
+            "d[req['alias']] = [req['ip'], int(req['port'])]; "
+            "t = p + '.tmp'; fd = os.open(t, os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600); "
+            "os.write(fd, (json.dumps(d, indent=2) + '\\n').encode()); os.fsync(fd); os.close(fd); "
+            "os.replace(t, p); os.chmod(p, 0o600)"
+        )
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-i", args.ssh_identity, "-p", str(j_port), j_host, f"python3 -c {shlex.quote(j_py)}"],
+            input=json.dumps({"alias": f"us-host-{host_id}", "ip": parsed["egressIp"], "port": args.ssh_port}),
+            text=True,
+            check=True,
+            timeout=25,
+        )
+        jump_registered = True
+
     # Print strictly sanitized summary (zero raw IPs, tokens, or passwords!)
     print(
         json.dumps(
@@ -686,6 +710,7 @@ def main() -> int:
                 "dailyAppEnabled": parsed["dailyAppEnabled"],
                 "hostKeySha256": parsed["hostKeySha256"],
                 "registeredIntoNsp": registered_nsp,
+                "registeredOnJump": jump_registered,
                 "sealedOutputWritten": bool(args.output_sealed_json),
             },
             indent=2,
