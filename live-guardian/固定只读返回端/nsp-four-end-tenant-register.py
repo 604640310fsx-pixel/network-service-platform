@@ -33,7 +33,7 @@ def _emit(obj: dict, rc: int = 0) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fail-closed 4-end per-tenant tenants.d/<cid>.json registrar")
-    ap.add_argument("--role", required=True, choices=("R1", "R2", "E1", "E2"))
+    ap.add_argument("--role", required=True, choices=("R1", "R2", "E1", "E2", "RELAY", "EXIT"))
     ap.add_argument("--tenants-dir", required=True, help="Locked 0700 tenants.d directory")
     args = ap.parse_args()
 
@@ -50,7 +50,12 @@ def main() -> int:
             return _emit({"ok": False, "reason": "register_kind_invalid"}, 2)
 
         role = str(req.get("role") or "").strip()
-        if role != args.role:
+        role_allowed = (
+            (args.role == "RELAY" and role in ("R1", "R2"))
+            or (args.role == "EXIT" and role in ("E1", "E2"))
+            or role == args.role
+        )
+        if not role_allowed:
             return _emit({"ok": False, "reason": "register_role_mismatch"}, 2)
 
         cid = str(req.get("client_id") or "").strip().lower()

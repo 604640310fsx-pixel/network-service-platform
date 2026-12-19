@@ -2430,8 +2430,10 @@ export function wizardRecordedRelayIp(
   const ip = trafficIpLiteral(node.relayIp);
   if (!ip) return null;
   try {
-    // Older relay records may have copied the management endpoint into relayIp.
-    return ip === trafficIpLiteral(new URL(node.maskedBaseUrl).hostname) ? null : ip;
+    const parsed = new URL(node.maskedBaseUrl);
+    const effectivePort = Number(parsed.port || (parsed.protocol === "https:" ? "443" : "80"));
+    // Older relay records may have copied a :443 endpoint into relayIp; dedicated management ports on the relay IP are valid.
+    return ip === trafficIpLiteral(parsed.hostname) && effectivePort === 443 ? null : ip;
   } catch {
     return null;
   }

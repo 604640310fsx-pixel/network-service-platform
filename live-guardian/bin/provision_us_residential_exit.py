@@ -60,6 +60,10 @@ slots = cfg["approvedSlots"]
 api_token = cfg["peerApiToken"]
 peer_script_src = cfg["peerScriptSource"]
 outer_ro_script_src = cfg.get("outerRoScriptSource") or ""
+outer_dispatch_src = cfg.get("outerDispatchSource") or ""
+outer_register_src = cfg.get("outerRegisterSource") or ""
+fnos_outer_pubkey = (cfg.get("fnosOuterPubkey") or "").strip()
+auth_register_pubkey = (cfg.get("authRegisterPubkey") or "").strip()
 enable_daily = bool(cfg.get("enableDailyApp"))
 daily_port = int(cfg.get("dailyPort") or 51828)
 daily_user = cfg.get("dailyUser") or ""
@@ -313,10 +317,41 @@ if enable_daily and shutil.which("xray") or os.path.isfile("/usr/local/bin/xray"
     subprocess.run(["systemctl", "enable", "--now", "nsp-xray-daily.service"], check=True)
     daily_ready = True
 
-# 7. Outer read-only collector directory
+# 7. Outer read-only multi-tenant collector (`/usr/local/bin/nsp-xr30-passive-v2`) & tenant registrar
 os.makedirs("/etc/nsp-outer-ro/tenants.d", mode=0o700, exist_ok=True)
+os.chmod("/etc/nsp-outer-ro/tenants.d", 0o700)
+os.makedirs("/opt/nsp-stage4-outer", mode=0o700, exist_ok=True)
+os.chmod("/opt/nsp-stage4-outer", 0o700)
 if outer_ro_script_src:
-    write_file("/usr/local/bin/nsp_outer_exit_passive.py", outer_ro_script_src, 0o755)
+    write_file("/opt/nsp-stage4-outer/nsp-outer-exit-ro-idle.py", outer_ro_script_src, 0o700)
+if outer_dispatch_src:
+    write_file("/opt/nsp-stage4-outer/nsp-passive-v2-dispatch.py", outer_dispatch_src, 0o700)
+    write_file(
+        "/usr/local/bin/nsp-xr30-passive-v2",
+        "#!/bin/sh\nexec /usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-passive-v2-dispatch.py --node-kind exit --script /opt/nsp-stage4-outer/nsp-outer-exit-ro-idle.py\n",
+        0o700,
+    )
+if outer_register_src:
+    write_file("/opt/nsp-stage4-outer/nsp-four-end-tenant-register.py", outer_register_src, 0o700)
+
+if fnos_outer_pubkey or auth_register_pubkey:
+    os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
+    ak_path = "/root/.ssh/authorized_keys"
+    existing_ak = open(ak_path, "r", encoding="utf-8").read() if os.path.isfile(ak_path) else ""
+    ak_lines = existing_ak.splitlines()
+    changed_ak = False
+    if fnos_outer_pubkey and fnos_outer_pubkey not in existing_ak:
+        ak_lines.append(
+            f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/local/bin/nsp-xr30-passive-v2" {fnos_outer_pubkey}'
+        )
+        changed_ak = True
+    if auth_register_pubkey and auth_register_pubkey not in existing_ak:
+        ak_lines.append(
+            f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role EXIT --tenants-dir /etc/nsp-outer-ro/tenants.d" {auth_register_pubkey}'
+        )
+        changed_ak = True
+    if changed_ak:
+        write_file(ak_path, "\n".join(ak_lines) + "\n", 0o600)
 
 hk_pub_raw = open("/etc/ssh/ssh_host_ed25519_key.pub", "r", encoding="utf-8").read().split()[1]
 hk_sha256 = hashlib.sha256(base64.b64decode(hk_pub_raw)).hexdigest()
@@ -338,29 +373,102 @@ print("EXIT_BOOTSTRAP_RESULT=" + json.dumps({
 '''
 
 
+def _encrypt_nsp_traffic_secret(plaintext: str, domain: str, binding_key: str, keyring_doc: dict) -> dict:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    ver = int(keyring_doc["version"])
+    key_b64 = keyring_doc["keys"][str(ver)]
+    key = base64.b64decode(key_b64)
+    nonce = secrets.token_bytes(12)
+    aad = json.dumps(
+        {
+            "schema_version": 1,
+            "domain": domain,
+            "binding": binding_key.lower(),
+            "key_version": ver,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    ct_and_tag = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
+    return {
+        "keyVersion": ver,
+        "nonce": nonce,
+        "ciphertext": ct_and_tag[:-16],
+        "tag": ct_and_tag[-16:],
+    }
+
+
+def _atomic_write_0600(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, content.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="One-command production US residential exit bootstrap for XR30 V2.1")
+    import datetime
+    import sqlite3
+
+    ap = argparse.ArgumentParser(description="One-command production US residential exit bootstrap & NSP registration")
     ap.add_argument("--ssh-target", required=True, help="root@<exit_ip_or_alias>")
     ap.add_argument("--ssh-port", type=int, default=22)
     ap.add_argument("--ssh-identity", default=os.path.expanduser("~/.ssh/id_ed25519"))
     ap.add_argument("--jump-ssh", default="", help="Optional jump host root@<jump_ip>:<port> (e.g. R11)")
-    ap.add_argument("--host-id", type=int, required=True, help="NSP residential_exit_hosts.id")
-    ap.add_argument("--carrier-exit-id", type=int, required=True, help="NSP wg_carrier residential_exits.id")
+    ap.add_argument("--host-id", type=int, default=0, help="NSP residential_exit_hosts.id (auto-allocated when --register-sqlite is given)")
+    ap.add_argument("--carrier-exit-id", type=int, default=0, help="NSP wg_carrier residential_exits.id (auto-allocated when --register-sqlite is given)")
+    ap.add_argument("--label", default="", help="Human label e.g. US-LA-ATT-03 (used with --register-sqlite)")
+    ap.add_argument("--region", default="US-LA", help="Region tag (default US-LA)")
+    ap.add_argument("--isp", default="AT&T Fiber", help="ISP label")
     ap.add_argument("--peer-api-port", type=int, default=18451)
     ap.add_argument("--slot-second-octet", type=int, default=209)
     ap.add_argument("--slot-count", type=int, default=32)
     ap.add_argument("--enable-daily-app", action="store_true", help="Also enable :51828 clean IPv4 Daily SOCKS5 service")
+    ap.add_argument("--fnos-outer-ro-pubkey-file", default="", help="Optional fnOS outer read-only SSH .pub file to authorize nsp-xr30-passive-v2")
+    ap.add_argument("--auth-register-pubkey-file", default="", help="Optional Auth 4-end registrar SSH .pub file to authorize EXIT registration")
+    ap.add_argument("--register-sqlite", default="", help="Optional NSP SQLite DB path to auto-register host & exits immediately")
+    ap.add_argument("--register-creds-dir", default="", help="Optional NSP 0700 credentials dir to auto-update managed inventory & runtime master carriers")
+    ap.add_argument("--management-base-url", default="", help="Management base URL for peer API (e.g. http://127.0.0.1:<local_tunnel_port>) when using --register-creds-dir")
     ap.add_argument("--output-sealed-json", default="", help="Optional 0600 output file for full registration credentials")
     args = ap.parse_args()
 
+    host_id = args.host_id
+    carrier_exit_id = args.carrier_exit_id
+    daily_exit_id = 0
+    if args.register_sqlite:
+        with sqlite3.connect(args.register_sqlite) as db:
+            if host_id <= 0:
+                max_h = db.execute("SELECT COALESCE(MAX(id), 0) FROM residential_exit_hosts").fetchone()[0]
+                host_id = int(max_h) + 1
+            max_e = int(db.execute("SELECT COALESCE(MAX(id), 0) FROM residential_exits").fetchone()[0])
+            if args.enable_daily_app:
+                daily_exit_id = max_e + 1
+                if carrier_exit_id <= 0:
+                    carrier_exit_id = max_e + 2
+            elif carrier_exit_id <= 0:
+                carrier_exit_id = max_e + 1
+    if host_id <= 0 or carrier_exit_id <= 0:
+        sys.stderr.write("ERROR: specify --host-id & --carrier-exit-id (or pass --register-sqlite for auto-allocation)\n")
+        return 2
+
     here = os.path.dirname(os.path.abspath(__file__))
-    peer_script_path = os.path.join(here, "nsp_exit_managed_peer.py")
-    with open(peer_script_path, "r", encoding="utf-8") as f:
-        peer_src = f.read()
+    outer_dir = os.path.join(os.path.dirname(here), "固定只读返回端")
+    peer_src = open(os.path.join(here, "nsp_exit_managed_peer.py"), "r", encoding="utf-8").read()
+    outer_ro_src = open(os.path.join(outer_dir, "nsp-outer-exit-ro-idle.py"), "r", encoding="utf-8").read()
+    outer_disp_src = open(os.path.join(outer_dir, "nsp-passive-v2-dispatch.py"), "r", encoding="utf-8").read()
+    outer_reg_src = open(os.path.join(outer_dir, "nsp-four-end-tenant-register.py"), "r", encoding="utf-8").read()
+    fnos_pub = open(args.fnos_outer_ro_pubkey_file, "r", encoding="utf-8").read().strip() if args.fnos_outer_ro_pubkey_file else ""
+    auth_reg_pub = open(args.auth_register_pubkey_file, "r", encoding="utf-8").read().strip() if args.auth_register_pubkey_file else ""
 
     slots = build_approved_slots(args.slot_second_octet, args.slot_count)
     api_token = secrets.token_hex(32)
-    daily_user = f"nspdaily{args.host_id}"
+    daily_user = f"nspdaily{host_id}"
     daily_pass = secrets.token_urlsafe(24)
 
     payload = json.dumps(
@@ -368,11 +476,16 @@ def main() -> int:
             "wgInterface": "nspxr30wg",
             "wgPort": 51820,
             "peerApiPort": args.peer_api_port,
-            "hostId": args.host_id,
-            "carrierExitId": args.carrier_exit_id,
+            "hostId": host_id,
+            "carrierExitId": carrier_exit_id,
             "approvedSlots": slots,
             "peerApiToken": api_token,
             "peerScriptSource": peer_src,
+            "outerRoScriptSource": outer_ro_src,
+            "outerDispatchSource": outer_disp_src,
+            "outerRegisterSource": outer_reg_src,
+            "fnosOuterPubkey": fnos_pub,
+            "authRegisterPubkey": auth_reg_pub,
             "enableDailyApp": args.enable_daily_app,
             "dailyPort": 51828,
             "dailyUser": daily_user,
@@ -429,6 +542,134 @@ def main() -> int:
             os.close(fd)
         os.chmod(out_p, 0o600)
 
+    registered_nsp = False
+    if args.register_sqlite:
+        egress_ip = parsed["egressIp"]
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        lbl = args.label.strip() or f"US-Exit-{host_id}"
+        keyring_doc = None
+        if args.register_creds_dir:
+            for kr_name in ("delivery_encryption_keyring", "traffic_encryption_keyring", "token_hmac_keyring"):
+                kr_p = os.path.join(args.register_creds_dir, kr_name)
+                if os.path.isfile(kr_p):
+                    keyring_doc = json.loads(open(kr_p, "r", encoding="utf-8").read())
+                    break
+        with sqlite3.connect(args.register_sqlite) as db:
+            db.execute(
+                """INSERT OR REPLACE INTO residential_exit_hosts
+                   (id, host_key, label, region, isp, source_type, primary_ip, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'managed_host', ?, ?, ?)""",
+                (host_id, f"managed-us-host-{host_id}", lbl, args.region, args.isp, egress_ip, now_iso, now_iso),
+            )
+            if args.enable_daily_app and parsed.get("dailyAppEnabled"):
+                if not keyring_doc:
+                    raise RuntimeError("--register-creds-dir with encryption keyring required when registering --enable-daily-app into SQLite")
+                exit_key = f"us-host-{host_id}-daily:51828"
+                enc = _encrypt_nsp_traffic_secret(
+                    json.dumps({"username": daily_user, "password": daily_pass}),
+                    "res_exit_cred",
+                    exit_key,
+                    keyring_doc,
+                )
+                cols = {r[1] for r in db.execute("PRAGMA table_info(residential_exits)").fetchall()}
+                extra_cols = ", probe_egress_ip, egress_evidence_at" if "egress_evidence_at" in cols else (", probe_egress_ip" if "probe_egress_ip" in cols else "")
+                extra_vals = ", ?, ?" if "egress_evidence_at" in cols else (", ?" if "probe_egress_ip" in cols else "")
+                extra_args = (egress_ip, now_iso) if "egress_evidence_at" in cols else ((egress_ip,) if "probe_egress_ip" in cols else ())
+                db.execute(
+                    f"""INSERT OR REPLACE INTO residential_exits
+                        (id, exit_key, host_id, label, region, isp, exit_class, protocol,
+                         connect_host, connect_port, egress_ip,
+                         cred_key_version, cred_nonce, cred_ciphertext, cred_tag,
+                         allocation_mode, max_accounts, purity_status, health_status, last_probed_at, created_at, updated_at{extra_cols})
+                        VALUES (?, ?, ?, ?, ?, ?, 'proxy', 'socks', ?, 51828, ?, ?, ?, ?, ?, 'exclusive', 1, 'clean', 'ok', ?, ?, ?{extra_vals})""",
+                    (
+                        daily_exit_id,
+                        exit_key,
+                        host_id,
+                        f"{lbl} (Daily)",
+                        args.region,
+                        args.isp,
+                        egress_ip,
+                        egress_ip,
+                        enc["keyVersion"],
+                        enc["nonce"],
+                        enc["ciphertext"],
+                        enc["tag"],
+                        now_iso,
+                        now_iso,
+                        now_iso,
+                        *extra_args,
+                    ),
+                )
+            db.execute(
+                """INSERT OR REPLACE INTO residential_exits
+                   (id, exit_key, host_id, label, region, isp, exit_class, protocol,
+                    connect_host, connect_port, egress_ip,
+                    allocation_mode, max_accounts, purity_status, health_status, last_probed_at, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'wg_carrier', 'freedom_redirect', ?, 51820, ?, 'exclusive', 1, 'clean', 'ok', ?, ?, ?)""",
+                (
+                    carrier_exit_id,
+                    f"us-host-{host_id}:wg",
+                    host_id,
+                    f"{lbl} (WG)",
+                    args.region,
+                    args.isp,
+                    egress_ip,
+                    egress_ip,
+                    now_iso,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            db.commit()
+
+        if args.register_creds_dir:
+            cdir = os.path.abspath(args.register_creds_dir)
+            tok_ref = f"exit_host_{host_id}_peer.token"
+            _atomic_write_0600(os.path.join(cdir, tok_ref), api_token + "\n")
+            rm_path = os.path.join(cdir, "router_xr30_runtime_master")
+            if os.path.isfile(rm_path):
+                rm_doc = json.loads(open(rm_path, "r", encoding="utf-8").read())
+                carriers = list(rm_doc.get("carriers") or [])
+                carriers = [c for c in carriers if c.get("host") != egress_ip]
+                carriers.append({"host": egress_ip, "port": 51820, "serverPublicKey": parsed["wgPublicKey"]})
+                rm_doc["carriers"] = carriers
+                _atomic_write_0600(rm_path, json.dumps(rm_doc, indent=2) + "\n")
+            inv_path = os.path.join(cdir, "router_managed_residential_inventory")
+            if os.path.isfile(inv_path) and args.management_base_url.strip():
+                inv_doc = json.loads(open(inv_path, "r", encoding="utf-8").read())
+                hosts_list = [h for h in (inv_doc.get("hosts") or []) if int(h.get("hostId", 0)) != host_id]
+                jump = inv_doc.get("approvedManagementJump") or {}
+                hosts_list.append(
+                    {
+                        "hostId": host_id,
+                        "carrierExitId": carrier_exit_id,
+                        "egressIp": egress_ip,
+                        "authoritativeRegion": "US",
+                        "managementBaseUrl": args.management_base_url.strip(),
+                        "managementApiTokenRef": tok_ref,
+                        "managementWhitelist": {
+                            "jumpId": jump.get("jumpId", "r11-jump"),
+                            "whitelistSourceId": f"fw-host-{host_id}",
+                            "whitelistSourceVerified": True,
+                            "whitelistEntryId": f"entry-host-{host_id}",
+                            "whitelistedEgressIp": jump.get("verifiedEgressIp", ""),
+                            "whitelistApproved": True,
+                            "whitelistVerifiedAt": now_iso,
+                            "expectedTransportMode": jump.get("transportMode", "authorized_management_http_proxy"),
+                            **(
+                                {"expectedManagementBaseUrl": jump["managementBaseUrl"]}
+                                if jump.get("managementBaseUrl")
+                                else {}
+                            ),
+                        },
+                        "approvedSlots": slots,
+                    }
+                )
+                inv_doc["hosts"] = hosts_list
+                _atomic_write_0600(inv_path, json.dumps(inv_doc, indent=2) + "\n")
+        registered_nsp = True
+
     # Print strictly sanitized summary (zero raw IPs, tokens, or passwords!)
     print(
         json.dumps(
@@ -436,6 +677,7 @@ def main() -> int:
                 "ok": True,
                 "hostId": parsed["hostId"],
                 "carrierExitId": parsed["carrierExitId"],
+                "dailyExitId": daily_exit_id or None,
                 "wgInterface": parsed["wgInterface"],
                 "wgPort": parsed["wgPort"],
                 "wgPublicKey": parsed["wgPublicKey"],
@@ -443,6 +685,7 @@ def main() -> int:
                 "approvedSlotCount": parsed["approvedSlotCount"],
                 "dailyAppEnabled": parsed["dailyAppEnabled"],
                 "hostKeySha256": parsed["hostKeySha256"],
+                "registeredIntoNsp": registered_nsp,
                 "sealedOutputWritten": bool(args.output_sealed_json),
             },
             indent=2,

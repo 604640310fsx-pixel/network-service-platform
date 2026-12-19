@@ -138,6 +138,11 @@ def main() -> int:
     ap.add_argument("--fnos-alert-url", default="http://100.99.104.108:28473/alert", help="Permanent Tailscale fnOS alert endpoint")
     ap.add_argument("--agent-arm64-bin", default="", help="Compiled xr30-standard-agent linux/arm64 binary path")
     ap.add_argument("--worker-arm64-bin", default="", help="Optional compiled nsp-speedtest-worker linux/arm64 binary path")
+    ap.add_argument("--isolated-nonprod-worker-port", type=int, default=0, help="Optional non-prod fnOS worker port e.g. 28472 (default 0 uses production :28462)")
+    ap.add_argument("--tailscale-authkey-file", default="", help="Optional 0600 file containing Tailscale auth key to join fresh Kwrt router to tailnet")
+    ap.add_argument("--live-psk", default="", help="Optional Wi-Fi password (>=8 chars) for TK-Live-5G; auto-generated if omitted")
+    ap.add_argument("--daily-psk", default="", help="Optional Wi-Fi password (>=8 chars) for OpenWrt_5G; auto-generated if omitted")
+    ap.add_argument("--output-customer-card-file", default="", help="Optional 0600 local JSON file saving customer Wi-Fi passwords & device card (never printed to stdout)")
     ap.add_argument("--register-sqlite", default="", help="Optional local Auth SQLite path to enroll directly into xr30_device_inventory")
     ap.add_argument("--register-api-url", default="", help="Optional POST /api/admin/traffic/xr30-inventory URL")
     ap.add_argument("--admin-cookie", default="", help="Optional admin session cookie when using --register-api-url")
@@ -154,16 +159,24 @@ def main() -> int:
         return 2
 
     here = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.dirname(os.path.dirname(here))
     xr30_dir = os.path.join(os.path.dirname(here), "XR30")
     init_path = os.path.join(xr30_dir, "nsp-xr30-auto-enroll.init")
+    boot_owner_init_path = os.path.join(
+        repo_root, "auth-service", "src", "traffic", "native", "xr30-standard-agent", "init.d-nsp-xr30-standard"
+    )
     idle_sh_path = os.path.join(xr30_dir, "xr30-idle-speedtest.sh")
     rec_ro_path = os.path.join(xr30_dir, "xr30-live-rec-readonly.sh")
 
+    alpha_num = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
     device_id = (args.device_id.strip().lower() or str(uuid.uuid4()))
     pairing_token = secrets.token_hex(32)
     device_commitment = hashlib.sha256(pairing_token.encode("ascii")).hexdigest()
-    live_psk = secrets.token_urlsafe(12)[:16]
-    daily_psk = secrets.token_urlsafe(12)[:16]
+    live_psk = args.live_psk.strip() or "".join(secrets.choice(alpha_num) for _ in range(12))
+    daily_psk = args.daily_psk.strip() or "".join(secrets.choice(alpha_num) for _ in range(12))
+    if len(live_psk) < 8 or len(daily_psk) < 8:
+        sys.stderr.write("ERROR: --live-psk and --daily-psk must be at least 8 characters\n")
+        return 2
 
     ssh_base = [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -177,19 +190,59 @@ def main() -> int:
         cmd = f"umask 077 && cat > {shlex.quote(remote_path)}.tmp && chmod {mode_octal} {shlex.quote(remote_path)}.tmp && mv -f {shlex.quote(remote_path)}.tmp {shlex.quote(remote_path)}"
         subprocess.run(ssh_base + [target, cmd], input=data, check=True, timeout=60)
 
-    # 1. Create directories & upload agent + helper scripts + auto-enroll init
+    worker_extra_arg = (
+        f" -isolated-nonprod-tailscale-port {int(args.isolated_nonprod_worker_port)}"
+        if int(args.isolated_nonprod_worker_port) > 0
+        else ""
+    )
+    speedtest_init_body = (
+        "#!/bin/sh /etc/rc.common\n"
+        "START=99\n"
+        "STOP=10\n"
+        "USE_PROCD=1\n\n"
+        "start_service() {\n"
+        "\t[ -x /usr/local/bin/nsp-speedtest-worker ] || return 0\n"
+        "\t[ -f /etc/nsp-speedtest/worker.json ] || return 0\n"
+        "\tprocd_open_instance\n"
+        f"\tprocd_set_param command /usr/local/bin/nsp-speedtest-worker -config /etc/nsp-speedtest/worker.json{worker_extra_arg}\n"
+        "\tprocd_set_param respawn 3600 5 0\n"
+        "\tprocd_set_param stdout 1\n"
+        "\tprocd_set_param stderr 1\n"
+        "\tprocd_close_instance\n"
+        "}\n"
+    ).encode("utf-8")
+
+    # 1. Create directories & upload agent + boot owner + speedtest worker init + helper scripts + auto-enroll init
     subprocess.run(
-        ssh_base + [target, "mkdir -p /usr/local/bin /etc/nsp-speedtest /etc/nsp-secrets && chmod 0700 /etc/nsp-secrets"],
+        ssh_base + [target, "mkdir -p /usr/local/bin /etc/nsp-speedtest /etc/nsp-secrets && chmod 0700 /etc/nsp-speedtest /etc/nsp-secrets"],
         check=True, timeout=20,
     )
     upload_bytes("/usr/local/bin/xr30-standard-agent", open(args.agent_arm64_bin, "rb").read(), "0755")
     if args.worker_arm64_bin and os.path.isfile(args.worker_arm64_bin):
         upload_bytes("/usr/local/bin/nsp-speedtest-worker", open(args.worker_arm64_bin, "rb").read(), "0755")
+    if os.path.isfile(boot_owner_init_path):
+        upload_bytes("/etc/init.d/nsp-xr30-standard", open(boot_owner_init_path, "rb").read(), "0755")
+    upload_bytes("/etc/init.d/nsp-speedtest", speedtest_init_body, "0755")
     upload_bytes("/etc/nsp-speedtest/xr30-idle-speedtest.sh", open(idle_sh_path, "rb").read(), "0700")
     upload_bytes("/etc/nsp-speedtest/xr30-live-rec-readonly.sh", open(rec_ro_path, "rb").read(), "0700")
     upload_bytes("/etc/init.d/nsp-xr30-auto-enroll", open(init_path, "rb").read(), "0755")
     if args.ca_cert_file:
         upload_bytes("/etc/nsp-speedtest/device-tls-ca.crt", open(args.ca_cert_file, "rb").read(), "0644")
+
+    # Optional Tailscale auto-join from 0600 authkey file (passed via stdin, never exposed on remote argv if read from tmp 0600)
+    if args.tailscale_authkey_file:
+        ts_authkey = open(args.tailscale_authkey_file, "r", encoding="utf-8").read().strip()
+        safe_hn = "".join(c if (c.isalnum() or c == "-") else "-" for c in args.label.strip().lower()).strip("-") or "xr30-vip"
+        upload_bytes("/etc/nsp-secrets/.ts_join.key", (ts_authkey + "\n").encode("utf-8"), "0600")
+        subprocess.run(
+            ssh_base + [
+                target,
+                f"/etc/init.d/tailscale enable >/dev/null 2>&1 || true; /etc/init.d/tailscale start >/dev/null 2>&1 || true; sleep 2; "
+                f"tailscale up --auth-key=\"$(cat /etc/nsp-secrets/.ts_join.key)\" --hostname={shlex.quote(safe_hn)} --accept-routes=false --accept-dns=false && rm -f /etc/nsp-secrets/.ts_join.key",
+            ],
+            check=True,
+            timeout=45,
+        )
 
     # 2. Generate on-device X25519 keys, write 0600 secrets + order-agnostic auto-enroll.env, fix LAN=192.168.6.1, read Tailscale IP
     enroll_lines = [
@@ -220,6 +273,7 @@ for k in wg0.key wg_probe.key wg1.key worker_x25519.key; do
 done
 WORKER_PUB="$(wg pubkey < /etc/nsp-secrets/worker_x25519.key)"
 TS_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+/etc/init.d/nsp-speedtest enable
 /etc/init.d/nsp-xr30-auto-enroll enable
 if [ "$(uci -q get network.lan.ipaddr 2>/dev/null || true)" != "192.168.6.1" ]; then
   uci set network.lan.ipaddr='192.168.6.1'
@@ -274,6 +328,29 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
                 raise RuntimeError(f"inventory_api_http_{resp.status}")
         enrolled_where = "api"
 
+    customer_card_written = False
+    if args.output_customer_card_file:
+        card_p = os.path.abspath(args.output_customer_card_file)
+        os.makedirs(os.path.dirname(card_p), mode=0o700, exist_ok=True)
+        card_doc = {
+            "deviceId": device_id,
+            "label": args.label.strip(),
+            "lanAdminIp": "192.168.6.1",
+            "liveWifi": {"ssid": "TK-Live-5G", "password": live_psk, "gateway": "192.168.50.1"},
+            "dailyWifi": {"ssid": "OpenWrt_5G", "password": daily_psk, "gateway": "192.168.6.1"},
+            "tailscaleIp": ts_ip,
+            "flashedAt": now_iso,
+        }
+        fd = os.open(card_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (json.dumps(card_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(card_p, 0o600)
+        customer_card_written = True
+
     # Never print pairing_token or Wi-Fi PSKs!
     print(
         json.dumps(
@@ -285,7 +362,10 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
                 "deviceWorkerKexPublicKey": worker_pub,
                 "tailscaleIpPresent": bool(ts_ip),
                 "lanGatewayFixed": "192.168.6.1",
+                "bootOwnerInstalled": os.path.isfile(boot_owner_init_path),
+                "speedtestInitEnabled": True,
                 "autoEnrollEnabled": True,
+                "customerCardWritten": customer_card_written,
                 "enrolledIntoInventory": enrolled_where,
             },
             indent=2,

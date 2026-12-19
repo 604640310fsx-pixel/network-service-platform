@@ -877,6 +877,18 @@ def _ensure_private_eph_dir(state_dir: str) -> str:
     return _assert_safe_ssh_token_free_path(os.path.realpath(eph_dir), "outer_probe_eph_dir")
 
 
+def _is_valid_forced_remote_action(act: str) -> bool:
+    if act == ":" or act in ALLOWED_PASSIVE_ACTIONS:
+        return True
+    parts = act.split(" ")
+    return (
+        len(parts) == 2
+        and parts[0] == PASSIVE_ACTION_V2_LITERAL
+        and bool(CID_STRICT_RE.fullmatch(parts[1]))
+        and parts[1] not in (ALLOWED_CID, "fsx")
+    )
+
+
 def _ssh_forced_action_probe(
     role: str,
     stanza: dict,
@@ -889,7 +901,7 @@ def _ssh_forced_action_probe(
     max_stdout_bytes: int = COLON_MAX_STDOUT_BYTES,
     timeout_sec: float = ROUND_PROBE_TIMEOUT_SEC,
 ) -> dict:
-    if remote_action != ":" and remote_action not in ALLOWED_PASSIVE_ACTIONS:
+    if not _is_valid_forced_remote_action(remote_action):
         raise ValueError("invalid_forced_remote_action")
     if role in ALLOWED_RELAY_ROLES:
         if jump_stanza is not None:
@@ -1132,7 +1144,11 @@ def collect_post_success_six_metrics_supplement(
         return None
 
     probe_action = (
-        PASSIVE_ACTION_V2_LITERAL
+        f"{PASSIVE_ACTION_V2_LITERAL} {comp_cid}"
+        if outer_cfg.get("passive_action_literal") == PASSIVE_ACTION_V2_LITERAL
+        and CID_STRICT_RE.fullmatch(comp_cid)
+        and comp_cid not in (ALLOWED_CID, "fsx")
+        else PASSIVE_ACTION_V2_LITERAL
         if outer_cfg.get("passive_action_literal") == PASSIVE_ACTION_V2_LITERAL
         else ":"
     )
@@ -1482,7 +1498,14 @@ def collect_passive_outer_sources_via_fixed_action(
     elif allow_offline_local_responder and outer_cfg.get("transport") == "local_fixed_responder_offline_test":
         raw_map = _probe_four_local_fixed_responders(outer_cfg, passive_action)
     else:
-        raw_map = _probe_four_parallel(outer_cfg, eph_dir, remote_action=passive_action)
+        ssh_remote_action = (
+            f"{PASSIVE_ACTION_V2_LITERAL} {exp_cid}"
+            if passive_action == PASSIVE_ACTION_V2_LITERAL
+            and CID_STRICT_RE.fullmatch(exp_cid)
+            and exp_cid not in (ALLOWED_CID, "fsx")
+            else passive_action
+        )
+        raw_map = _probe_four_parallel(outer_cfg, eph_dir, remote_action=ssh_remote_action)
     t1_wall = time.time()
 
     relays_out = {}
