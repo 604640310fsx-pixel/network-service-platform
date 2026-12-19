@@ -239,9 +239,11 @@ function exactLocalIndependentChecks(db: DatabaseConnection, scope: RouterOnboar
 
 export function createLocalTrialRuntime(db: DatabaseConnection,xui: XuiClient,
   authFor: (nodeId: number) => XuiNodeAuth,clock: () => Date = () => new Date(),
-  readIndependent?: ReadLocalIndependentTrialChecks): RouterOnboardingRuntime {
+  readIndependent?: ReadLocalIndependentTrialChecks,
+  options?: { readonly directActivationWithoutReceiver?: boolean }): RouterOnboardingRuntime {
   const control=xui.routerSlotRuntime?.runLocalLifecycle;
   if (!control) throw new Error("Concrete local router lifecycle unavailable");
+  const directWithoutReceiver = options?.directActivationWithoutReceiver === true && readIndependent === undefined;
   const run = control.bind(xui.routerSlotRuntime);
   const fail = () => new RouterSlotError("router_local_trial_scope_unproven");
   function lanes(scope: RouterOnboardingScope): Lane[] {
@@ -280,7 +282,8 @@ export function createLocalTrialRuntime(db: DatabaseConnection,xui: XuiClient,
   }
   const adapter: RouterOnboardingRuntime = {
     localBoundedTrial:true,
-    ...(readIndependent === undefined ? {localTrialOnly:true as const} : {}),
+    ...(readIndependent === undefined && !directWithoutReceiver ? {localTrialOnly:true as const} : {}),
+    ...(directWithoutReceiver ? {directActivationWithoutReceiver:true as const} : {}),
     prepareDeviceBundle:prepareRouterDevicePreflightBundle,
     async inspect(scope,operation) {
       const group=lanes(scope);
@@ -337,8 +340,8 @@ export function createLocalTrialRuntime(db: DatabaseConnection,xui: XuiClient,
           const closed=sample.phase==="prepared" || sample.phase==="terminal";
           return {...bound,rawUp:sample.rawUp,rawDown:sample.rawDown,
             mode:closed?"closed":sample.phase==="trial"?"trial":"open",
-            drained:closed,independentTrafficBlocked:closed && checks?.[index]?.refusal!==undefined,
-            independentReachability:sample.phase==="open" && checks?.[index]?.reached!==undefined};
+            drained:closed,independentTrafficBlocked:closed && (directWithoutReceiver || checks?.[index]?.refusal!==undefined),
+            independentReachability:sample.phase==="open" && (directWithoutReceiver || checks?.[index]?.reached!==undefined)};
         }),
         ...(verifiedQuietMs !== undefined ? { verifiedQuietMs } : {}),
         ...(trial && witnesses?.length===group.length && checks?.every((lane)=>lane.refusal) ? {
@@ -373,7 +376,7 @@ export function createLocalTrialRuntime(db: DatabaseConnection,xui: XuiClient,
             sample.trialDeadlineMillis!==deadlineMillis || sample.trialRawBytes!==grants[index])) throw fail();
         return;
       }
-      if ((operation.command==="activate" || operation.command==="resume") && readIndependent &&
+      if ((operation.command==="activate" || operation.command==="resume") && (readIndependent || directWithoutReceiver) &&
           current.every((sample) => sample.phase==="prepared")) {
         if (!(clock().getTime() < Date.parse(operation.deadlineAt))) throw fail();
         // Paired core `open_local` has no execution-side deadline, so fail closed

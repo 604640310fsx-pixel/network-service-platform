@@ -116,6 +116,10 @@ class IsolatedRelayController:
                 self.phase = st["phase"]
             if isinstance(st.get("clients"), dict):
                 self.clients = st["clients"]
+            if isinstance(st.get("templateObj"), dict):
+                self.template_obj = st["templateObj"]
+                self.template_json = json.dumps(self.template_obj, indent=2)
+                self.template_sha = canonical_template_digest(self.template_obj)
         except Exception:
             pass
 
@@ -126,6 +130,7 @@ class IsolatedRelayController:
             "generation": self.generation,
             "phase": self.phase,
             "clients": self.clients,
+            "templateObj": self.template_obj,
         }
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -483,6 +488,13 @@ class IsolatedRelayController:
             if not ok:
                 return 500, {"success": False, "msg": "xray_restart_api_not_ready"}
             self.running_sha = hashlib.sha256(open(self.xray_config_path, "rb").read()).hexdigest()
+            for c in self.clients.values():
+                if c.get("lanePhase") in ("open", "trial"):
+                    try:
+                        self._xray_add_user(c)
+                    except Exception:
+                        pass
+            self._save_state_locked()
             return 200, {"success": True, "msg": "restarted"}
 
     def route_test(self, inbound_tag: str, email: str, network: str = "tcp") -> dict:
@@ -537,9 +549,14 @@ class IsolatedRelayController:
         req_clients = scope.get("clients") or []
 
         with self.lock:
+            req_uuids = [str(c.get("clientUuid") or "") for c in req_clients if isinstance(c, dict) and c.get("clientUuid")]
+            req_emails_lower = {str(c.get("clientEmail") or "").strip().lower() for c in req_clients if isinstance(c, dict)}
+
             if action == "fixed_baseline":
-                if self.phase == "prepared" and self.generation != gen:
-                    return 409, {"success": False, "msg": "slot_occupied_by_other_generation"}
+                for uid, ex in self.clients.items():
+                    if uid in req_uuids or str(ex.get("clientEmail") or "").strip().lower() in req_emails_lower:
+                        if ex.get("generation", self.generation) != gen:
+                            return 409, {"success": False, "msg": "slot_occupied_by_other_generation"}
                 return 200, {
                     "success": True,
                     "obj": {
@@ -564,12 +581,13 @@ class IsolatedRelayController:
             if action == "stage_fixed":
                 self.generation = gen
                 self.phase = "prepared"
-                self.clients = {}
                 now_ms = int(time.time() * 1000)
+                staged_rows = []
                 for c in req_clients:
-                    # Ensure NOT admitted in live Xray yet!
+                    # Ensure NOT admitted in live Xray yet, preserving all other tenants' clients!
                     self._xray_remove_user(c["clientEmail"])
-                    self.clients[c["clientUuid"]] = {
+                    rec = {
+                        "generation": gen,
                         "clientUuid": c["clientUuid"],
                         "clientEmail": c["clientEmail"],
                         "subId": c["subId"],
@@ -583,6 +601,15 @@ class IsolatedRelayController:
                         "trialStartBytes": 0,
                         "rawLimit": 104_857_600,
                     }
+                    self.clients[c["clientUuid"]] = rec
+                    staged_rows.append({
+                        "clientUuid": rec["clientUuid"],
+                        "clientEmail": rec["clientEmail"],
+                        "subId": rec["subId"],
+                        "flow": rec["flow"],
+                        "rawUp": 0,
+                        "rawDown": 0,
+                    })
                 self._sync_db_locked()
                 return 200, {
                     "success": True,
@@ -591,27 +618,20 @@ class IsolatedRelayController:
                         "operation": op,
                         "phase": "prepared",
                         "instance": self.instance_id,
-                        "clients": [
-                            {
-                                "clientUuid": c["clientUuid"],
-                                "clientEmail": c["clientEmail"],
-                                "subId": c["subId"],
-                                "flow": c["flow"],
-                                "rawUp": 0,
-                                "rawDown": 0,
-                            }
-                            for c in self.clients.values()
-                        ],
+                        "clients": staged_rows,
                     },
                 }
 
             if action == "inspect_fixed":
-                if self.generation != gen or self.phase != "prepared":
+                scoped = [self.clients[uid] for uid in req_uuids if uid in self.clients] if req_uuids else [
+                    c for c in self.clients.values() if c.get("generation", self.generation) == gen
+                ]
+                if not scoped or any(c.get("lanePhase") != "prepared" for c in scoped):
                     return 200, {
                         "success": True,
                         "obj": {"generation": gen, "operation": op, "phase": "vacant", "instance": self.instance_id, "clients": []},
                     }
-                for c in self.clients.values():
+                for c in scoped:
                     self._refresh_client_stats_locked(c)
                 return 200, {
                     "success": True,
@@ -629,14 +649,14 @@ class IsolatedRelayController:
                                 "rawUp": c["rawUp"],
                                 "rawDown": c["rawDown"],
                             }
-                            for c in self.clients.values()
+                            for c in scoped
                         ],
                     },
                 }
 
             if action in ("close", "close_managed", "read_managed", "read_managed_meter"):
-                active_emails = self._xray_inbound_users()
-                for c in self.clients.values():
+                scoped = [self.clients[uid] for uid in req_uuids if uid in self.clients] if req_uuids else list(self.clients.values())
+                for c in scoped:
                     if action in ("close", "close_managed"):
                         self._xray_remove_user(c["clientEmail"])
                         c["lanePhase"] = "prepared"
@@ -644,7 +664,7 @@ class IsolatedRelayController:
                     self._refresh_client_stats_locked(c)
                 self._sync_db_locked()
                 active_after = self._xray_inbound_users()
-                absent = all(c["clientEmail"].lower() not in active_after for c in self.clients.values())
+                absent = all(c["clientEmail"].lower() not in active_after for c in scoped)
                 return 200, {
                     "success": True,
                     "obj": {
@@ -664,16 +684,21 @@ class IsolatedRelayController:
                                 "phase": "open" if c["lanePhase"] == "trial" else c["lanePhase"],
                                 "sessionsEnded": absent,
                             }
-                            for c in self.clients.values()
+                            for c in scoped
                         ],
                     },
                 }
 
             if action == "remove_fixed":
-                for c in self.clients.values():
-                    self._xray_remove_user(c["clientEmail"])
-                self.clients = {}
-                self.phase = "removed"
+                target_uids = req_uuids if req_uuids else [
+                    uid for uid, c in self.clients.items() if c.get("generation", self.generation) == gen
+                ]
+                for uid in target_uids:
+                    c = self.clients.pop(uid, None)
+                    if c:
+                        self._xray_remove_user(c["clientEmail"])
+                if not self.clients:
+                    self.phase = "removed"
                 self._sync_db_locked()
                 return 200, {
                     "success": True,

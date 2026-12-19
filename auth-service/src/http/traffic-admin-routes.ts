@@ -155,6 +155,7 @@ import {
   registerFeishuAppPool,
   registerXr30DeviceInventory,
   reissueStage2GroupClaimCode,
+  resolveAssignedXr30DeviceDelivery,
   retryStage2PostClaimSync,
   type Stage2LocalDeployRuntimeConfig,
 } from "../traffic/stage2-oneclick-delivery.js";
@@ -220,6 +221,41 @@ export function authorizeRouterDeviceDirectTls(localAddress: string, peerAddress
     const socket = request.raw.socket;
     return socket instanceof TLSSocket && socket.encrypted && socket.getProtocol() === "TLSv1.3" &&
       socket.localAddress === localAddress && socket.remoteAddress === peerAddress;
+  };
+}
+
+/**
+ * Multi-customer production router device transport authorizer:
+ * - Accepts direct TLSv1.3 connections from any customer router IP (optional `localAddress` bind check), OR
+ * - Accepts local reverse-proxy loopback ingress (`127.0.0.1` / `::1`) when `allowReverseProxyLoopback` is true
+ *   and upstream Nginx/Caddy terminated HTTPS (`x-forwarded-proto: https`).
+ * Every device endpoint independently enforces constant-time pairing token + X25519 key possession verification.
+ */
+export function authorizeRouterDeviceAuthenticatedTransport(options?: {
+  readonly localAddress?: string;
+  readonly allowReverseProxyLoopback?: boolean;
+}) {
+  const expectedLocal = options?.localAddress?.trim() || "";
+  const allowProxyLoopback = options?.allowReverseProxyLoopback === true;
+  return (request: FastifyRequest): boolean => {
+    const socket = request.raw.socket;
+    if (socket instanceof TLSSocket && socket.encrypted && socket.getProtocol() === "TLSv1.3") {
+      if (expectedLocal && socket.localAddress !== expectedLocal) {
+        return false;
+      }
+      return true;
+    }
+    if (allowProxyLoopback) {
+      const remote = (socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+      if (remote === "127.0.0.1" || remote === "::1") {
+        const fwdProto = String(request.headers["x-forwarded-proto"] ?? "")
+          .split(",")[0]
+          ?.trim()
+          .toLowerCase();
+        return fwdProto === "https";
+      }
+    }
+    return false;
   };
 }
 
@@ -707,6 +743,7 @@ export function registerTrafficAdminHttpRoutes(
         accountId,
         trigger,
         now: deliveryClock,
+        directActivationWithoutReceiver: onboarding?.runtime?.directActivationWithoutReceiver === true,
         ...(onboarding?.runtime
           ? {
               runDeliveryCommand: async (id, command, requestId, actorId) =>
@@ -1153,6 +1190,31 @@ export function registerTrafficAdminHttpRoutes(
     }
   });
   if (onboarding && prepareDeviceBundle) {
+    app.post<{ Body: unknown }>("/api/router-deliveries/resolve-assignment", async (request, reply) => {
+      setNoStore(reply);
+      try {
+        if (!(await onboarding.authorizeDeviceTransport(request))) {
+          return reply.code(403).send(errorBody("router_device_transport_untrusted"));
+        }
+        const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
+        if (!token) {
+          return reply.code(403).send(errorBody("router_device_unauthorized"));
+        }
+        const body = plainObject(request.body);
+        if (!body || typeof body.deviceId !== "string" || body.deviceId.trim().length === 0) {
+          return reply.code(400).send(errorBody("invalid_request"));
+        }
+        return reply.send(
+          resolveAssignedXr30DeviceDelivery(
+            dependencies.database,
+            { deviceId: body.deviceId, credential: token },
+            deliveryClock(),
+          ),
+        );
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    });
     app.post<{Params:{deliveryId:string}}>("/api/router-deliveries/:deliveryId/trial-challenge", async (request, reply) => {
       setNoStore(reply);
       try {
@@ -4601,7 +4663,8 @@ export function registerTrafficAdminHttpRoutes(
       typeof body.deviceId !== "string" ||
       typeof body.label !== "string" ||
       typeof body.deviceCommitment !== "string" ||
-      typeof body.deviceWorkerKexPublicKey !== "string"
+      typeof body.deviceWorkerKexPublicKey !== "string" ||
+      (body.tailscaleIp !== undefined && body.tailscaleIp !== null && typeof body.tailscaleIp !== "string")
     ) {
       return reply.code(400).send(errorBody("invalid_request"));
     }
@@ -4613,6 +4676,7 @@ export function registerTrafficAdminHttpRoutes(
           label: body.label,
           deviceCommitment: body.deviceCommitment,
           deviceWorkerKexPublicKey: body.deviceWorkerKexPublicKey,
+          tailscaleIp: typeof body.tailscaleIp === "string" ? body.tailscaleIp : null,
         },
         deliveryClock().toISOString(),
       );

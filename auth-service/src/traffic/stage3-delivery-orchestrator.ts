@@ -50,6 +50,7 @@ import {
   type Stage3FiveEndRoleFreshness,
   type Stage3FourEndNodeRecord,
   type Stage3FourEndRegistrationSummary,
+  type Stage3FourEndRemoteNodeSpec,
   type Stage3FourEndRemoteTransportConfig,
   type Stage3FourEndRole,
 } from "./stage2-oneclick-delivery.js";
@@ -687,8 +688,10 @@ export function buildRealFnosPassiveOuterSourcesConfig(
     readonly accountId: number;
     readonly deliveryId: string;
     readonly generation: number;
+    readonly resolvedNodes?: Readonly<Record<Stage3FourEndRole, Stage3FourEndRemoteNodeSpec>>;
   },
 ): Record<string, unknown> {
+  const effectiveNodes = params.resolvedNodes ?? transport.nodes;
   const jumpHostsOut: Record<string, { readonly expected_host_key_sha256: string }> = {};
   for (const [alias, j] of Object.entries(transport.jumpHosts)) {
     jumpHostsOut[alias] = { expected_host_key_sha256: j.expectedHostKeySha256 };
@@ -710,26 +713,26 @@ export function buildRealFnosPassiveOuterSourcesConfig(
     jump_hosts: jumpHostsOut,
     relays: {
       R1: {
-        ssh_alias: transport.nodes.R1.sshAlias,
-        expected_host_key_sha256: transport.nodes.R1.expectedHostKeySha256,
+        ssh_alias: effectiveNodes.R1.sshAlias,
+        expected_host_key_sha256: effectiveNodes.R1.expectedHostKeySha256,
       },
       R2: {
-        ssh_alias: transport.nodes.R2.sshAlias,
-        expected_host_key_sha256: transport.nodes.R2.expectedHostKeySha256,
+        ssh_alias: effectiveNodes.R2.sshAlias,
+        expected_host_key_sha256: effectiveNodes.R2.expectedHostKeySha256,
       },
     },
     exits: {
       E1: {
-        ssh_alias: transport.nodes.E1.sshAlias,
-        expected_host_key_sha256: transport.nodes.E1.expectedHostKeySha256,
-        required_jump_alias: transport.nodes.E1.requiredJumpAlias ?? "",
-        expected_wg_if: transport.nodes.E1.expectedWgIf ?? "nspxr30wg",
+        ssh_alias: effectiveNodes.E1.sshAlias,
+        expected_host_key_sha256: effectiveNodes.E1.expectedHostKeySha256,
+        required_jump_alias: effectiveNodes.E1.requiredJumpAlias ?? "",
+        expected_wg_if: effectiveNodes.E1.expectedWgIf ?? "nspxr30wg",
       },
       E2: {
-        ssh_alias: transport.nodes.E2.sshAlias,
-        expected_host_key_sha256: transport.nodes.E2.expectedHostKeySha256,
-        required_jump_alias: transport.nodes.E2.requiredJumpAlias ?? "",
-        expected_wg_if: transport.nodes.E2.expectedWgIf ?? "nspxr30wg",
+        ssh_alias: effectiveNodes.E2.sshAlias,
+        expected_host_key_sha256: effectiveNodes.E2.expectedHostKeySha256,
+        required_jump_alias: effectiveNodes.E2.requiredJumpAlias ?? "",
+        expected_wg_if: effectiveNodes.E2.expectedWgIf ?? "nspxr30wg",
       },
     },
   };
@@ -807,6 +810,19 @@ export async function syncStage3FourEndRegistrationLive(params: {
   const r1B = relayBindingsForNode(liveR1E1.relayId);
   const r2B = relayBindingsForNode(liveR2E1.relayId);
 
+  const resolvedNodes: Record<Stage3FourEndRole, Stage3FourEndRemoteNodeSpec> = {
+    R1: transport.relaysByNodeId?.[String(liveR1E1.relayId)] ?? transport.nodes.R1,
+    R2: transport.relaysByNodeId?.[String(liveR2E1.relayId)] ?? transport.nodes.R2,
+    E1:
+      transport.exitsByHostId?.[String(e1Peer.hostId)] ??
+      transport.exitsByCarrierExitId?.[String(e1Peer.carrierExitId)] ??
+      transport.nodes.E1,
+    E2:
+      transport.exitsByHostId?.[String(e2Peer.hostId)] ??
+      transport.exitsByCarrierExitId?.[String(e2Peer.carrierExitId)] ??
+      transport.nodes.E2,
+  };
+
   const bbPkg = renderFiveRoleBlackBoxPackage({
     packageVersion: `stage4-v1`,
     bundleVersion: `acct-${accountId}-g${delivery.generation}`,
@@ -819,15 +835,15 @@ export async function syncStage3FourEndRegistrationLive(params: {
       nodeLabel: `e1-exit-${e1Peer.carrierExitId}`,
       hostId: e1Peer.hostId,
       carrierExitId: e1Peer.carrierExitId,
-      authoritativeRegion: transport.nodes.E1.authoritativeRegion ?? "US",
-      wgInterface: transport.nodes.E1.expectedWgIf ?? "nspxr30wg",
+      authoritativeRegion: resolvedNodes.E1.authoritativeRegion ?? "US",
+      wgInterface: resolvedNodes.E1.expectedWgIf ?? "nspxr30wg",
     },
     e2: {
       nodeLabel: `e2-exit-${e2Peer.carrierExitId}`,
       hostId: e2Peer.hostId,
       carrierExitId: e2Peer.carrierExitId,
-      authoritativeRegion: transport.nodes.E2.authoritativeRegion ?? "US",
-      wgInterface: transport.nodes.E2.expectedWgIf ?? "nspxr30wg",
+      authoritativeRegion: resolvedNodes.E2.authoritativeRegion ?? "US",
+      wgInterface: resolvedNodes.E2.expectedWgIf ?? "nspxr30wg",
     },
   });
 
@@ -855,7 +871,7 @@ export async function syncStage3FourEndRegistrationLive(params: {
   const timeoutMs = transport.timeoutMs ?? 20_000;
 
   for (const role of FOUR_END_ROLES) {
-    const spec = transport.nodes[role];
+    const spec = resolvedNodes[role];
     const cfgPath = join(spec.remoteConfigDir, `${s2.clientId}.json`);
     const prevNode = prev.nodes[role];
     const isExit = role === "E1" || role === "E2";
@@ -1023,6 +1039,7 @@ export async function syncStage3FourEndRegistrationLive(params: {
       accountId,
       deliveryId: delivery.deliveryId,
       generation: delivery.generation,
+      resolvedNodes,
     });
     const outerRaw = `${JSON.stringify(outerDoc, null, 2)}\n`;
     const outerSha = sha256Hex(outerRaw);
@@ -1607,6 +1624,7 @@ export interface Stage3AutonomousProgressionResult {
 }
 
 const lastAutoClaimSyncMsByAccount = new Map<number, number>();
+const pendingAutoProgressionByAccount = new Map<number, Parameters<typeof runAutonomousProgressionUnlocked>[0]>();
 
 export async function advanceStage3AutonomousOrderProgression(params: {
   readonly db: DatabaseConnection;
@@ -1615,9 +1633,10 @@ export async function advanceStage3AutonomousOrderProgression(params: {
   readonly accountId: number;
   readonly trigger: string;
   readonly now: () => Date;
+  readonly directActivationWithoutReceiver?: boolean;
   readonly runDeliveryCommand?: (
     accountId: number,
-    command: "trial_start" | "trial_close",
+    command: "trial_start" | "trial_close" | "activate",
     requestId: string,
     actorAdminId: number,
   ) => Promise<unknown>;
@@ -1631,9 +1650,23 @@ export async function advanceStage3AutonomousOrderProgression(params: {
 }): Promise<Stage3AutonomousProgressionResult> {
   const existingLock = inFlightAutoProgressionByAccount.get(params.accountId);
   if (existingLock) {
-    return existingLock;
+    pendingAutoProgressionByAccount.set(params.accountId, params);
+    return existingLock.then(async (prev) => {
+      const queued = pendingAutoProgressionByAccount.get(params.accountId);
+      if (!queued) return prev;
+      pendingAutoProgressionByAccount.delete(params.accountId);
+      return advanceStage3AutonomousOrderProgression(queued);
+    });
   }
-  const runPromise = runAutonomousProgressionUnlocked(params).finally(() => {
+  const runPromise = (async () => {
+    let result = await runAutonomousProgressionUnlocked(params);
+    while (pendingAutoProgressionByAccount.has(params.accountId)) {
+      const nextParams = pendingAutoProgressionByAccount.get(params.accountId)!;
+      pendingAutoProgressionByAccount.delete(params.accountId);
+      result = await runAutonomousProgressionUnlocked(nextParams);
+    }
+    return result;
+  })().finally(() => {
     if (inFlightAutoProgressionByAccount.get(params.accountId) === runPromise) {
       inFlightAutoProgressionByAccount.delete(params.accountId);
     }
@@ -1649,9 +1682,10 @@ async function runAutonomousProgressionUnlocked(params: {
   readonly accountId: number;
   readonly trigger: string;
   readonly now: () => Date;
+  readonly directActivationWithoutReceiver?: boolean;
   readonly runDeliveryCommand?: (
     accountId: number,
-    command: "trial_start" | "trial_close",
+    command: "trial_start" | "trial_close" | "activate",
     requestId: string,
     actorAdminId: number,
   ) => Promise<unknown>;
@@ -1728,6 +1762,7 @@ async function runAutonomousProgressionUnlocked(params: {
     if (deliv.phase === "testing" || deliv.phase === "trial_closing" || deliv.phase === "awaiting_signoff") {
       steps.push("wg_3_peers_trial_started");
     }
+    if (deliv.phase === "active") steps.push("wg_3_peers_and_6_lanes_activated");
     if (s2.fiveEndBlackbox?.status === "ready_5_of_5") steps.push("five_end_5_of_5");
     if (deliv.device?.stagedDelivery?.sixLaneReadback?.status === "verified_6_of_6") steps.push("six_lane_6_of_6_verified");
     if (deliv.phase === "awaiting_signoff") steps.push("trial_closed_awaiting_signoff");
@@ -1809,7 +1844,9 @@ async function runAutonomousProgressionUnlocked(params: {
     if (!groupReady) incompleteItems.push("awaiting_feishu_group_claim_and_3_menus");
     if (!hasFourEndChannel) incompleteItems.push("four_end_channel_unavailable");
     if (!params.runDeliveryCommand) incompleteItems.push("trial_runtime_unavailable");
-    if (!params.verifySixLanes) incompleteItems.push("independent_six_verifier_unavailable");
+    if (!params.directActivationWithoutReceiver && !params.verifySixLanes) {
+      incompleteItems.push("independent_six_verifier_unavailable");
+    }
 
     // Once device 7+18 is applied and 4-end channel exists, run 4-end registration idempotently.
     if (deviceApplied && hasFourEndChannel && curS2.fourEndRegistration?.status !== "registered_all_4") {
@@ -1828,6 +1865,10 @@ async function runAutonomousProgressionUnlocked(params: {
       curDelivery = readRouterDelivery(db, accountId)!.state;
     }
 
+    const groupReadyAfterFourEnd = curS2.claimStatus === "active_bound" && curS2.groupMenuStatus === "synced";
+    if (groupReadyAfterFourEnd) {
+      incompleteItems = incompleteItems.filter((item) => item !== "awaiting_feishu_group_claim_and_3_menus");
+    }
     const fourEndReady =
       hasFourEndChannel &&
       curS2.fourEndRegistration?.status === "registered_all_4" &&
@@ -1835,6 +1876,30 @@ async function runAutonomousProgressionUnlocked(params: {
     if (hasFourEndChannel && !fourEndReady) incompleteItems.push("four_end_registration_incomplete");
 
     if (
+      params.directActivationWithoutReceiver === true &&
+      deviceFullyReadyForAutoTrial &&
+      groupReadyAfterFourEnd &&
+      fourEndReady &&
+      curDelivery.phase === "claimed" &&
+      params.runDeliveryCommand
+    ) {
+      const bundleScope = curDelivery.device?.stagedDelivery?.stageBundleSha256 ?? "";
+      const actReqId = deterministicUuidFromSeed(
+        `stage3-auto-direct-activate:${accountId}:${curDelivery.deliveryId}:${curDelivery.generation}:${bundleScope}`,
+      );
+      try {
+        await params.runDeliveryCommand(accountId, "activate", actReqId, actorAdminId);
+        actionsTaken.push("auto_direct_activate");
+      } catch (err) {
+        failureCode = failureCode ?? (err instanceof TrafficControlDomainError ? err.code : "direct_activate_failed");
+        actionsTaken.push(`auto_direct_activate_err:${failureCode}`);
+      }
+      if (runtime) {
+        await refreshStage3FiveEndStatus({ db, runtime, accountId, now: now() });
+      }
+      curS2 = readStage2OrderDeliverySummary(db, accountId)!;
+      curDelivery = readRouterDelivery(db, accountId)!.state;
+    } else if (
       deviceFullyReadyForAutoTrial &&
       groupReady &&
       fourEndReady &&
@@ -1965,7 +2030,12 @@ async function runAutonomousProgressionUnlocked(params: {
 
   let stage: Stage3ContinuationSummary["stage"];
   let status: Stage3ContinuationSummary["status"];
-  if (curDelivery.phase === "awaiting_signoff") {
+  if (curDelivery.phase === "active") {
+    stage = "awaiting_signoff";
+    status = "awaiting_signoff";
+    failureCode = null;
+    incompleteItems = [];
+  } else if (curDelivery.phase === "awaiting_signoff") {
     if (trialTimedOut) {
       // Only mark closed_incomplete AFTER real trial_close confirmation finished!
       stage = "closed_incomplete";

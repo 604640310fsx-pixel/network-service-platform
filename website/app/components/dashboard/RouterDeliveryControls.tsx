@@ -60,7 +60,7 @@ const copy = {
 } as const;
 
 const actions: Partial<Record<AdminRouterDelivery["phase"], readonly AdminRouterDeliveryAction[]>> = {
-  staged:["assign_device"],assigned:["revoke_device"],claimed:["trial_start","revoke_device"],
+  staged:["assign_device"],assigned:["revoke_device"],claimed:["activate","trial_start","revoke_device"],
   testing:["trial_close"],awaiting_signoff:["activate","revoke_device"],active:["stop"],stopped:["resume","revoke_device"],
 };
 
@@ -576,7 +576,11 @@ export function RouterDeliveryControls({
           {autoProg?.autoProgressionEnabled && (
             <p role="status" data-testid={`stage3-auto-progress-${accountId}`}>
               <strong>{chinese ? "一键全自动推进进度" : "Autonomous one-click progression"}:</strong>{" "}
-              {autoProg.stage === "closed_incomplete" || autoProg.status === "closed_incomplete"
+              {delivery.phase === "active"
+                ? (chinese
+                    ? "自动开通已完成：六路专线与双端 WG 已放行启用"
+                    : "Autonomous provisioning complete: 6 lanes & dual-exit WG active")
+                : autoProg.stage === "closed_incomplete" || autoProg.status === "closed_incomplete"
                 ? (chinese
                     ? `已安全关停（存在未完成项：${(autoProg.incompleteItems ?? []).join(", ") || autoProg.failureCode || "timeout"}）`
                     : `Safely closed incomplete (${(autoProg.incompleteItems ?? []).join(", ") || autoProg.failureCode || "timeout"})`)

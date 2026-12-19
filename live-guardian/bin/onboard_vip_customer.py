@@ -2576,6 +2576,9 @@ def _run_install_fnos_unit(args, verified_signed_auth=None, emit_and_exit=True):
         dev_worker_kex_pub = str(spec.get("device_worker_kex_public_key") or "").strip()
         fnos_worker_kex_pub = str(spec.get("fnos_worker_kex_public_key") or "").strip()
         worker_socket_path = str(spec.get("worker_socket_path") or "").strip()
+        unit_device_ts_ip = str(spec.get("device_tailscale_ip") or "").strip()
+        if unit_device_ts_ip and not FNOS_IPV4_RE.fullmatch(unit_device_ts_ip):
+            raise _FnosUnitError("conflict_invalid_unit", "device_tailscale_ip_invalid")
 
         is_unbound_claim_mode = bool(not chat_sha and FNOS_HEX64_RE.fullmatch(claim_code_sha))
         if claim_code_sha and not FNOS_HEX64_RE.fullmatch(claim_code_sha):
@@ -2884,7 +2887,11 @@ def _run_install_fnos_unit(args, verified_signed_auth=None, emit_and_exit=True):
                 ]
                 if unit_device_id:
                     prov_argv.extend(["--device-id", unit_device_id])
-                eff_allowed_xr30_ip = str(getattr(args, "allowed_xr30_ip", "") or ("127.0.0.1" if getattr(args, "allow_offline_loopback_test", False) else "")).strip()
+                eff_allowed_xr30_ip = str(
+                    unit_device_ts_ip
+                    or getattr(args, "allowed_xr30_ip", "")
+                    or ("127.0.0.1" if getattr(args, "allow_offline_loopback_test", False) else "")
+                ).strip()
                 if eff_allowed_xr30_ip:
                     prov_argv.extend(["--allowed-xr30-ip", eff_allowed_xr30_ip])
                 if getattr(args, "allow_offline_loopback_test", False):
@@ -3030,7 +3037,7 @@ def _run_install_fnos_unit(args, verified_signed_auth=None, emit_and_exit=True):
                     delivery_id=delivery_id,
                     generation=generation,
                     key_version=eff_worker_kver,
-                    allowed_xr30_ip=str(getattr(args, "allowed_xr30_ip", "") or "").strip(),
+                    allowed_xr30_ip=str(unit_device_ts_ip or getattr(args, "allowed_xr30_ip", "") or "").strip(),
                     gw_secret_path=tenant_gw_secret_path,
                     worker_socket_path=worker_socket_path,
                     allow_offline_loopback_test=bool(getattr(args, "allow_offline_loopback_test", False)),

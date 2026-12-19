@@ -126,6 +126,8 @@ export interface RouterOnboardingEvidence {
 export interface RouterOnboardingRuntime {
   readonly localTrialOnly?: true;
   readonly localBoundedTrial?: true;
+  /** Route A production direct activation/resume without temporary E13 receiver probes. */
+  readonly directActivationWithoutReceiver?: true;
   /** No inferred counters or transport state. Null means evidence unavailable. */
   inspect(scope: RouterOnboardingScope, operation?: RouterDeliveryOperation): Promise<RouterOnboardingEvidence | null>;
   /**
@@ -319,7 +321,14 @@ export function routerDeliverySummary(
   };
 }
 
-export function assignRouterDevice(db: DatabaseConnection, accountId: number, commitment: string, now: Date, actor: number) {
+export function assignRouterDevice(
+  db: DatabaseConnection,
+  accountId: number,
+  commitment: string,
+  now: Date,
+  actor: number,
+  options?: { readonly deviceId?: string | null; readonly ttlMs?: number },
+) {
   if (!hex.test(commitment)) reject("invalid_router_device_commitment",400);
   return db.transaction(() => {
     const entry = requireEntry(db,accountId);
@@ -329,7 +338,15 @@ export function assignRouterDevice(db: DatabaseConnection, accountId: number, co
       AND json_extract(details_json,'$.device.credentialSha256')=? LIMIT 1`).all(ROUTER_DELIVERY_EVENT,commitment).length) {
       reject("router_device_commitment_reused");
     }
-    const device = {id:randomUUID(),credentialSha256:commitment,expiresAt:new Date(now.getTime()+2*TRIAL_MS).toISOString()};
+    const assignedId =
+      typeof options?.deviceId === "string" && id.test(options.deviceId.trim())
+        ? options.deviceId.trim()
+        : randomUUID();
+    const ttlMs =
+      typeof options?.ttlMs === "number" && Number.isSafeInteger(options.ttlMs) && options.ttlMs > 0
+        ? options.ttlMs
+        : 2 * TRIAL_MS;
+    const device = {id:assignedId,credentialSha256:commitment,expiresAt:new Date(now.getTime()+ttlMs).toISOString()};
     save(db,entry,{...entry.state,device,phase:"assigned"},now.toISOString(),actor);
     return routerDeliverySummary(db,accountId)!;
   }).immediate();
@@ -2254,23 +2271,55 @@ function trialBytes(a: readonly RouterDeliveryCounter[], b: readonly RouterDeliv
   return Number.isSafeInteger(bytes) ? bytes : null;
 }
 
-function eligible(db: DatabaseConnection, state: RouterDeliveryState, command: RouterDeliveryCommand, now: number) {
+function eligible(db: DatabaseConnection, state: RouterDeliveryState, command: RouterDeliveryCommand, now: number,
+  directWithoutReceiver = false) {
   if (command !== "activate" && command !== "resume") return;
   const account = readTrafficAccountEffectiveState(db,state.accountId);
   const p = db.prepare(`SELECT monthly_quota_bytes,extra_quota_bytes,cycle_used_2x_bytes FROM traffic_accounts WHERE id=?`)
     .all(state.accountId)[0] as {monthly_quota_bytes:number;extra_quota_bytes:number;cycle_used_2x_bytes:number} | undefined;
+  const deviceReady = Boolean(
+    state.device?.verifiedAt ||
+      (directWithoutReceiver &&
+        state.device?.pairedKeysVerifiedAt &&
+        state.device?.stagedDelivery?.status === "applied_local_verified" &&
+        (!state.device.stagedDelivery.standardSupplement ||
+          (state.device.stagedDelivery.standardSupplement.status === "applied_durable_ready_pending_independent_six" &&
+            state.device.stagedDelivery.standardSupplement.pendingLocalSecretFunctions?.length === 0))),
+  );
   if (!account || !p || (account.effectiveEndsAt !== null && !(now < time(account.effectiveEndsAt))) ||
       (p.monthly_quota_bytes+p.extra_quota_bytes > 0 && p.cycle_used_2x_bytes >= p.monthly_quota_bytes+p.extra_quota_bytes) ||
-      !state.device?.verifiedAt) reject("router_delivery_not_eligible");
+      !deviceReady) reject("router_delivery_not_eligible");
 }
 
 function requireScopedQuiet(db: DatabaseConnection, target: RouterOnboardingScope,
-  evidence: RouterOnboardingEvidence, now: number): void {
+  evidence: RouterOnboardingEvidence, now: number, directWithoutReceiver = false): void {
   const policy = db.prepare("SELECT poll_interval_sec FROM traffic_control_settings WHERE id=1")
     .all()[0] as {poll_interval_sec:number} | undefined;
   const current = db.prepare(`SELECT b.current_up_kbps,b.last_polled_at,b.client_uuid,
     a.is_live_protected,a.last_live_activity_at FROM traffic_account_bindings b JOIN traffic_accounts a ON a.id=b.account_id
     WHERE b.id=? AND b.account_id=?`);
+  if (directWithoutReceiver) {
+    const busy = target.legs.some((leg) => {
+      const legState = current.all(leg.bindingId, target.accountId)[0] as {
+        current_up_kbps: number;
+        client_uuid: string;
+        is_live_protected: number;
+        last_live_activity_at: string | null;
+      } | undefined;
+      if (!legState || legState.client_uuid !== leg.clientUuid) return true;
+      if (!(legState.current_up_kbps < OFFAIR_SILENCE_MAX_UP_KBPS)) return true;
+      if (
+        legState.is_live_protected === 1 &&
+        legState.last_live_activity_at !== null &&
+        !(now - time(legState.last_live_activity_at) >= OFFAIR_GRACE_MS)
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (busy) reject("router_delivery_offair_unproven");
+    return;
+  }
   if (!policy || !(Number(evidence.verifiedQuietMs) >= OFFAIR_GRACE_MS) || target.legs.some((leg) => {
     const legState = current.all(leg.bindingId,target.accountId)[0] as {
       current_up_kbps:number;last_polled_at:string | null;client_uuid:string;
@@ -2410,6 +2459,9 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
   let peerKeys: RouterPeerPairingProof | undefined;
   let managedBaseline: ManagedMeterObservation | undefined;
   const managed = usesRouterManagedMeter(db,accountId);
+  const directWithoutReceiver = runtime.directActivationWithoutReceiver === true;
+  const directActivateFromClaimed =
+    directWithoutReceiver && command === "activate" && entry.state.phase === "claimed";
   const sameRequest = previous?.requestId === requestId;
   const localSafetyPause = runtime.localBoundedTrial && command === "trial_close";
   if (sameRequest && previous.command !== command) reject("router_delivery_request_reused");
@@ -2417,13 +2469,16 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
 
   if (!sameRequest) {
     if (entry.state.phase !== sourcePhase[command] &&
+        !directActivateFromClaimed &&
         !(runtime.localBoundedTrial && command === "trial_close" && entry.state.phase === "trial_starting")) {
       reject("router_delivery_transition_invalid");
     }
     if (command === "trial_start" && entry.state.device?.isolatedVerifiedAt) {
       reject("router_delivery_new_trial_required");
     }
-    if (command === "trial_start") peerKeys = await trustedRouterPeerKeys(db,bound,peerRuntime);
+    if (command === "trial_start" || directActivateFromClaimed) {
+      peerKeys = await trustedRouterPeerKeys(db,bound,peerRuntime);
+    }
     const before = localSafetyPause ? null :
       readEvidence(await awaitRouterRuntime(runtime.inspect(bound)),bound,clock().getTime());
     if (!localSafetyPause && !before?.terminal) reject("router_delivery_runtime_unproven");
@@ -2435,8 +2490,8 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
         (!localTrialStart && !leg.independentTrafficBlocked))) {
       reject("router_delivery_runtime_unproven");
     }
-    if (command === "stop") requireScopedQuiet(db,bound,before!,clock().getTime());
-    if (command === "activate" && (!entry.state.device?.verifiedAt ||
+    if (command === "stop") requireScopedQuiet(db,bound,before!,clock().getTime(),directWithoutReceiver);
+    if (command === "activate" && !directWithoutReceiver && (!entry.state.device?.verifiedAt ||
       !entry.state.trial?.finalCounters || !sameCounters(counters(before!),entry.state.trial.finalCounters))) {
       reject("router_delivery_baseline_unproven");
     }
@@ -2453,7 +2508,7 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
       const now = clock();
       if (readRouterDelivery(db,accountId)?.revision !== entry.revision) reject("router_delivery_changed");
       plan = requirePlan(db,entry,now.getTime());
-      eligible(db,entry.state,command,now.getTime());
+      eligible(db,entry.state,command,now.getTime(),directWithoutReceiver);
       if (db.prepare(`SELECT 1 FROM traffic_control_events WHERE account_id=? AND event_type=?
         AND json_extract(details_json,'$.operation.requestId')=? LIMIT 1`).all(accountId,ROUTER_DELIVERY_EVENT,requestId).length) {
         reject("router_delivery_request_reused");
@@ -2464,7 +2519,7 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
       }
       const operation = {requestId,command,initiatedAt:now.toISOString(),deadlineAt,
         baselines:command === "activate" ? (managedBaseline?.legs.map(({bindingId,rawUp,rawDown}) => ({bindingId,rawUp,rawDown}))
-          ?? entry.state.trial!.finalCounters!) : localSafetyPause ? entry.state.trial!.baselines : counters(before!),
+          ?? entry.state.trial?.finalCounters ?? counters(before!)) : localSafetyPause ? entry.state.trial!.baselines : counters(before!),
         ...(managedBaseline ? {managedBaseline} : {})};
       const trial = command === "trial_start"
         ? {requestId,startedAt:now.toISOString(),deadlineAt,baselines:operation.baselines} : entry.state.trial;
@@ -2501,15 +2556,15 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
         (!(clock().getTime() < time(operation.deadlineAt)) || (sameRequest && evidence?.safeToContinue !== true))) {
       return routerDeliverySummary(db,accountId)!;
     }
-    eligible(db,entry.state,command,clock().getTime());
+    eligible(db,entry.state,command,clock().getTime(),directWithoutReceiver);
     if (readRouterDelivery(db,accountId)?.revision !== entry.revision) reject("router_delivery_changed");
     requirePlan(db,entry,clock().getTime());
     if (command === "stop") {
       const quiet = sameRequest ? evidence : readEvidence(await awaitRouterRuntime(runtime.inspect(bound)),bound,clock().getTime());
       if (!quiet) reject("router_delivery_offair_unproven");
-      requireScopedQuiet(db,bound,quiet,clock().getTime());
+      requireScopedQuiet(db,bound,quiet,clock().getTime(),directWithoutReceiver);
     }
-    if (command === "trial_start") {
+    if (command === "trial_start" || (command === "activate" && directWithoutReceiver)) {
       await installPairedRouterPeers(db,entry,bound,clock,peerRuntime,peerKeys);
       if (!(clock().getTime() < time(operation.deadlineAt))) return routerDeliverySummary(db,accountId)!;
     }
@@ -2523,7 +2578,7 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
   }
   if (!evidence?.terminal) return routerDeliverySummary(db,accountId)!;
 
-  if (command === "trial_start") {
+  if (command === "trial_start" || (command === "activate" && directWithoutReceiver)) {
     const lease = byRouterAccount(db,accountId);
     if (lease && routerBindingPlan(lease).deferredDevicePeers) {
       const paired = routerBindingPlan(lease).pairedPeers;
@@ -2570,7 +2625,7 @@ export async function runRouterDeliveryCommand(db: DatabaseConnection, runtime: 
     const now = clock();
     if (readRouterDelivery(db,accountId)?.revision !== entry.revision) reject("router_delivery_changed");
     requirePlan(db,entry,now.getTime());
-    eligible(db,entry.state,command,now.getTime());
+    eligible(db,entry.state,command,now.getTime(),directWithoutReceiver);
     let next: RouterDeliveryState = {...entry.state,phase:terminalPhase[command]};
     if (command === "trial_close") {
       next = {...next,trial:{...next.trial!,closedAt:now.toISOString(),finalCounters:counters(evidence),rawBytes:closedTrialBytes!}};

@@ -58,7 +58,11 @@ import {
   type DatabaseReadinessProbe,
 } from "./db.js";
 import { createMonitorPrivateClient } from "./monitor/private-client.js";
-import { authorizeRouterDeviceDirectTls, type TrafficAdminHttpDependencies } from "./http/traffic-admin-routes.js";
+import {
+  authorizeRouterDeviceAuthenticatedTransport,
+  authorizeRouterDeviceDirectTls,
+  type TrafficAdminHttpDependencies,
+} from "./http/traffic-admin-routes.js";
 import { startOrderExpirySweep } from "./payment/order-expiry.js";
 import { startRegistrationMailRuntime } from "./registration/mail-runtime.js";
 import { ResendMailTransport } from "./registration/resend-mail-transport.js";
@@ -343,6 +347,7 @@ export function createAuthTrafficXuiClient(config: Pick<ReturnType<typeof loadCo
     nativeLocalManagedCore:local && process.env.ROUTER_LOCAL_MANAGED_CORE === "true",
     nativeLocalTrialLifecycle:local && process.env.ROUTER_LOCAL_TRIAL_LIFECYCLE === "true",
     nativeLocalFixedMaintenance,
+    standardXuiRouterRuntime:process.env.ROUTER_STANDARD_XUI_RUNTIME === "true",
     routerPathVerifier,
     managedResidentialInventory,
     managedResidentialDatabase:database,
@@ -410,15 +415,61 @@ function readLocalRouterPreflight(config: ReturnType<typeof loadConfig>) {
   };
 }
 
+function readPublicOrMultiDeviceRouterTls() {
+  const enabled = process.env.ROUTER_DEVICE_PUBLIC_HTTPS;
+  if (enabled === undefined || enabled === "false") return undefined;
+  if (enabled !== "true") {
+    throw new Error("ROUTER_DEVICE_PUBLIC_HTTPS must be 'true' or 'false'");
+  }
+  const directory = process.env.CREDENTIALS_DIRECTORY;
+  let loopbackHttps:
+    | { readonly key: Buffer; readonly cert: Buffer; readonly minVersion: "TLSv1.3"; readonly maxVersion: "TLSv1.3" }
+    | undefined;
+  if (directory && isAbsolute(directory) && realpathSync(directory) === directory) {
+    const keyPath = join(directory, "router_device_tls_key");
+    const certPath = join(directory, "router_device_tls_cert");
+    try {
+      const ks = lstatSync(keyPath);
+      const cs = lstatSync(certPath);
+      if (
+        ks.isFile() &&
+        cs.isFile() &&
+        (ks.mode & 0o777) === 0o600 &&
+        (cs.mode & 0o777) === 0o600
+      ) {
+        loopbackHttps = {
+          key: readFileSync(keyPath),
+          cert: readFileSync(certPath),
+          minVersion: "TLSv1.3" as const,
+          maxVersion: "TLSv1.3" as const,
+        };
+      }
+    } catch {
+      // Behind Nginx/Caddy HTTPS reverse proxy on loopback, direct TLS key/cert files are optional.
+    }
+  }
+  return {
+    ...(loopbackHttps ? { loopbackHttps } : {}),
+    routerOnboarding: {
+      prepareDeviceBundle: prepareRouterDevicePreflightBundle,
+      authorizeDeviceTransport: authorizeRouterDeviceAuthenticatedTransport({
+        allowReverseProxyLoopback: true,
+      }),
+      deviceKeyPairingEnabled: process.env.ROUTER_DEVICE_KEY_PAIRING_ENABLED === "true",
+    },
+  };
+}
+
 /** Auth startup accepts only explicitly installed, in-process integrations. */
 export async function startAuthService(integrations: TrustedTrafficIntegrations = {}) {
   const config = loadConfig();
   const localRouter = readLocalRouterPreflight(config);
   const normalRouterTls = readNormalRouterDeviceTls();
-  if (localRouter && normalRouterTls) {
-    throw new Error("Local router preflight cannot be combined with normal router device TLS");
+  const publicRouterTls = readPublicOrMultiDeviceRouterTls();
+  if ([localRouter, normalRouterTls, publicRouterTls].filter(Boolean).length > 1) {
+    throw new Error("Only one router device TLS mode may be enabled at a time");
   }
-  const activeDeviceTls = localRouter ?? normalRouterTls;
+  const activeDeviceTls = localRouter ?? normalRouterTls ?? publicRouterTls;
   if (activeDeviceTls && integrations.routerOnboarding) {
     throw new Error("Configured router device TLS cannot be combined with another device integration");
   }
@@ -555,7 +606,7 @@ export async function startAuthService(integrations: TrustedTrafficIntegrations 
       const stage2Delivery: Stage2LocalDeployRuntimeConfig | null | undefined =
         integrations.stage2Delivery !== undefined
           ? integrations.stage2Delivery
-          : config.nodeEnv !== "production" && process.env.STAGE2_ONECLICK_DELIVERY_ENABLED === "true"
+          : process.env.STAGE2_ONECLICK_DELIVERY_ENABLED === "true"
             ? loadTrustedStage2DeliveryConfig(process.env.CREDENTIALS_DIRECTORY)
             : undefined;
       const baseOnboarding = activeDeviceTls?.routerOnboarding ?? integrations.routerOnboarding;
@@ -567,7 +618,8 @@ export async function startAuthService(integrations: TrustedTrafficIntegrations 
             ...(independentTrialReader !== undefined ? { readLocalIndependentTrialChecks: independentTrialReader } : {}),
           }
         : undefined;
-      const routerAuthority = activeDeviceTls && trafficXuiClient.routerSlotRuntime?.runLocalLifecycle
+      const directActivationWithoutReceiver = process.env.ROUTER_DIRECT_ACTIVATE_WITHOUT_RECEIVER === "true";
+      const routerAuthority = (activeDeviceTls || onboardingWithPairing) && trafficXuiClient.routerSlotRuntime?.runLocalLifecycle
         ? {
             ...onboardingWithPairing!,
             runtime: createLocalTrialRuntime(
@@ -576,6 +628,7 @@ export async function startAuthService(integrations: TrustedTrafficIntegrations 
               (nodeId) => readRouterMeterAuth(database, trafficEncKeyring, nodeId),
               () => new Date(),
               independentTrialReader,
+              { directActivationWithoutReceiver },
             ),
           }
         : onboardingWithPairing;

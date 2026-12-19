@@ -547,7 +547,7 @@ func writeFsyncedFile(targetPath string, content []byte, perm os.FileMode) error
 
 // ---- Pinned HTTPS TLS 1.3 Client (Exact Pattern from Vetted xr30-staged-consumer.go) ----
 
-func buildHTTPClient(authURL, connectIP, caCertPath, leafPin string, allowLoopbackHTTP bool) (*http.Client, error) {
+func buildHTTPClient(authURL, connectIP, caCertPath, leafPin string, allowLoopbackHTTP, allowPublicWebPKI bool) (*http.Client, error) {
 	u, err := url.Parse(authURL)
 	if err != nil || u.Host == "" {
 		return nil, errors.New("auth_url_invalid")
@@ -564,23 +564,30 @@ func buildHTTPClient(authURL, connectIP, caCertPath, leafPin string, allowLoopba
 	if u.Scheme != "https" {
 		return nil, errors.New("https_required")
 	}
-	if caCertPath == "" || !strings.HasPrefix(leafPin, "sha256//") {
+	var pool *x509.CertPool
+	if caCertPath != "" {
+		caBytes, err := readStrictRegularFile(caCertPath, false)
+		if err != nil {
+			return nil, errors.New("ca_cert_unreadable")
+		}
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caBytes) {
+			return nil, errors.New("ca_cert_invalid")
+		}
+	} else if !allowPublicWebPKI {
 		return nil, errors.New("pinned_ca_and_spki_required")
 	}
-	caBytes, err := readStrictRegularFile(caCertPath, false)
-	if err != nil {
-		return nil, errors.New("ca_cert_unreadable")
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caBytes) {
-		return nil, errors.New("ca_cert_invalid")
+	if !allowPublicWebPKI && !strings.HasPrefix(leafPin, "sha256//") {
+		return nil, errors.New("pinned_ca_and_spki_required")
 	}
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		MaxVersion: tls.VersionTLS13,
 		ServerName: u.Hostname(),
 		RootCAs:    pool,
-		VerifyPeerCertificate: func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
+	}
+	if strings.HasPrefix(leafPin, "sha256//") {
+		tlsCfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
 			if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
 				return errors.New("tls_chain_unverified")
 			}
@@ -591,7 +598,7 @@ func buildHTTPClient(authURL, connectIP, caCertPath, leafPin string, allowLoopba
 				return errors.New("tls_spki_pin_mismatch")
 			}
 			return nil
-		},
+		}
 	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 15 * time.Second}
 	tr := &http.Transport{
@@ -843,6 +850,7 @@ type agentConfig struct {
 	CACertPath         string
 	LeafPin            string
 	AllowLoopbackHTTP  bool
+	AllowPublicWebPKI  bool
 	DeliveryID         string
 	DeviceID           string
 	Generation         int
@@ -941,7 +949,7 @@ func runClaimAndPoP(cfg agentConfig) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	client, err := buildHTTPClient(cfg.AuthURL, cfg.ConnectIP, cfg.CACertPath, cfg.LeafPin, cfg.AllowLoopbackHTTP)
+	client, err := buildHTTPClient(cfg.AuthURL, cfg.ConnectIP, cfg.CACertPath, cfg.LeafPin, cfg.AllowLoopbackHTTP, cfg.AllowPublicWebPKI)
 	if err != nil {
 		return nil, err
 	}
@@ -3473,7 +3481,7 @@ func runSyncApply(cfg agentConfig) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	client, err := buildHTTPClient(cfg.AuthURL, cfg.ConnectIP, cfg.CACertPath, cfg.LeafPin, cfg.AllowLoopbackHTTP)
+	client, err := buildHTTPClient(cfg.AuthURL, cfg.ConnectIP, cfg.CACertPath, cfg.LeafPin, cfg.AllowLoopbackHTTP, cfg.AllowPublicWebPKI)
 	if err != nil {
 		return nil, err
 	}
@@ -4769,7 +4777,64 @@ func runRollback(cfg agentConfig) (map[string]any, error) {
 	}, nil
 }
 
+func resolveWarehouseOrderAssignment(cfg agentConfig) (agentConfig, error) {
+	if strings.TrimSpace(cfg.DeviceID) == "" {
+		return cfg, errors.New("device_id_invalid")
+	}
+	token, err := readStrictTokenFile(cfg.TokenFile)
+	if err != nil {
+		return cfg, err
+	}
+	client, err := buildHTTPClient(cfg.AuthURL, cfg.ConnectIP, cfg.CACertPath, cfg.LeafPin, cfg.AllowLoopbackHTTP, cfg.AllowPublicWebPKI)
+	if err != nil {
+		return cfg, err
+	}
+	baseURL := strings.TrimRight(cfg.AuthURL, "/")
+	st, raw, err := postJSONIdempotentRetry(
+		client,
+		baseURL+"/api/router-deliveries/resolve-assignment",
+		token,
+		map[string]any{"deviceId": strings.TrimSpace(cfg.DeviceID)},
+		2,
+	)
+	if err != nil || st != 200 {
+		return cfg, fmt.Errorf("resolve_assignment_http_%d", st)
+	}
+	var resp struct {
+		Assigned             bool   `json:"assigned"`
+		DeviceID             string `json:"deviceId"`
+		DeliveryID           string `json:"deliveryId"`
+		Generation           int    `json:"generation"`
+		ConfigurationVersion string `json:"configurationVersion"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return cfg, errors.New("resolve_assignment_json_invalid")
+	}
+	if !resp.Assigned {
+		return cfg, errors.New("order_assignment_pending")
+	}
+	if !uuidRe.MatchString(resp.DeliveryID) || !hex64Re.MatchString(resp.ConfigurationVersion) || resp.Generation < 1 {
+		return cfg, errors.New("resolve_assignment_scope_invalid")
+	}
+	if uuidRe.MatchString(strings.TrimSpace(resp.DeviceID)) {
+		cfg.DeviceID = strings.TrimSpace(resp.DeviceID)
+	}
+	cfg.DeliveryID = resp.DeliveryID
+	cfg.Generation = resp.Generation
+	cfg.ConfigVersion = resp.ConfigurationVersion
+	return cfg, nil
+}
+
 func runAutoEnroll(cfg agentConfig) (map[string]any, error) {
+	resolvedFromInventory := false
+	if strings.TrimSpace(cfg.DeliveryID) == "" || strings.TrimSpace(cfg.ConfigVersion) == "" {
+		nextCfg, rErr := resolveWarehouseOrderAssignment(cfg)
+		if rErr != nil {
+			return nil, rErr
+		}
+		cfg = nextCfg
+		resolvedFromInventory = true
+	}
 	claimRan := false
 	claimSkipped := false
 	if cfg.TargetRoot != "" {
@@ -4806,9 +4871,19 @@ func runAutoEnroll(cfg agentConfig) (map[string]any, error) {
 			claimRes = res
 		}
 	}
-	syncRes, err := runSyncApply(cfg)
-	if err != nil {
-		return nil, err
+	var syncRes map[string]any
+	var syncErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		syncRes, syncErr = runSyncApply(cfg)
+		if syncErr == nil {
+			break
+		}
+		errMsg := syncErr.Error()
+		if attempt < 5 && (strings.Contains(errMsg, "fetch_staged_bundle_http_409") || strings.Contains(errMsg, "fetch_standard_bundle_http_409")) {
+			time.Sleep(1500 * time.Millisecond)
+			continue
+		}
+		return nil, syncErr
 	}
 	workerStarted := false
 	if cfg.TargetRoot == "/" && cfg.AllowOpenWrtRoot && cfg.ExecuteOwned && runtime.GOOS == "linux" {
@@ -4830,12 +4905,15 @@ func runAutoEnroll(cfg agentConfig) (map[string]any, error) {
 		}
 	}
 	out := map[string]any{
-		"ok":            syncRes["ok"],
-		"mode":          "auto-enroll",
-		"claimRan":      claimRan,
-		"claimSkipped":  claimSkipped,
-		"workerStarted": workerStarted,
-		"sync":          syncRes,
+		"ok":                    syncRes["ok"],
+		"mode":                  "auto-enroll",
+		"resolvedFromInventory": resolvedFromInventory,
+		"deliveryId":            cfg.DeliveryID,
+		"generation":            cfg.Generation,
+		"claimRan":              claimRan,
+		"claimSkipped":          claimSkipped,
+		"workerStarted":         workerStarted,
+		"sync":                  syncRes,
 	}
 	if claimRes != nil {
 		out["claim"] = claimRes
@@ -4868,6 +4946,7 @@ func main() {
 	flag.StringVar(&cfg.CACertPath, "ca-cert", "", "pinned CA PEM file path")
 	flag.StringVar(&cfg.LeafPin, "leaf-pin", "", "pinned leaf SPKI sha256//... pin")
 	flag.BoolVar(&cfg.AllowLoopbackHTTP, "allow-loopback-http", false, "local 127.0.0.1 unit/smoke test only")
+	flag.BoolVar(&cfg.AllowPublicWebPKI, "allow-public-webpki", false, "validate public HTTPS server via system WebPKI root store (TLS 1.3)")
 	flag.StringVar(&cfg.DeliveryID, "delivery-id", "", "order delivery UUID")
 	flag.StringVar(&cfg.DeviceID, "device-id", "", "paired device UUID")
 	flag.IntVar(&cfg.Generation, "generation", 0, "order generation")

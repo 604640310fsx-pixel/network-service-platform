@@ -42,19 +42,24 @@ start_service() {
 	procd_set_param command /bin/sh -c '
 		set -eu
 		. /etc/nsp-secrets/auto-enroll.env
+		# Cold-boot RTC-less clock sync via pure IPv4 NTP (zero DNS dependency) before TLS 1.3 & PoP checks
+		if command -v ntpd >/dev/null 2>&1; then
+			ntpd -n -q -p 203.107.6.88 -p 162.159.200.1 -p 119.29.29.29 >/dev/null 2>&1 || true
+		fi
 		ATTEMPT=0
-		while [ ! -f "/.nsp-standard-state/active-generation.json" ] && [ "$ATTEMPT" -lt 60 ]; do
+		while [ ! -f "/.nsp-standard-state/active-generation.json" ] && [ "$ATTEMPT" -lt 120 ]; do
 			ATTEMPT=$((ATTEMPT + 1))
 			if /usr/local/bin/xr30-standard-agent \
 				-mode auto-enroll \
 				-auth-url "${NSP_AUTH_URL}" \
 				${NSP_CONNECT_IP:+-connect-ip "${NSP_CONNECT_IP}"} \
-				-ca-cert "${NSP_CA_CERT:-/etc/nsp-speedtest/device-tls-ca.crt}" \
-				-leaf-pin "${NSP_LEAF_PIN}" \
-				-delivery-id "${NSP_DELIVERY_ID}" \
+				${NSP_CA_CERT:+-ca-cert "${NSP_CA_CERT}"} \
+				${NSP_LEAF_PIN:+-leaf-pin "${NSP_LEAF_PIN}"} \
+				$([ "${NSP_ALLOW_PUBLIC_WEBPKI:-0}" = "1" ] && echo "-allow-public-webpki") \
+				${NSP_DELIVERY_ID:+-delivery-id "${NSP_DELIVERY_ID}"} \
 				-device-id "${NSP_DEVICE_ID}" \
-				-generation "${NSP_GENERATION:-1}" \
-				-config-version "${NSP_CONFIG_VERSION}" \
+				${NSP_GENERATION:+-generation "${NSP_GENERATION}"} \
+				${NSP_CONFIG_VERSION:+-config-version "${NSP_CONFIG_VERSION}"} \
 				-token-file "${NSP_TOKEN_FILE:-/etc/nsp-secrets/device_pairing.token}" \
 				-secrets-dir /etc/nsp-secrets \
 				-target-root / \

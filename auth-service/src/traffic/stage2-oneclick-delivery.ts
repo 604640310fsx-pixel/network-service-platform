@@ -182,6 +182,10 @@ export interface Stage3FourEndRemoteTransportConfig {
   readonly fnosOuterKnownHostsPath: string;
   readonly jumpHosts: Readonly<Record<string, Stage3FourEndRemoteJumpSpec>>;
   readonly nodes: Readonly<Record<Stage3FourEndRole, Stage3FourEndRemoteNodeSpec>>;
+  /** Optional dynamic multi-relay & multi-exit lookup maps keyed by nodeId / hostId / carrierExitId. */
+  readonly relaysByNodeId?: Readonly<Record<string, Stage3FourEndRemoteNodeSpec>>;
+  readonly exitsByHostId?: Readonly<Record<string, Stage3FourEndRemoteNodeSpec>>;
+  readonly exitsByCarrierExitId?: Readonly<Record<string, Stage3FourEndRemoteNodeSpec>>;
   readonly testExecutor?: Stage2RemoteSshExecutor;
 }
 
@@ -239,6 +243,7 @@ export interface Xr30DeviceInventoryItem {
   readonly label: string;
   readonly deviceCommitment: string;
   readonly deviceWorkerKexPublicKey: string;
+  readonly tailscaleIp?: string | null;
   readonly status: "available" | "assigned" | "retired";
   readonly assignedAccountId: number | null;
   readonly workerKexPopVerified: boolean;
@@ -546,10 +551,12 @@ export function computeOneClickBusinessPayloadSha256(input: {
   }));
 }
 
+const IPV4_STRICT_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
 export function listXr30DeviceInventory(db: DatabaseConnection): readonly Xr30DeviceInventoryItem[] {
   const rows = db
     .prepare(
-      `SELECT device_id, label, device_commitment, device_worker_kex_public_key, status,
+      `SELECT device_id, label, device_commitment, device_worker_kex_public_key, tailscale_ip, status,
               assigned_account_id, worker_kex_pop_verified, created_at, updated_at
        FROM xr30_device_inventory
        ORDER BY created_at ASC, device_id ASC`,
@@ -559,6 +566,7 @@ export function listXr30DeviceInventory(db: DatabaseConnection): readonly Xr30De
     readonly label: string;
     readonly device_commitment: string;
     readonly device_worker_kex_public_key: string;
+    readonly tailscale_ip: string | null;
     readonly status: "available" | "assigned" | "retired";
     readonly assigned_account_id: number | null;
     readonly worker_kex_pop_verified: 0 | 1;
@@ -570,6 +578,7 @@ export function listXr30DeviceInventory(db: DatabaseConnection): readonly Xr30De
     label: r.label,
     deviceCommitment: r.device_commitment,
     deviceWorkerKexPublicKey: r.device_worker_kex_public_key,
+    tailscaleIp: r.tailscale_ip ?? null,
     status: r.status,
     assignedAccountId: r.assigned_account_id,
     workerKexPopVerified: r.worker_kex_pop_verified === 1,
@@ -585,6 +594,7 @@ export function registerXr30DeviceInventory(
     readonly label: string;
     readonly deviceCommitment: string;
     readonly deviceWorkerKexPublicKey: string;
+    readonly tailscaleIp?: string | null;
   },
   nowIso: string,
 ): Xr30DeviceInventoryItem {
@@ -592,25 +602,94 @@ export function registerXr30DeviceInventory(
   const label = input.label.trim();
   const deviceCommitment = input.deviceCommitment.trim().toLowerCase();
   const deviceWorkerKexPublicKey = input.deviceWorkerKexPublicKey.trim();
+  const rawTsIp = typeof input.tailscaleIp === "string" ? input.tailscaleIp.trim() : "";
+  const tailscaleIp = rawTsIp.length > 0 ? rawTsIp : null;
   if (
     !SAFE_ID_RE.test(deviceId) ||
     label.length === 0 ||
     label.length > 80 ||
     !HEX_64_RE.test(deviceCommitment) ||
-    !isValidWireGuardPublicKey(deviceWorkerKexPublicKey)
+    !isValidWireGuardPublicKey(deviceWorkerKexPublicKey) ||
+    (tailscaleIp !== null && (!IPV4_STRICT_RE.test(tailscaleIp) || tailscaleIp === "0.0.0.0"))
   ) {
     throw new TrafficControlDomainError(400, "invalid_xr30_inventory_device");
   }
   try {
     db.prepare(
       `INSERT INTO xr30_device_inventory
-         (device_id, label, device_commitment, device_worker_kex_public_key, status, assigned_account_id, worker_kex_pop_verified, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'available', NULL, 0, ?, ?)`,
-    ).run(deviceId, label, deviceCommitment, deviceWorkerKexPublicKey, nowIso, nowIso);
+         (device_id, label, device_commitment, device_worker_kex_public_key, tailscale_ip, status, assigned_account_id, worker_kex_pop_verified, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'available', NULL, 0, ?, ?)`,
+    ).run(deviceId, label, deviceCommitment, deviceWorkerKexPublicKey, tailscaleIp, nowIso, nowIso);
   } catch {
     throw new TrafficControlDomainError(409, "xr30_inventory_device_conflict");
   }
   return listXr30DeviceInventory(db).find((d) => d.deviceId === deviceId)!;
+}
+
+/**
+ * Warehouse pre-flashed stock router assignment lookup:
+ * Authenticates the router strictly by `deviceId` + constant-time `sha256(credential) === device_commitment`,
+ * returning `{ assigned: false }` while sitting in warehouse stock, or the assigned order's
+ * `{ assigned: true, deliveryId, generation, configurationVersion }` once assigned in One-Click!
+ */
+export function resolveAssignedXr30DeviceDelivery(
+  db: DatabaseConnection,
+  input: { readonly deviceId: string; readonly credential: string },
+  now: Date,
+):
+  | { readonly assigned: false; readonly deviceId: string }
+  | {
+      readonly assigned: true;
+      readonly deviceId: string;
+      readonly deliveryId: string;
+      readonly generation: number;
+      readonly configurationVersion: string;
+    } {
+  const deviceId = input.deviceId.trim();
+  const credential = input.credential.trim().toLowerCase();
+  if (!SAFE_ID_RE.test(deviceId) || !HEX_64_RE.test(credential)) {
+    throw new TrafficControlDomainError(403, "router_device_unauthorized");
+  }
+  const credSha = sha256Hex(credential);
+  const invRow = db
+    .prepare(
+      "SELECT device_id, device_commitment, status, assigned_account_id FROM xr30_device_inventory WHERE device_id = ? LIMIT 1",
+    )
+    .all(deviceId)[0] as
+    | {
+        readonly device_id: string;
+        readonly device_commitment: string;
+        readonly status: string;
+        readonly assigned_account_id: number | null;
+      }
+    | undefined;
+  if (
+    !invRow ||
+    !HEX_64_RE.test(invRow.device_commitment) ||
+    !timingSafeEqual(Buffer.from(credSha, "hex"), Buffer.from(invRow.device_commitment, "hex"))
+  ) {
+    throw new TrafficControlDomainError(403, "router_device_unauthorized");
+  }
+  if (invRow.status !== "assigned" || invRow.assigned_account_id === null) {
+    return { assigned: false, deviceId };
+  }
+  const entry = readRouterDelivery(db, invRow.assigned_account_id);
+  const dev = entry?.state.device;
+  if (
+    !entry ||
+    !dev ||
+    !(now.getTime() < Date.parse(dev.expiresAt)) ||
+    !timingSafeEqual(Buffer.from(credSha, "hex"), Buffer.from(dev.credentialSha256, "hex"))
+  ) {
+    return { assigned: false, deviceId };
+  }
+  return {
+    assigned: true,
+    deviceId: dev.id,
+    deliveryId: entry.state.deliveryId,
+    generation: entry.state.generation,
+    configurationVersion: entry.state.configurationVersion,
+  };
 }
 
 export function listFeishuAppPool(db: DatabaseConnection): readonly FeishuAppPoolItem[] {
@@ -877,6 +956,12 @@ export async function deliverSignedUnitToLocalFnosReceiver(
 
   const devId = delivery.device?.id ?? "";
   const devCommit = delivery.device?.credentialSha256 ?? "";
+  const invTsRow = row.inventory_device_id
+    ? (db
+        .prepare("SELECT tailscale_ip FROM xr30_device_inventory WHERE device_id = ? LIMIT 1")
+        .all(row.inventory_device_id)[0] as { readonly tailscale_ip: string | null } | undefined)
+    : undefined;
+  const devTailscaleIp = invTsRow?.tailscale_ip?.trim() || "";
   const isUnbound = row.claim_status !== "active_bound" || !row.chat_id_sha256;
   const claimExpEpoch = row.claim_expires_at ? Math.floor(Date.parse(row.claim_expires_at) / 1000) : 0;
 
@@ -937,6 +1022,7 @@ export async function deliverSignedUnitToLocalFnosReceiver(
       ...(row.device_worker_kex_public_key
         ? { device_worker_kex_public_key: row.device_worker_kex_public_key }
         : {}),
+      ...(devTailscaleIp ? { device_tailscale_ip: devTailscaleIp } : {}),
       worker_key_version: row.worker_key_version ?? 1,
       worker_socket_path: row.worker_socket_path,
       allow_scoped_group_auto_claim: false,
@@ -1319,7 +1405,10 @@ export async function initializeStage2OneClickDelivery(params: {
   }).immediate();
 
   if (assignedDevCommit !== null && delivery.phase === "staged") {
-    assignRouterDevice(db, accountId, assignedDevCommit, now, actorAdminId);
+    assignRouterDevice(db, accountId, assignedDevCommit, now, actorAdminId, {
+      deviceId: invDevId,
+      ttlMs: 30 * 24 * 60 * 60 * 1000,
+    });
   }
 
   if (appSha && runtime) {
@@ -1477,7 +1566,10 @@ export async function bindResourcesToExistingStage2Order(params: {
   }).immediate();
 
   if (assignedDevCommit !== null && delivery.phase === "staged") {
-    assignRouterDevice(db, accountId, assignedDevCommit, now, actorAdminId);
+    assignRouterDevice(db, accountId, assignedDevCommit, now, actorAdminId, {
+      deviceId: invDevId,
+      ttlMs: 30 * 24 * 60 * 60 * 1000,
+    });
   }
   if (shouldDeliverToFnos && runtime) {
     await deliverSignedUnitToLocalFnosReceiver(db, runtime, accountId, now);
@@ -2322,15 +2414,9 @@ export function loadTrustedStage2DeliveryConfig(
       };
     }
 
-    const rawNodes = f.nodes;
-    if (!rawNodes || typeof rawNodes !== "object" || Array.isArray(rawNodes)) {
-      throw new Error("fourEndRemoteTransport.nodes must define R1, R2, E1, E2");
-    }
-    const nodes = {} as Record<Stage3FourEndRole, Stage3FourEndRemoteNodeSpec>;
-    for (const role of ["R1", "R2", "E1", "E2"] as const) {
-      const nRaw = (rawNodes as Record<string, unknown>)[role];
+    const parseNodeSpecEntry = (nRaw: unknown, label: string, isExit: boolean): Stage3FourEndRemoteNodeSpec => {
       if (!nRaw || typeof nRaw !== "object" || Array.isArray(nRaw)) {
-        throw new Error(`fourEndRemoteTransport missing node ${role}`);
+        throw new Error(`fourEndRemoteTransport missing node ${label}`);
       }
       const n = nRaw as Record<string, unknown>;
       const sshAlias = typeof n.sshAlias === "string" ? n.sshAlias.trim() : "";
@@ -2340,7 +2426,7 @@ export function loadTrustedStage2DeliveryConfig(
       const hk = typeof n.expectedHostKeySha256 === "string" ? n.expectedHostKeySha256.trim().toLowerCase() : "";
       const cmd = typeof n.registerTenantCommand === "string" ? n.registerTenantCommand.trim() : "";
       const remoteConfigDir =
-        typeof n.remoteConfigDir === "string" ? assertSafeAbsoluteSshPath(n.remoteConfigDir, `${role}.remoteConfigDir`) : "";
+        typeof n.remoteConfigDir === "string" ? assertSafeAbsoluteSshPath(n.remoteConfigDir, `${label}.remoteConfigDir`) : "";
       if (
         !SAFE_SSH_ALIAS_RE.test(sshAlias) ||
         !SAFE_SSH_USER_RE.test(sshUser) ||
@@ -2354,45 +2440,70 @@ export function loadTrustedStage2DeliveryConfig(
         typeof n.identityFilePath !== "string" ||
         typeof n.knownHostsFilePath !== "string"
       ) {
-        throw new Error(`fourEndRemoteTransport invalid node spec for ${role}`);
+        throw new Error(`fourEndRemoteTransport invalid node spec for ${label}`);
       }
-      const isExit = role === "E1" || role === "E2";
       const region = typeof n.authoritativeRegion === "string" ? n.authoritativeRegion.trim().toUpperCase() : null;
       const requiredJumpAlias =
         typeof n.requiredJumpAlias === "string" && n.requiredJumpAlias.trim() ? n.requiredJumpAlias.trim() : undefined;
       if (isExit && region !== "TW") {
         if (!requiredJumpAlias || !jumpHosts[requiredJumpAlias]) {
-          throw new Error(`Non-Taiwan exit ${role} requires a valid requiredJumpAlias in fourEndRemoteTransport.jumpHosts`);
+          throw new Error(`Non-Taiwan exit ${label} requires a valid requiredJumpAlias in fourEndRemoteTransport.jumpHosts`);
         }
       }
       const expectedWgIf = typeof n.expectedWgIf === "string" && n.expectedWgIf.trim() ? n.expectedWgIf.trim() : undefined;
       if (expectedWgIf && !SAFE_WG_IF_RE.test(expectedWgIf)) {
-        throw new Error(`Invalid expectedWgIf for ${role}`);
+        throw new Error(`Invalid expectedWgIf for ${label}`);
       }
-      nodes[role] = {
+      return {
         sshAlias,
         sshUser,
         sshHost,
         sshPort,
         expectedHostKeySha256: hk,
-        identityFilePath: assertSafeAbsoluteSshPath(n.identityFilePath, `${role}.identityFilePath`),
-        knownHostsFilePath: assertSafeAbsoluteSshPath(n.knownHostsFilePath, `${role}.knownHostsFilePath`),
+        identityFilePath: assertSafeAbsoluteSshPath(n.identityFilePath, `${label}.identityFilePath`),
+        knownHostsFilePath: assertSafeAbsoluteSshPath(n.knownHostsFilePath, `${label}.knownHostsFilePath`),
         registerTenantCommand: cmd,
         remoteConfigDir,
         ...(typeof n.remoteDbPath === "string" && n.remoteDbPath.trim()
-          ? { remoteDbPath: assertSafeAbsoluteSshPath(n.remoteDbPath, `${role}.remoteDbPath`) }
+          ? { remoteDbPath: assertSafeAbsoluteSshPath(n.remoteDbPath, `${label}.remoteDbPath`) }
           : {}),
         ...(isExit ? { authoritativeRegion: region } : {}),
         ...(requiredJumpAlias ? { requiredJumpAlias } : {}),
         ...(expectedWgIf ? { expectedWgIf } : {}),
         ...(typeof n.remotePassiveStateBaseDir === "string" && n.remotePassiveStateBaseDir.trim()
-          ? { remotePassiveStateBaseDir: assertSafeAbsoluteSshPath(n.remotePassiveStateBaseDir, `${role}.remotePassiveStateBaseDir`) }
+          ? { remotePassiveStateBaseDir: assertSafeAbsoluteSshPath(n.remotePassiveStateBaseDir, `${label}.remotePassiveStateBaseDir`) }
           : {}),
         ...(typeof n.remoteExitRecBaseDir === "string" && n.remoteExitRecBaseDir.trim()
-          ? { remoteExitRecBaseDir: assertSafeAbsoluteSshPath(n.remoteExitRecBaseDir, `${role}.remoteExitRecBaseDir`) }
+          ? { remoteExitRecBaseDir: assertSafeAbsoluteSshPath(n.remoteExitRecBaseDir, `${label}.remoteExitRecBaseDir`) }
           : {}),
       };
+    };
+
+    const rawNodes = f.nodes;
+    if (!rawNodes || typeof rawNodes !== "object" || Array.isArray(rawNodes)) {
+      throw new Error("fourEndRemoteTransport.nodes must define R1, R2, E1, E2");
     }
+    const nodes = {} as Record<Stage3FourEndRole, Stage3FourEndRemoteNodeSpec>;
+    for (const role of ["R1", "R2", "E1", "E2"] as const) {
+      nodes[role] = parseNodeSpecEntry((rawNodes as Record<string, unknown>)[role], role, role === "E1" || role === "E2");
+    }
+    const parseNodeMap = (rawMap: unknown, prefix: string, isExit: boolean): Record<string, Stage3FourEndRemoteNodeSpec> | undefined => {
+      if (rawMap === undefined || rawMap === null) return undefined;
+      if (typeof rawMap !== "object" || Array.isArray(rawMap)) {
+        throw new Error(`fourEndRemoteTransport.${prefix} must be an object`);
+      }
+      const out: Record<string, Stage3FourEndRemoteNodeSpec> = {};
+      for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+        if (!/^[1-9][0-9]{0,9}$/.test(k.trim())) {
+          throw new Error(`fourEndRemoteTransport.${prefix} key must be positive integer ID: ${k}`);
+        }
+        out[k.trim()] = parseNodeSpecEntry(v, `${prefix}.${k.trim()}`, isExit);
+      }
+      return out;
+    };
+    const relaysByNodeId = parseNodeMap(f.relaysByNodeId, "relaysByNodeId", false);
+    const exitsByHostId = parseNodeMap(f.exitsByHostId, "exitsByHostId", true);
+    const exitsByCarrierExitId = parseNodeMap(f.exitsByCarrierExitId, "exitsByCarrierExitId", true);
 
     fourEndRemoteTransport = {
       sshBin: typeof f.sshBin === "string" ? f.sshBin.trim() : "/usr/bin/ssh",
@@ -2403,6 +2514,9 @@ export function loadTrustedStage2DeliveryConfig(
       fnosOuterKnownHostsPath,
       jumpHosts,
       nodes,
+      ...(relaysByNodeId ? { relaysByNodeId } : {}),
+      ...(exitsByHostId ? { exitsByHostId } : {}),
+      ...(exitsByCarrierExitId ? { exitsByCarrierExitId } : {}),
     };
   }
 

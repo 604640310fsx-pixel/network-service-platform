@@ -461,6 +461,7 @@ export interface AdminXr30DeviceInventoryItem {
   readonly label: string;
   readonly deviceCommitment: string;
   readonly deviceWorkerKexPublicKey: string;
+  readonly tailscaleIp?: string | null;
   readonly status: "available" | "assigned" | "retired";
   readonly assignedAccountId: number | null;
   readonly workerKexPopVerified: boolean;

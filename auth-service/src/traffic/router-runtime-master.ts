@@ -1315,12 +1315,31 @@ export interface Xr30StandardSampleProfileConfig {
   readonly deviceLayout: Xr30StandardSampleDeviceLayoutConfig;
 }
 
+export interface Xr30CatalogRelayEndpoint {
+  readonly host: string;
+  readonly port: number;
+  readonly serverName: string;
+  readonly realityPublicKey: string;
+  readonly shortId: string;
+}
+
+export interface Xr30CatalogCarrierEndpoint {
+  readonly host: string;
+  readonly port: number;
+  readonly serverPublicKey: string;
+}
+
 export interface TrustedXr30RuntimeMasterProviderConfig {
   readonly manifestPath: string;
   readonly manifestSha256: string;
   readonly stagingRoot: string;
   readonly layout?: Xr30ReusableRuntimeLayoutInput;
   readonly boundCombinations?: readonly Xr30BoundCombinationProfile[];
+  /** Non-Cartesian per-node catalogs: any 2 relays + any 2 US residential exits resolve automatically! */
+  readonly relays?: readonly Xr30CatalogRelayEndpoint[];
+  readonly carriers?: readonly Xr30CatalogCarrierEndpoint[];
+  readonly defaultWanInterface?: string;
+  readonly defaultLiveClientCidr?: string;
   readonly standardProfile?: Xr30StandardSampleProfileConfig;
 }
 
@@ -1330,6 +1349,10 @@ export interface TrustedXr30RuntimeMasterProvider {
   readonly manifestSha256: string;
   readonly stagingRoot: string;
   readonly boundCombinations: readonly Xr30BoundCombinationProfile[];
+  readonly relays?: readonly Xr30CatalogRelayEndpoint[];
+  readonly carriers?: readonly Xr30CatalogCarrierEndpoint[];
+  readonly defaultWanInterface?: string;
+  readonly defaultLiveClientCidr?: string;
   readonly standardProfile?: Xr30StandardSampleProfileConfig;
 }
 
@@ -1666,12 +1689,63 @@ export function loadTrustedXr30RuntimeMasterProvider(
     }
   }
 
+  const catalogRelays: Xr30CatalogRelayEndpoint[] = [];
+  if (parsed.relays !== undefined) {
+    if (!Array.isArray(parsed.relays) || parsed.relays.length > 256) {
+      reject("router_master_combination_invalid", 400);
+    }
+    for (const rRaw of parsed.relays) {
+      const missing: string[] = [];
+      const reality = validateRealityBinding(rRaw, "R", missing);
+      if (missing.length > 0 || !reality || !rRaw) {
+        reject("router_master_combination_invalid", 400);
+      }
+      catalogRelays.push(
+        Object.freeze({
+          host: validateSafeHostOrIp(rRaw.host, "router_master_combination_invalid"),
+          port: validatePortStrict(rRaw.port, "router_master_combination_invalid"),
+          ...reality,
+        }),
+      );
+    }
+  }
+  const catalogCarriers: Xr30CatalogCarrierEndpoint[] = [];
+  if (parsed.carriers !== undefined) {
+    if (!Array.isArray(parsed.carriers) || parsed.carriers.length > 1024) {
+      reject("router_master_combination_invalid", 400);
+    }
+    for (const cRaw of parsed.carriers) {
+      if (!cRaw || typeof cRaw !== "object" || Array.isArray(cRaw)) {
+        reject("router_master_combination_invalid", 400);
+      }
+      catalogCarriers.push(
+        Object.freeze({
+          host: validateSafeHostOrIp(cRaw.host, "router_master_combination_invalid"),
+          port: validatePortStrict(cRaw.port, "router_master_combination_invalid"),
+          serverPublicKey: validateWgPubKeyStrict(cRaw.serverPublicKey, "router_master_combination_invalid"),
+        }),
+      );
+    }
+  }
+  const defaultWanInterface =
+    parsed.defaultWanInterface !== undefined
+      ? validateSafeInterface(parsed.defaultWanInterface, "router_master_combination_invalid")
+      : "eth1";
+  const defaultLiveClientCidr =
+    parsed.defaultLiveClientCidr !== undefined
+      ? validateIpv4Cidr(parsed.defaultLiveClientCidr, "router_master_combination_invalid")
+      : "192.168.50.0/24";
+
   return Object.freeze({
     master,
     manifestPath: parsed.manifestPath,
     manifestSha256: actualSha,
     stagingRoot,
     boundCombinations: Object.freeze(boundCombinations),
+    ...(catalogRelays.length > 0 ? { relays: Object.freeze(catalogRelays) } : {}),
+    ...(catalogCarriers.length > 0 ? { carriers: Object.freeze(catalogCarriers) } : {}),
+    defaultWanInterface,
+    defaultLiveClientCidr,
     ...(validatedStandardProfile !== undefined ? { standardProfile: validatedStandardProfile } : {}),
   });
 }
@@ -2273,7 +2347,7 @@ function resolveAccountBoundCombination(
     return { ok: false, statusCode: 409, code: "router_stage_bound_carrier_missing" };
   }
 
-  const combo = provider.boundCombinations.find(
+  let combo = provider.boundCombinations.find(
     (candidate) =>
       candidate.board === provider.master.softwareBase.board &&
       candidate.r1Relay.host === r1Transport.host &&
@@ -2285,6 +2359,35 @@ function resolveAccountBoundCombination(
       candidate.e2Carrier.host === e2Carrier.host &&
       candidate.e2Carrier.port === e2Carrier.port,
   );
+  if (!combo && (provider.relays?.length || provider.carriers?.length || provider.boundCombinations.length > 0)) {
+    const findRelay = (host: string, port: number) =>
+      provider.relays?.find((r) => r.host === host && r.port === port) ??
+      provider.boundCombinations
+        .flatMap((c) => [c.r1Relay, c.r2Relay])
+        .find((r) => r.host === host && r.port === port);
+    const findCarrier = (host: string, port: number) =>
+      provider.carriers?.find((c) => c.host === host && c.port === port) ??
+      provider.boundCombinations
+        .flatMap((c) => [c.e1Carrier, c.e2Carrier])
+        .find((c) => c.host === host && c.port === port);
+    const r1Cat = findRelay(r1Transport.host, r1Transport.port);
+    const r2Cat = findRelay(r2Transport.host, r2Transport.port);
+    const e1Cat = findCarrier(e1Carrier.host, e1Carrier.port);
+    const e2Cat = findCarrier(e2Carrier.host, e2Carrier.port);
+    if (r1Cat && r2Cat && e1Cat && e2Cat) {
+      combo = {
+        board: provider.master.softwareBase.board,
+        r1Relay: r1Cat,
+        r2Relay: r2Cat,
+        e1Carrier: e1Cat,
+        e2Carrier: e2Cat,
+        wanInterface:
+          provider.defaultWanInterface ?? provider.boundCombinations[0]?.wanInterface ?? "eth1",
+        liveClientCidr:
+          provider.defaultLiveClientCidr ?? provider.boundCombinations[0]?.liveClientCidr ?? "192.168.50.0/24",
+      };
+    }
+  }
   if (!combo) {
     return { ok: false, statusCode: 409, code: "router_stage_combination_bindings_missing" };
   }

@@ -5995,9 +5995,14 @@ async function getRouterFixedSites(
       ? url0.origin === url1.origin
       : host0 === host1;
   if (guarded.some(({ node, auth }) => {
-    const host = new URL(auth.baseUrl).hostname.replace(/^\[|\]$/g, "");
-    return getNodeRoutingEvidence(database,node.id,clock()) !== "ready" ||
-      canonicalRouterIp(node.relay_ip) === canonicalRouterIp(host);
+    const parsedUrl = new URL(auth.baseUrl);
+    const host = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+    const effectivePort = Number(parsedUrl.port || (parsedUrl.protocol === "https:" ? "443" : "80"));
+    const sameIpBlocked =
+      process.env.ROUTER_STANDARD_XUI_RUNTIME === "true"
+        ? canonicalRouterIp(node.relay_ip) === canonicalRouterIp(host) && effectivePort === 443
+        : canonicalRouterIp(node.relay_ip) === canonicalRouterIp(host);
+    return getNodeRoutingEvidence(database,node.id,clock()) !== "ready" || sameIpBlocked;
   }) || sameRelayEndpoint) {
     throw new TrafficControlDomainError(409, "router_relay_not_safe");
   }
@@ -6257,7 +6262,7 @@ export async function prepareRouterFixedGroup(
 }
 
 async function provisionRouterTopology(
-  options: TrafficServiceRuntimeOptions & { readonly allowLocalLoopback?: boolean },
+  options: TrafficServiceRuntimeOptions & { readonly allowLocalLoopback?: boolean; readonly autoPrepareFixedGroup?: boolean },
   input: OneClickProvisionInput,
   selection: RouterTopologySelection,
   adminUserId: number,
@@ -6320,9 +6325,81 @@ async function provisionRouterTopology(
   const resources = readRouterResources(database, selection, clock());
   const prepared: PreparedRouterRelay[] = [];
   const probeResults: OneClickProvisionProbeItem[] = [];
-  const sites = await getRouterFixedSites(options,resources,input.inboundIdByNodeId);
+  let sites = await getRouterFixedSites(options,resources,input.inboundIdByNodeId);
   const catalogKey = normalizeRouterFixedKey(selection);
-  const preparedGroup = readPreparedRouterFixedGroup(database,catalogKey);
+  let preparedGroup = readPreparedRouterFixedGroup(database,catalogKey);
+  const autoPrepareEnabled =
+    options.autoPrepareFixedGroup === true ||
+    process.env.ROUTER_AUTO_PREPARE_ON_PROVISION === "true" ||
+    process.env.ROUTER_STANDARD_XUI_RUNTIME === "true";
+  if (!preparedGroup && autoPrepareEnabled && routerSlotRuntime.prepareFixedTopology) {
+    const primaryTarget = {
+      hostId: resources.primary.row.host_id!,
+      carrierExitId: resources.primary.carrier.id,
+      egressIp: resources.primary.ip,
+    };
+    const standbyTarget = {
+      hostId: resources.standby.row.host_id!,
+      carrierExitId: resources.standby.carrier.id,
+      egressIp: resources.standby.ip,
+    };
+    const [pInventory, sInventory] = await Promise.all([
+      awaitRouterRuntime(routerSlotRuntime.readPeerSlots(primaryTarget)),
+      awaitRouterRuntime(routerSlotRuntime.readPeerSlots(standbyTarget)),
+    ]).catch(() => {
+      throw new TrafficControlDomainError(409, "router_peer_inventory_unproven");
+    });
+    const usedOnHost = (hostId: number, egressIp: string): Set<string> => {
+      const claimed = (
+        database
+          .prepare("SELECT slot FROM router_slot_claims WHERE kind = 'peer' AND scope = ?")
+          .all(String(hostId)) as Array<{ slot: string }>
+      ).map((r) => r.slot);
+      const preparedRows = (
+        database
+          .prepare(
+            `SELECT json_extract(p.value, '$.cidr') AS cidr
+             FROM traffic_control_events t
+             JOIN json_each(t.details_json, '$.group.peers') p
+             WHERE t.event_type = 'router_fixed_prepare_started'
+               AND (json_extract(p.value, '$.hostId') = ? OR json_extract(p.value, '$.egressIp') = ?)`,
+          )
+          .all(hostId, egressIp) as Array<{ cidr: string | null }>
+      )
+        .map((r) => r.cidr)
+        .filter((c): c is string => typeof c === "string" && c.length > 0);
+      return new Set([...claimed, ...preparedRows]);
+    };
+    const usedPrimary = usedOnHost(primaryTarget.hostId, primaryTarget.egressIp);
+    const usedStandby = usedOnHost(standbyTarget.hostId, standbyTarget.egressIp);
+    const freePrimary = [...pInventory]
+      .sort((a, b) => a.cidr.localeCompare(b.cidr))
+      .filter((s) => !usedPrimary.has(s.cidr));
+    if (freePrimary.length < 2) {
+      throw new TrafficControlDomainError(409, "router_peer_slots_full");
+    }
+    const e1Business = freePrimary[0]!;
+    const e1Probe = freePrimary[1]!;
+    const freeStandby = [...sInventory]
+      .sort((a, b) => a.cidr.localeCompare(b.cidr))
+      .filter((s) => !usedStandby.has(s.cidr) && s.cidr !== e1Business.cidr && s.cidr !== e1Probe.cidr);
+    if (freeStandby.length < 1) {
+      throw new TrafficControlDomainError(409, "router_peer_slots_full");
+    }
+    const e2Business = freeStandby[0]!;
+    preparedGroup = await prepareRouterFixedGroup(
+      options,
+      selection,
+      {
+        e1_business: e1Business,
+        e1_probe: e1Probe,
+        e2_business: e2Business,
+      },
+      adminUserId,
+      input.inboundIdByNodeId,
+    );
+    sites = await getRouterFixedSites(options, resources, input.inboundIdByNodeId);
+  }
   const group = preparedGroup?.group;
   if (!group || !/^[a-zA-Z0-9._-]{1,96}$/.test(group.id) || !Array.isArray(group.relays) ||
       group.relays.length !== 2 || !Array.isArray(group.peers) || group.peers.length !== 3) {
