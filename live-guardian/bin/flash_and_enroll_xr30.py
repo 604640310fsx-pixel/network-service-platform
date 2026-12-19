@@ -289,6 +289,22 @@ if [ "$(uci -q get network.lan.ipaddr 2>/dev/null || true)" != "192.168.6.1" ]; 
   uci set network.lan.ipaddr='192.168.6.1'
   uci commit network
 fi
+if uci -q get wireless.radio1 >/dev/null 2>&1; then
+  uci set wireless.radio1.disabled='0'
+  for def_if in default_radio0 default_radio1 wifinet0 wifinet1; do
+    if uci -q get "wireless.${def_if}" >/dev/null 2>&1; then
+      uci set "wireless.${def_if}.disabled=1"
+    fi
+  done
+  idx=0
+  while uci -q get "wireless.@wifi-iface[${idx}]" >/dev/null 2>&1; do
+    if [ "$(uci -q get "wireless.@wifi-iface[${idx}].nsp_managed" 2>/dev/null || echo 0)" != "1" ]; then
+      uci set "wireless.@wifi-iface[${idx}].disabled=1"
+    fi
+    idx=$((idx + 1))
+  done
+  uci commit wireless
+fi
 printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
 '''
     r_out = subprocess.check_output(ssh_base + [target, remote_setup], text=True, timeout=30)
