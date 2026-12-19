@@ -1605,6 +1605,148 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
     assert.equal(resumeRes.statusCode, 200, resumeRes.body);
     assert.equal(resumeRes.json().delivery.phase, "active");
     assert.equal([...relay1.clients.values()].filter((c) => c.enable).length, 6, "Both customers enabled after Customer 2 resumes");
+
+    // 9. Verify 1-Click active order deletion recycles Xray clients, WG peers, US exit slot, fnOS routes, AND Feishu bot pool!
+    const delCust2Res = await builtApp.inject({
+      method: "DELETE",
+      url: `/api/admin/traffic/accounts/${cust2.accountId}`,
+      headers: adminHeaders,
+      payload: { deleteRemoteClients: true },
+    });
+    assert.equal(delCust2Res.statusCode, 200, delCust2Res.body);
+    assert.equal(relay1.clients.size, 3, "Customer 2 clients removed on R1 while Customer 1 stays untouched");
+    assert.equal(relay2.clients.size, 3, "Customer 2 clients removed on R2 while Customer 1 stays untouched");
+    assert.equal([...relay1.clients.values()].every((c) => c.enable === true), true);
+    assert.equal(exit1.peersByClientIp.size, 2, "Customer 1 WG peers untouched on E1");
+    assert.equal(exit3.peersByClientIp.size, 0, "Customer 2 WG peers freed on E3");
+    assert.equal(exit4.peersByClientIp.size, 0, "Customer 2 standby WG peer freed on E4");
+    const recycledBot2 = db
+      .prepare("SELECT status, assigned_account_id FROM feishu_app_pool WHERE app_id_sha256 = ?")
+      .all(app2Sha)[0] as { status: string; assigned_account_id: number | null };
+    assert.equal(recycledBot2.status, "available", "Feishu bot #2 must return to available pool on account delete");
+    assert.equal(recycledBot2.assigned_account_id, null);
+
+    // 10. Verify 1-Click Feishu Bot onboarding writes exact 7-key `xr30_feishu_sample_creds_v1` 0600 file!
+    const addBot3Res = await builtApp.inject({
+      method: "POST",
+      url: "/api/admin/traffic/feishu-apps",
+      headers: adminHeaders,
+      payload: {
+        botName: "VIP专线管家三号",
+        appId: "cli_prod_bot_three_003",
+        appSecret: "sec_prod_bot_three_secret_003",
+      },
+    });
+    assert.equal(addBot3Res.statusCode, 200, addBot3Res.body);
+    const bot3Sha = addBot3Res.json().feishuApp.appIdSha256 as string;
+    const bot3PoolFile = join(fnosCredsRoot, "_pool", `feishu_app_${bot3Sha.slice(0, 16)}.secret.json`);
+    const bot3SecretDoc = JSON.parse(readFileSync(bot3PoolFile, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(
+      Object.keys(bot3SecretDoc).sort(),
+      ["app_id", "app_id_sha256", "app_secret", "expected_bot_name", "kind", "schema_version", "verified_bot_open_id"],
+    );
+    assert.equal(bot3SecretDoc.kind, "xr30_feishu_sample_creds_v1");
+    assert.equal(bot3SecretDoc.schema_version, 1);
+
+    // 11. Verify Cloud->Mac signed warehouse enrollment token + offline-flashed router (`tailscaleIp: null`)
+    //     reusing the recycled US exit E3 + recycled Feishu bot #2, then auto-syncing `tailscaleIp` on WAN boot!
+    const tokRes = await builtApp.inject({
+      method: "POST",
+      url: "/api/admin/traffic/xr30-inventory/enroll-token",
+      headers: adminHeaders,
+      payload: { label: "XR30-Offline-Desk-03", routerHost: "192.168.6.1" },
+    });
+    assert.equal(tokRes.statusCode, 200, tokRes.body);
+    const enrollToken = tokRes.json().enrollToken as string;
+    assert.match(tokRes.json().flashCommand as string, /--enroll-token/);
+
+    const dev3Id = randomUUID();
+    const dev3Token = randomBytes(32).toString("hex");
+    const dev3Commit = createHash("sha256").update(dev3Token, "utf8").digest("hex");
+    const dev3WorkerKp = generateWireGuardKeyPair();
+    const enrollRes = await builtApp.inject({
+      method: "POST",
+      url: "/api/router-deliveries/enroll-inventory",
+      headers: { authorization: `Bearer ${enrollToken}` },
+      payload: {
+        deviceId: dev3Id,
+        label: "XR30-Offline-Desk-03",
+        deviceCommitment: dev3Commit,
+        deviceWorkerKexPublicKey: dev3WorkerKp.publicKey,
+        tailscaleIp: null,
+      },
+    });
+    assert.equal(enrollRes.statusCode, 200, enrollRes.body);
+    assert.equal(enrollRes.json().device.tailscaleIp, null);
+
+    // Provision Customer #3 onto the JUST-FREED US exit E3 (`301`) AND recycled Feishu bot `app2Sha`!
+    const tick3Ms = Date.now();
+    for (const [nid, rSrv] of [
+      [r1Id, relay1],
+      [r2Id, relay2],
+    ] as const) {
+      const inbs = await xuiClient.listInbounds({ baseUrl: rSrv.baseUrl, apiToken: rSrv.apiToken });
+      recordNodePollEvidence(db!, nid, inbs, tick3Ms - 15_000);
+      recordNodePollEvidence(db!, nid, inbs, tick3Ms);
+    }
+    const oc3Res = await builtApp.inject({
+      method: "POST",
+      url: "/api/admin/traffic/one-click-provision",
+      headers: adminHeaders,
+      payload: {
+        mode: "new_account",
+        preset: "router_wg_live",
+        exitSource: "pool",
+        nodeIds: [r1Id, r2Id],
+        exitId: 301,
+        displayName: "TikTok美区客户-3",
+        monthlyQuotaBytes: 500 * 1024 * 1024 * 1024,
+        cycleDays: 30,
+        inventoryDeviceId: dev3Id,
+        feishuAppIdSha256: app2Sha,
+        routerTopology: {
+          requestId: randomUUID(),
+          primaryRelayId: r1Id,
+          secondaryRelayId: r2Id,
+          primaryExitId: 301,
+          standbyExitId: 401,
+          confirmedIps: {
+            primaryRelay: "198.18.0.11",
+            secondaryRelay: "198.18.0.12",
+            primaryExit: "203.0.113.33",
+            standbyExit: "203.0.113.44",
+          },
+        },
+      },
+    });
+    assert.equal(oc3Res.statusCode, 200, oc3Res.body);
+    const cust3Cid = `xr30-c${oc3Res.json().account.id as number}`;
+
+    // Router #3 plugs into WAN at customer's home, joins Tailscale (`100.115.89.99`), and calls resolve-assignment!
+    const resAssign3 = await builtApp.inject({
+      method: "POST",
+      url: "/api/router-deliveries/resolve-assignment",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        authorization: `Bearer ${dev3Token}`,
+        "x-forwarded-proto": "https",
+      },
+      payload: { deviceId: dev3Id, tailscaleIp: "100.115.89.99" },
+    });
+    assert.equal(resAssign3.statusCode, 200, resAssign3.body);
+    assert.equal(resAssign3.json().assigned, true);
+    const updatedInv3 = db
+      .prepare("SELECT tailscale_ip FROM xr30_device_inventory WHERE device_id = ?")
+      .all(dev3Id)[0] as { tailscale_ip: string | null };
+    assert.equal(updatedInv3.tailscale_ip, "100.115.89.99", "Router Tailscale IP must auto-backfill into SQLite");
+    const updatedWorkerRoutes = JSON.parse(readFileSync(workerRoutesFile, "utf8")) as {
+      routes: Record<string, { allowed_xr30_ip?: string }>;
+    };
+    assert.equal(
+      updatedWorkerRoutes.routes[cust3Cid]?.allowed_xr30_ip,
+      "100.115.89.99",
+      "fnOS worker_gateway_routes.json must auto-authorize offline-flashed router's new Tailscale IP",
+    );
   } finally {
     if (prevStdEnv === undefined) delete process.env.ROUTER_STANDARD_XUI_RUNTIME;
     else process.env.ROUTER_STANDARD_XUI_RUNTIME = prevStdEnv;

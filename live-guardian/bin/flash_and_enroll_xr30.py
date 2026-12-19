@@ -146,8 +146,10 @@ def main() -> int:
     ap.add_argument("--live-psk", default="", help="Optional Wi-Fi password (>=8 chars) for TK-Live-5G; auto-generated if omitted")
     ap.add_argument("--daily-psk", default="", help="Optional Wi-Fi password (>=8 chars) for OpenWrt_5G; auto-generated if omitted")
     ap.add_argument("--output-customer-card-file", default="", help="Optional 0600 local JSON file saving customer Wi-Fi passwords & device card (never printed to stdout)")
+    ap.add_argument("--print-customer-card-stderr", action="store_true", help="Print one-time customer Wi-Fi card to interactive terminal stderr")
     ap.add_argument("--register-sqlite", default="", help="Optional local Auth SQLite path to enroll directly into xr30_device_inventory")
-    ap.add_argument("--register-api-url", default="", help="Optional POST /api/admin/traffic/xr30-inventory URL")
+    ap.add_argument("--register-api-url", default="", help="Optional POST /api/admin/traffic/xr30-inventory or /api/router-deliveries/enroll-inventory URL")
+    ap.add_argument("--enroll-token", default="", help="Optional 24h signed warehouse enrollment token for Cloud Auth HTTPS enrollment")
     ap.add_argument("--admin-cookie", default="", help="Optional admin session cookie when using --register-api-url")
     ap.add_argument("--admin-csrf", default="", help="Optional CSRF token when using --register-api-url")
     args = ap.parse_args()
@@ -172,7 +174,19 @@ def main() -> int:
 
     agent_bin_path = args.agent_arm64_bin.strip()
     worker_bin_path = args.worker_arm64_bin.strip()
-    go_bin = shutil.which("go") or "/opt/homebrew/bin/go"
+    go_bin = next(
+        (
+            cand
+            for cand in (
+                shutil.which("go"),
+                os.path.expanduser("~/.local/opt/go1.27.5/bin/go"),
+                "/usr/local/go/bin/go",
+                "/opt/homebrew/bin/go",
+            )
+            if cand and os.path.isfile(cand) and os.access(cand, os.X_OK)
+        ),
+        "",
+    )
     if (not agent_bin_path or not os.path.isfile(agent_bin_path)) or (not worker_bin_path and os.path.isfile(os.path.join(xr30_dir, "main.go"))):
         build_td = tempfile.mkdtemp(prefix="xr30-arm64-build-")
         atexit.register(shutil.rmtree, build_td, True)
@@ -182,10 +196,11 @@ def main() -> int:
                 sys.stderr.write("ERROR: --agent-arm64-bin missing and local Go source/compiler unavailable\n")
                 return 2
             agent_bin_path = os.path.join(build_td, "xr30-standard-agent")
-            subprocess.run([go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", agent_bin_path, "."], cwd=agent_go_dir, env=go_env, check=True, timeout=60)
+            subprocess.run([go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", agent_bin_path, "xr30_standard_agent.go"], cwd=agent_go_dir, env=go_env, check=True, timeout=60)
         if not worker_bin_path and os.path.isfile(go_bin) and os.path.isfile(os.path.join(xr30_dir, "main.go")):
             worker_bin_path = os.path.join(build_td, "nsp-speedtest-worker")
-            subprocess.run([go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", worker_bin_path, "."], cwd=xr30_dir, env=go_env, check=True, timeout=60)
+            worker_cmd = [go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", worker_bin_path, "." if os.path.isfile(os.path.join(xr30_dir, "go.mod")) else "main.go"]
+            subprocess.run(worker_cmd, cwd=xr30_dir, env=go_env, check=True, timeout=60)
 
     alpha_num = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
     device_id = (args.device_id.strip().lower() or str(uuid.uuid4()))
@@ -201,6 +216,8 @@ def main() -> int:
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
         "-i", args.ssh_identity,
     ]
+    eff_kh_file = args.known_hosts_file
+    eff_strict_hk = "yes"
     if args.known_hosts_file:
         ssh_base.extend(["-o", f"UserKnownHostsFile={args.known_hosts_file}", "-o", "StrictHostKeyChecking=yes"])
     else:
@@ -209,8 +226,34 @@ def main() -> int:
         eph_kh_dir = tempfile.mkdtemp(prefix="xr30-flash-kh-")
         atexit.register(shutil.rmtree, eph_kh_dir, True)
         eph_kh = os.path.join(eph_kh_dir, "known_hosts")
+        eff_kh_file = eph_kh
+        eff_strict_hk = "accept-new"
         ssh_base.extend(["-o", f"UserKnownHostsFile={eph_kh}", "-o", "StrictHostKeyChecking=accept-new"])
     target = f"root@{args.router_host.strip()}"
+
+    init_router_pass = os.environ.get("NSP_BOOTSTRAP_SSH_PASSWORD", "").strip("\r\n")
+    if not init_router_pass and sys.stdin.isatty():
+        probe_ssh = subprocess.run(
+            ssh_base + [target, "true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=8,
+        )
+        if probe_ssh.returncode != 0:
+            import getpass
+            init_router_pass = getpass.getpass("Kwrt XR30 初始 root 密码（直接回车跳过）: ").strip("\r\n")
+    if init_router_pass:
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from nsp_ssh_bootstrap import ensure_ssh_pubkey_installed
+        ensure_ssh_pubkey_installed(
+            ssh_target=target,
+            ssh_port=22,
+            ssh_identity=args.ssh_identity,
+            ssh_password=init_router_pass,
+            known_hosts_file=eff_kh_file,
+            strict_host_key_checking=eff_strict_hk,
+        )
 
     def upload_bytes(remote_path: str, data: bytes, mode_octal: str):
         cmd = f"umask 077 && cat > {shlex.quote(remote_path)}.tmp && chmod {mode_octal} {shlex.quote(remote_path)}.tmp && mv -f {shlex.quote(remote_path)}.tmp {shlex.quote(remote_path)}"
@@ -255,22 +298,35 @@ def main() -> int:
     if args.ca_cert_file:
         upload_bytes("/etc/nsp-speedtest/device-tls-ca.crt", open(args.ca_cert_file, "rb").read(), "0644")
 
-    # Optional Tailscale auto-join from 0600 authkey file (passed via stdin, never exposed on remote argv if read from tmp 0600)
-    if args.tailscale_authkey_file:
+    # Optional Tailscale auto-join from 0600 authkey file:
+    # - If router currently has WAN internet, joins immediately and deletes `.ts_join.key`.
+    # - If router is flashed offline at warehouse desk (no WAN), leaves `0600` `.ts_join.key` staged
+    #   so `nsp-xr30-auto-enroll.init` automatically joins Tailscale on first WAN boot at customer's home!
+    ts_authkey = ""
+    default_mac_ts_key = os.path.expanduser("~/.config/nsp/tailscale_preauth.key")
+    if args.tailscale_authkey_file and os.path.isfile(args.tailscale_authkey_file):
         ts_authkey = open(args.tailscale_authkey_file, "r", encoding="utf-8").read().strip()
+    elif os.environ.get("NSP_TAILSCALE_AUTHKEY", "").strip():
+        ts_authkey = os.environ["NSP_TAILSCALE_AUTHKEY"].strip()
+    elif os.path.isfile(default_mac_ts_key):
+        ts_authkey = open(default_mac_ts_key, "r", encoding="utf-8").read().strip()
+    if ts_authkey:
         safe_hn = "".join(c if (c.isalnum() or c == "-") else "-" for c in args.label.strip().lower()).strip("-") or "xr30-vip"
         upload_bytes("/etc/nsp-secrets/.ts_join.key", (ts_authkey + "\n").encode("utf-8"), "0600")
+        upload_bytes("/etc/nsp-secrets/.ts_hostname", (safe_hn + "\n").encode("utf-8"), "0600")
         subprocess.run(
             ssh_base + [
                 target,
-                f"/etc/init.d/tailscale enable >/dev/null 2>&1 || true; /etc/init.d/tailscale start >/dev/null 2>&1 || true; sleep 2; "
-                f"tailscale up --auth-key=\"$(cat /etc/nsp-secrets/.ts_join.key)\" --hostname={shlex.quote(safe_hn)} --accept-routes=false --accept-dns=false && rm -f /etc/nsp-secrets/.ts_join.key",
+                f"/etc/init.d/tailscale enable >/dev/null 2>&1 || true; /etc/init.d/tailscale start >/dev/null 2>&1 || true; sleep 1; "
+                f"if tailscale up --auth-key=\"$(cat /etc/nsp-secrets/.ts_join.key)\" --hostname={shlex.quote(safe_hn)} --accept-routes=false --accept-dns=false >/dev/null 2>&1; then "
+                f"  rm -f /etc/nsp-secrets/.ts_join.key /etc/nsp-secrets/.ts_hostname; "
+                f"fi",
             ],
-            check=True,
-            timeout=45,
+            check=False,
+            timeout=15,
         )
 
-    # 2. Generate on-device X25519 keys, write 0600 secrets + order-agnostic auto-enroll.env, fix LAN=192.168.6.1, read Tailscale IP
+    # 2. Generate fresh on-device X25519 keys, reset any prior order state, write 0600 secrets + order-agnostic auto-enroll.env
     enroll_lines = [
         f"NSP_AUTH_URL={shlex.quote(args.auth_url.strip())}",
         f"NSP_DEVICE_ID={shlex.quote(device_id)}",
@@ -291,11 +347,10 @@ def main() -> int:
     remote_setup = r'''
 set -eu
 umask 077
+rm -rf /.nsp-standard-state /etc/rc.d/S94nsp-xr30-standard /etc/rc.d/K12nsp-xr30-standard
 for k in wg0.key wg_probe.key wg1.key worker_x25519.key; do
-  if [ ! -s "/etc/nsp-secrets/$k" ]; then
-    wg genkey > "/etc/nsp-secrets/$k"
-    chmod 0600 "/etc/nsp-secrets/$k"
-  fi
+  wg genkey > "/etc/nsp-secrets/$k"
+  chmod 0600 "/etc/nsp-secrets/$k"
 done
 WORKER_PUB="$(wg pubkey < /etc/nsp-secrets/worker_x25519.key)"
 TS_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
@@ -329,6 +384,11 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
     ts_ip = kv.get("TS_IP", "").strip() or None
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    enroll_token = (args.enroll_token.strip() or os.environ.get("NSP_ENROLL_TOKEN", "").strip())
+    eff_api_url = args.register_api_url.strip()
+    if not eff_api_url and enroll_token and not args.register_sqlite:
+        eff_api_url = args.auth_url.strip().rstrip("/") + "/api/router-deliveries/enroll-inventory"
+
     enrolled_where = "none"
     if args.register_sqlite:
         with sqlite3.connect(args.register_sqlite) as db:
@@ -349,7 +409,7 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
                 )
             db.commit()
         enrolled_where = "sqlite"
-    elif args.register_api_url:
+    elif eff_api_url:
         req_body = json.dumps(
             {
                 "deviceId": device_id,
@@ -360,19 +420,25 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
             }
         ).encode("utf-8")
         headers = {"Content-Type": "application/json"}
+        if enroll_token:
+            headers["Authorization"] = f"Bearer {enroll_token}"
         if args.admin_cookie:
             headers["Cookie"] = args.admin_cookie
         if args.admin_csrf:
             headers["X-CSRF-Token"] = args.admin_csrf
-        req = urllib.request.Request(args.register_api_url, data=req_body, headers=headers, method="POST")
+        req = urllib.request.Request(eff_api_url, data=req_body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status >= 300:
                 raise RuntimeError(f"inventory_api_http_{resp.status}")
         enrolled_where = "api"
 
     customer_card_written = False
-    if args.output_customer_card_file:
-        card_p = os.path.abspath(args.output_customer_card_file)
+    eff_card_path = args.output_customer_card_file.strip()
+    if not eff_card_path and enroll_token:
+        safe_lbl = "".join(c if (c.isalnum() or c in "-_") else "_" for c in args.label.strip()) or device_id[:8]
+        eff_card_path = os.path.expanduser(f"~/.nsp-xr30-cards/{safe_lbl}_{device_id[:8]}.json")
+    if eff_card_path:
+        card_p = os.path.abspath(eff_card_path)
         os.makedirs(os.path.dirname(card_p), mode=0o700, exist_ok=True)
         card_doc = {
             "deviceId": device_id,
@@ -392,6 +458,14 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
             os.close(fd)
         os.chmod(card_p, 0o600)
         customer_card_written = True
+    if args.print_customer_card_stderr:
+        sys.stderr.write(
+            f"\n=== 客户路由器 Wi-Fi 贴纸 ({args.label.strip()}) ===\n"
+            f"  直播专用 5G : TK-Live-5G   | 密码: {live_psk} (网关 192.168.50.1)\n"
+            f"  日常分流 5G : OpenWrt_5G   | 密码: {daily_psk} (网关 192.168.6.1)\n"
+            f"  本地保存路径: {eff_card_path or '(未落盘)'}\n"
+            f"===============================================\n"
+        )
 
     # Never print pairing_token or Wi-Fi PSKs!
     print(

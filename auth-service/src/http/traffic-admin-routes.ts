@@ -58,6 +58,7 @@ import type { TokenHmacKeyring } from "../session/session-token.js";
 import { runTrafficPollTick } from "../traffic/traffic-poller.js";
 import { parseRouterTopologySelection } from "../traffic/router-topology.js";
 import {
+  __trafficInternal,
   addBindingToTrafficAccount,
   addTrafficAccountTopup,
   applyPendingNodeRoutesNow,
@@ -159,13 +160,17 @@ import {
   listFeishuAppPool,
   listXr30DeviceInventory,
   lookupStage2RequestIdempotency,
+  mintWarehouseXr30EnrollToken,
   readStage2OrderDeliverySummary,
   registerFeishuAppPool,
   registerXr30DeviceInventory,
   reissueStage2GroupClaimCode,
   resolveAssignedXr30DeviceDelivery,
+  retireStage2TenantOnFnos,
   retryStage2PostClaimSync,
   stageFeishuAppPoolCredentialToFnos,
+  updateAuthenticatedXr30DeviceTailscaleIp,
+  verifyWarehouseXr30EnrollToken,
   type Stage2LocalDeployRuntimeConfig,
 } from "../traffic/stage2-oneclick-delivery.js";
 import {
@@ -1213,13 +1218,21 @@ export function registerTrafficAdminHttpRoutes(
         if (!body || typeof body.deviceId !== "string" || body.deviceId.trim().length === 0) {
           return reply.code(400).send(errorBody("invalid_request"));
         }
-        return reply.send(
-          resolveAssignedXr30DeviceDelivery(
-            dependencies.database,
-            { deviceId: body.deviceId, credential: token },
-            deliveryClock(),
-          ),
+        const resolved = resolveAssignedXr30DeviceDelivery(
+          dependencies.database,
+          { deviceId: body.deviceId, credential: token },
+          deliveryClock(),
         );
+        if (typeof body.tailscaleIp === "string" && body.tailscaleIp.trim()) {
+          await updateAuthenticatedXr30DeviceTailscaleIp(
+            dependencies.database,
+            stage2DeliveryRuntime,
+            resolved.deviceId,
+            body.tailscaleIp,
+            deliveryClock().toISOString(),
+          );
+        }
+        return reply.send(resolved);
       } catch (error) {
         return domainErrorReply(error, reply);
       }
@@ -1255,7 +1268,7 @@ export function registerTrafficAdminHttpRoutes(
             noRemoteWrites &&
             dependencies.stockSampleAdmissionEvidence != null;
           if (action === "claim") {
-            return reply.send(await claimRouterDevice(
+            const claimed = await claimRouterDevice(
               dependencies.database,
               prepareDeviceBundle,
               deliveryId,
@@ -1265,7 +1278,18 @@ export function registerTrafficAdminHttpRoutes(
                 ...(onboarding.deviceKeyPairingEnabled ? { requireDeviceKeyPairing: true } : {}),
                 ...(stockSampleRenewalAllowed ? { stockSampleRenewalAllowed: true } : {}),
               },
-            ));
+            );
+            const claimBody = plainObject(request.body);
+            if (claimBody && typeof claimBody.tailscaleIp === "string" && claimBody.tailscaleIp.trim()) {
+              await updateAuthenticatedXr30DeviceTailscaleIp(
+                dependencies.database,
+                stage2DeliveryRuntime,
+                claimed.deviceId,
+                claimBody.tailscaleIp,
+                deliveryClock().toISOString(),
+              );
+            }
+            return reply.send(claimed);
           }
           const body = plainObject(request.body);
           const allowedReceiptKeys = new Set([
@@ -3003,12 +3027,18 @@ export function registerTrafficAdminHttpRoutes(
         deleteRemoteClients = body.deleteRemoteClients === true;
       }
       try {
+        const s2ClientRow = dependencies.database
+          .prepare("SELECT client_id FROM stage2_oneclick_deliveries WHERE account_id = ? LIMIT 1")
+          .all(accountId)[0] as { readonly client_id: string } | undefined;
         await deleteTrafficAccount(
           serviceOptions,
           accountId,
           deleteRemoteClients,
           auth.admin.userId,
         );
+        if (s2ClientRow?.client_id) {
+          await retireStage2TenantOnFnos(stage2DeliveryRuntime, s2ClientRow.client_id);
+        }
         return reply.code(200).send({ deleted: true });
       } catch (error) {
         return domainErrorReply(error, reply);
@@ -4730,11 +4760,11 @@ export function registerTrafficAdminHttpRoutes(
       return reply.code(403).send(errorBody("csrf_invalid"));
     }
     const body = plainObject(request.body);
-    if (!body || typeof body.botName !== "string") {
+    if (!body || (body.botName !== undefined && typeof body.botName !== "string")) {
       return reply.code(400).send(errorBody("invalid_request"));
     }
 
-    // Mode A: 1-Click Web UI registration with plain { botName, appId, appSecret } -> auto-stages 0600 on fnOS _pool/
+    // Mode A: 1-Click Web UI registration with plain { botName?, appId, appSecret } -> verifies /bot/v3/info/ & stages 0600 7-key JSON on fnOS _pool/
     if (typeof body.appId === "string" && typeof body.appSecret === "string") {
       try {
         const existingPool = listFeishuAppPool(dependencies.database);
@@ -4752,12 +4782,20 @@ export function registerTrafficAdminHttpRoutes(
         const staged = await stageFeishuAppPoolCredentialToFnos(stage2DeliveryRuntime, {
           appId: body.appId,
           appSecret: body.appSecret,
+          ...(typeof body.botName === "string" && body.botName.trim() ? { botName: body.botName.trim() } : {}),
+          ...(typeof body.verifiedBotOpenId === "string" && body.verifiedBotOpenId.trim()
+            ? { verifiedBotOpenId: body.verifiedBotOpenId.trim() }
+            : {}),
+          ...(typeof body.feishuApiBaseUrl === "string" && body.feishuApiBaseUrl.trim() && dependencies.allowLocalLoopback === true
+            ? { feishuApiBaseUrl: body.feishuApiBaseUrl.trim() }
+            : {}),
         });
+        const effBotName = staged.verifiedBotName || (typeof body.botName === "string" ? body.botName.trim() : "");
         const appItem = registerFeishuAppPool(
           dependencies.database,
           {
             appIdSha256: staged.appIdSha256,
-            botName: body.botName,
+            botName: effBotName,
             enterpriseTenantKey: rawTenantKey,
             adminOpenIds: effectiveAdmins,
             credRef: staged.credRef,
@@ -4767,6 +4805,7 @@ export function registerTrafficAdminHttpRoutes(
         return reply.code(200).send({
           feishuApp: appItem,
           stagedOnFnos: staged.stagedOnFnos,
+          verifiedBotOpenId: staged.verifiedBotOpenId,
           feishuAppPool: listFeishuAppPool(dependencies.database),
         });
       } catch (error) {
@@ -4776,6 +4815,7 @@ export function registerTrafficAdminHttpRoutes(
 
     // Mode B: Legacy pre-staged { appIdSha256, botName, enterpriseTenantKey, adminOpenIds, credRef }
     if (
+      typeof body.botName !== "string" ||
       typeof body.appIdSha256 !== "string" ||
       typeof body.enterpriseTenantKey !== "string" ||
       !Array.isArray(body.adminOpenIds) ||
@@ -4797,6 +4837,93 @@ export function registerTrafficAdminHttpRoutes(
         deliveryClock().toISOString(),
       );
       return reply.code(200).send({ feishuApp: appItem, feishuAppPool: listFeishuAppPool(dependencies.database) });
+    } catch (error) {
+      return domainErrorReply(error, reply);
+    }
+  });
+
+  // Cloud-compatible Warehouse Enrollment Token (mints 24h HMAC token + ready-to-paste Mac desk Ethernet flash one-liner)
+  app.post<{ Body: unknown }>("/api/admin/traffic/xr30-inventory/enroll-token", async (request, reply) => {
+    setNoStore(reply);
+    const auth = authorizeAdmin(request, dependencies);
+    if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+    if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+      return reply.code(403).send(errorBody("csrf_invalid"));
+    }
+    const body = plainObject(request.body) ?? {};
+    const label = typeof body.label === "string" && body.label.trim() ? body.label.trim().slice(0, 64) : "XR30-VIP-NEW";
+    const routerHost = typeof body.routerHost === "string" && isIP(body.routerHost.trim()) === 4 ? body.routerHost.trim() : "192.168.6.1";
+    const reqProto = (request.headers["x-forwarded-proto"] === "https" || request.protocol === "https") ? "https" : request.protocol;
+    const reqHost = typeof request.headers.host === "string" ? request.headers.host : "127.0.0.1:8787";
+    const authOrigin =
+      typeof body.authUrl === "string" && body.authUrl.trim()
+        ? body.authUrl.trim().replace(/\/+$/, "")
+        : dependencies.publicWebOrigin && dependencies.publicWebOrigin.startsWith("https://")
+          ? dependencies.publicWebOrigin.replace(/\/+$/, "")
+          : `${reqProto}://${reqHost}`;
+    const allowWebPki = authOrigin.startsWith("https://") && !authOrigin.includes(".invalid") && !authOrigin.includes("127.0.0.1") && !authOrigin.includes("localhost");
+    const minted = mintWarehouseXr30EnrollToken(dependencies.csrfSigningKey, {
+      adminId: auth.admin.userId,
+      now: deliveryClock(),
+      ttlSec: 24 * 3600,
+    });
+    const fnosAlertHost =
+      stage2DeliveryRuntime?.workerFnosEndpoint
+        ? new URL(stage2DeliveryRuntime.workerFnosEndpoint).hostname
+        : "100.99.104.108";
+    const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const flashParts = [
+      "python3 live-guardian/bin/flash_and_enroll_xr30.py",
+      `--router-host ${shQuote(routerHost)}`,
+      `--label ${shQuote(label)}`,
+      `--auth-url ${shQuote(authOrigin)}`,
+      ...(allowWebPki ? ["--allow-public-webpki"] : []),
+      `--fnos-alert-url ${shQuote(`http://${fnosAlertHost}:28473/alert`)}`,
+      ...(typeof body.livePsk === "string" && body.livePsk.trim().length >= 8 ? [`--live-psk ${shQuote(body.livePsk.trim())}`] : []),
+      ...(typeof body.dailyPsk === "string" && body.dailyPsk.trim().length >= 8 ? [`--daily-psk ${shQuote(body.dailyPsk.trim())}`] : []),
+      `--enroll-token ${shQuote(minted.enrollToken)}`,
+      "--print-customer-card-stderr",
+    ];
+    return reply.code(200).send({
+      enrollToken: minted.enrollToken,
+      expiresAt: minted.expiresAt,
+      enrollApiUrl: `${authOrigin}/api/router-deliveries/enroll-inventory`,
+      flashCommand: flashParts.join(" "),
+    });
+  });
+
+  // Bearer-token HTTPS warehouse inventory enrollment endpoint (called by flash_and_enroll_xr30.py from Mac desk -> Cloud Auth)
+  app.post<{ Body: unknown }>("/api/router-deliveries/enroll-inventory", async (request, reply) => {
+    setNoStore(reply);
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? "")?.[1] ?? "";
+    const verified = verifyWarehouseXr30EnrollToken(dependencies.csrfSigningKey, bearer, deliveryClock());
+    if (!verified.ok) {
+      return reply.code(403).send(errorBody("warehouse_enroll_token_invalid"));
+    }
+    const body = plainObject(request.body);
+    if (
+      !body ||
+      typeof body.deviceId !== "string" ||
+      typeof body.label !== "string" ||
+      typeof body.deviceCommitment !== "string" ||
+      typeof body.deviceWorkerKexPublicKey !== "string" ||
+      (body.tailscaleIp !== undefined && body.tailscaleIp !== null && typeof body.tailscaleIp !== "string")
+    ) {
+      return reply.code(400).send(errorBody("invalid_request"));
+    }
+    try {
+      const device = registerXr30DeviceInventory(
+        dependencies.database,
+        {
+          deviceId: body.deviceId,
+          label: body.label,
+          deviceCommitment: body.deviceCommitment,
+          deviceWorkerKexPublicKey: body.deviceWorkerKexPublicKey,
+          tailscaleIp: typeof body.tailscaleIp === "string" ? body.tailscaleIp : null,
+        },
+        deliveryClock().toISOString(),
+      );
+      return reply.code(200).send({ ok: true, device });
     } catch (error) {
       return domainErrorReply(error, reply);
     }
@@ -4842,6 +4969,7 @@ export function registerTrafficAdminHttpRoutes(
           typeof body.remoteDbPath === "string" && body.remoteDbPath.trim().startsWith("/")
             ? body.remoteDbPath.trim()
             : "/etc/x-ui/x-ui.db";
+        const sshPassword = typeof body.sshPassword === "string" ? body.sshPassword.trim() : "";
         const scriptPath = resolveLiveGuardianBinScript("provision_relay_for_xr30.py");
         const dbPath = resolveMainSqliteFilePath();
         const credsDir = process.env.CREDENTIALS_DIRECTORY ?? "";
@@ -4859,14 +4987,28 @@ export function registerTrafficAdminHttpRoutes(
           dbPath,
           ...(credsDir ? ["--register-creds-dir", credsDir] : []),
         ];
-        const { stdout } = await execFileAsync("python3", args, { timeout: 150_000, maxBuffer: 2 * 1024 * 1024 });
+        const childEnv = sshPassword
+          ? { ...process.env, NSP_BOOTSTRAP_SSH_PASSWORD: sshPassword }
+          : process.env;
+        const { stdout } = await execFileAsync("python3", args, { timeout: 150_000, maxBuffer: 2 * 1024 * 1024, env: childEnv });
         const bootstrap = JSON.parse(stdout.trim()) as Record<string, unknown>;
+        let autoCreatedRealityInbound443 = false;
         try {
+          if (typeof serviceOptions.xuiClient.ensureDefaultRealityInbound443 === "function") {
+            const fullNode = dependencies.database
+              .prepare("SELECT * FROM xui_nodes WHERE id = ? LIMIT 1")
+              .all(nodeId)[0];
+            if (fullNode) {
+              const nodeAuth = __trafficInternal.decryptNodeAuth(fullNode as never, serviceOptions.encKeyring);
+              const ensured = await serviceOptions.xuiClient.ensureDefaultRealityInbound443(nodeAuth);
+              autoCreatedRealityInbound443 = ensured.created;
+            }
+          }
           await testXuiNodeConnection(serviceOptions, nodeId);
         } catch {}
         return reply.code(200).send({
           ok: true,
-          bootstrap,
+          bootstrap: { ...bootstrap, autoCreatedRealityInbound443 },
           ...buildOverviewPayload(),
         });
       } catch (error) {
@@ -4912,6 +5054,7 @@ export function registerTrafficAdminHttpRoutes(
           ? body.maxAccounts
           : 16;
       const standbyWgOnly = body.standbyWgOnly === true;
+      const sshPassword = typeof body.sshPassword === "string" ? body.sshPassword.trim() : "";
       try {
         const scriptPath = resolveLiveGuardianBinScript("provision_us_residential_exit.py");
         const dbPath = resolveMainSqliteFilePath();
@@ -4941,7 +5084,10 @@ export function registerTrafficAdminHttpRoutes(
           credsDir,
           "--register-jump-targets",
         ];
-        const { stdout } = await execFileAsync("python3", args, { timeout: 360_000, maxBuffer: 2 * 1024 * 1024 });
+        const childEnv = sshPassword
+          ? { ...process.env, NSP_BOOTSTRAP_SSH_PASSWORD: sshPassword }
+          : process.env;
+        const { stdout } = await execFileAsync("python3", args, { timeout: 360_000, maxBuffer: 2 * 1024 * 1024, env: childEnv });
         const bootstrap = JSON.parse(stdout.trim()) as Record<string, unknown>;
         return reply.code(200).send({
           ok: true,
@@ -4996,6 +5142,12 @@ export function registerTrafficAdminHttpRoutes(
           }
         }
       }
+      let tsAuthKeyFile = "";
+      if (credsDir) {
+        const candTs = join(credsDir, "tailscale_preauth.key");
+        if (existsSync(candTs)) tsAuthKeyFile = candTs;
+      }
+      const sshPassword = typeof body.sshPassword === "string" ? body.sshPassword.trim() : "";
       const tmpCardDir = mkdtempSync(join(tmpdir(), "xr30-card-"));
       const cardFile = join(tmpCardDir, "card.json");
       try {
@@ -5016,6 +5168,7 @@ export function registerTrafficAdminHttpRoutes(
           defaultAuthUrl,
           ...(allowPublicWebpki ? ["--allow-public-webpki"] : []),
           ...(caCertFile ? ["--ca-cert-file", caCertFile] : []),
+          ...(tsAuthKeyFile ? ["--tailscale-authkey-file", tsAuthKeyFile] : []),
           ...(typeof body.connectIp === "string" && body.connectIp.trim() ? ["--connect-ip", body.connectIp.trim()] : []),
           "--fnos-alert-url",
           `http://${fnosAlertHost}:${fnosAlertPort}/alert`,
@@ -5029,7 +5182,10 @@ export function registerTrafficAdminHttpRoutes(
           "--register-sqlite",
           dbPath,
         ];
-        const { stdout } = await execFileAsync("python3", args, { timeout: 180_000, maxBuffer: 2 * 1024 * 1024 });
+        const childEnv = sshPassword
+          ? { ...process.env, NSP_BOOTSTRAP_SSH_PASSWORD: sshPassword }
+          : process.env;
+        const { stdout } = await execFileAsync("python3", args, { timeout: 180_000, maxBuffer: 2 * 1024 * 1024, env: childEnv });
         const flashed = JSON.parse(stdout.trim()) as Record<string, unknown>;
         const customerCard = existsSync(cardFile)
           ? (JSON.parse(readFileSync(cardFile, "utf8")) as Record<string, unknown>)

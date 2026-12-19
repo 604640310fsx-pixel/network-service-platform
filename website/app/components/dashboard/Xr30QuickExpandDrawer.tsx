@@ -3,6 +3,7 @@ import {
   bootstrapUsResidentialExitHost,
   bootstrapXr30RelayNode,
   flashLocalXr30IntoInventory,
+  mintWarehouseXr30EnrollCommand,
   registerFeishuBotOneClick,
   type AdminFeishuAppPoolItem,
   type AdminTrafficOverview,
@@ -39,12 +40,14 @@ export function Xr30QuickExpandDrawer({
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [okMsg, setOkMsg] = useState<string | null>(null);
   const [wifiCard, setWifiCard] = useState<FlashedXr30CustomerWifiCard | null>(null);
+  const [deskFlashCmd, setDeskFlashCmd] = useState<string | null>(null);
 
   // 1) US Residential Exit form
   const [exitIp, setExitIp] = useState("");
   const [exitPort, setExitPort] = useState("22");
+  const [exitSshPassword, setExitSshPassword] = useState("");
   const [exitLabel, setExitLabel] = useState("");
-  const [exitRegion, setExitRegion] = useState("US-LA");
+  const [exitRegion] = useState("US-LA");
   const [exitIsp, setExitIsp] = useState("AT&T Fiber");
   const [exitAllocMode, setExitAllocMode] = useState<"exclusive" | "shared">("exclusive");
 
@@ -52,10 +55,12 @@ export function Xr30QuickExpandDrawer({
   const [relayNodeId, setRelayNodeId] = useState<number>(nodes[0]?.id ?? 0);
   const [relaySshPort, setRelaySshPort] = useState("22");
   const [relaySshHost, setRelaySshHost] = useState("");
+  const [relaySshPassword, setRelaySshPassword] = useState("");
 
-  // 3) Local Ethernet XR30 flash form
+  // 3) Ethernet XR30 flash form (supports both local direct flash and Cloud->Mac signed one-liner)
   const [routerLabel, setRouterLabel] = useState("");
   const [routerHost, setRouterHost] = useState("192.168.6.1");
+  const [routerSshPassword, setRouterSshPassword] = useState("");
   const [livePsk, setLivePsk] = useState("");
   const [dailyPsk, setDailyPsk] = useState("");
 
@@ -64,6 +69,10 @@ export function Xr30QuickExpandDrawer({
   const [botAppId, setBotAppId] = useState("");
   const [botAppSecret, setBotAppSecret] = useState("");
   const [botAdminOpenId, setBotAdminOpenId] = useState("");
+
+  const isLocalHostConsole =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost");
 
   const toggleTab = (tab: Exclude<Xr30QuickExpandTab, null>) => {
     setErrMsg(null);
@@ -83,6 +92,7 @@ export function Xr30QuickExpandDrawer({
       const res = await bootstrapUsResidentialExitHost(csrfToken, {
         sshHost: exitIp.trim(),
         sshPort: Number.parseInt(exitPort, 10) || 22,
+        ...(exitSshPassword.trim() ? { sshPassword: exitSshPassword.trim() } : {}),
         ...(exitLabel.trim() ? { label: exitLabel.trim() } : {}),
         region: exitRegion.trim() || "US-LA",
         isp: exitIsp.trim() || "AT&T Fiber",
@@ -92,6 +102,7 @@ export function Xr30QuickExpandDrawer({
       onOverviewUpdated(res);
       setOkMsg(chinese ? "美国家宽服务器已一键初始化并入库，可直接在上方下拉框选用。" : "US residential server initialized and added to pool.");
       setExitIp("");
+      setExitSshPassword("");
       setExitLabel("");
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "us_exit_bootstrap_failed");
@@ -110,8 +121,10 @@ export function Xr30QuickExpandDrawer({
       const res = await bootstrapXr30RelayNode(csrfToken, targetId, {
         sshPort: Number.parseInt(relaySshPort, 10) || 22,
         ...(relaySshHost.trim() ? { sshHost: relaySshHost.trim() } : {}),
+        ...(relaySshPassword.trim() ? { sshPassword: relaySshPassword.trim() } : {}),
       });
       onOverviewUpdated(res);
+      setRelaySshPassword("");
       setOkMsg(chinese ? "中转节点已完成四端探针安装、fnOS 注册及存量美国家宽防火墙白名单同步。" : "Relay initialized and whitelisted across US exits.");
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "relay_xr30_bootstrap_failed");
@@ -120,7 +133,7 @@ export function Xr30QuickExpandDrawer({
     }
   };
 
-  const handleFlashRouter = async () => {
+  const handleFlashRouterLocal = async () => {
     if (!csrfToken || !routerLabel.trim()) return;
     setBusy(true);
     setErrMsg(null);
@@ -130,6 +143,7 @@ export function Xr30QuickExpandDrawer({
       const res = await flashLocalXr30IntoInventory(csrfToken, {
         label: routerLabel.trim(),
         routerHost: routerHost.trim() || "192.168.6.1",
+        ...(routerSshPassword.trim() ? { sshPassword: routerSshPassword.trim() } : {}),
         ...(livePsk.trim() ? { livePsk: livePsk.trim() } : {}),
         ...(dailyPsk.trim() ? { dailyPsk: dailyPsk.trim() } : {}),
       });
@@ -138,6 +152,7 @@ export function Xr30QuickExpandDrawer({
       setWifiCard(res.customerCard);
       setOkMsg(chinese ? `路由器 ${res.flashed.label} 已刷机入库并自动选中（请保存下方双 5G Wi-Fi 贴纸密码）。` : `Router ${res.flashed.label} flashed & selected.`);
       setRouterLabel("");
+      setRouterSshPassword("");
       setLivePsk("");
       setDailyPsk("");
     } catch (err) {
@@ -147,14 +162,42 @@ export function Xr30QuickExpandDrawer({
     }
   };
 
+  const handleMintDeskFlashCommand = async () => {
+    if (!csrfToken || !routerLabel.trim()) return;
+    setBusy(true);
+    setErrMsg(null);
+    setOkMsg(null);
+    try {
+      const res = await mintWarehouseXr30EnrollCommand(csrfToken, {
+        label: routerLabel.trim(),
+        routerHost: routerHost.trim() || "192.168.6.1",
+        ...(livePsk.trim() ? { livePsk: livePsk.trim() } : {}),
+        ...(dailyPsk.trim() ? { dailyPsk: dailyPsk.trim() } : {}),
+      });
+      setDeskFlashCmd(res.flashCommand);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(res.flashCommand).catch(() => undefined);
+      }
+      setOkMsg(
+        chinese
+          ? "已生成并复制 Mac 本机网线一键刷机入库命令（含 24h 入库令牌，刷完自动回传云端库存并输出 Wi-Fi 贴纸）。"
+          : "Copied Mac Ethernet flash & cloud-enroll command to clipboard.",
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "xr30_enroll_token_failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddFeishuBot = async () => {
-    if (!csrfToken || !botName.trim() || !botAppId.trim() || !botAppSecret.trim()) return;
+    if (!csrfToken || !botAppId.trim() || !botAppSecret.trim()) return;
     setBusy(true);
     setErrMsg(null);
     setOkMsg(null);
     try {
       const res = await registerFeishuBotOneClick(csrfToken, {
-        botName: botName.trim(),
+        ...(botName.trim() ? { botName: botName.trim() } : {}),
         appId: botAppId.trim(),
         appSecret: botAppSecret.trim(),
         ...(botAdminOpenId.trim()
@@ -163,7 +206,7 @@ export function Xr30QuickExpandDrawer({
       });
       onPoolsUpdated({ feishuAppPool: res.feishuAppPool });
       onSelectFeishuBot(res.feishuApp.appIdSha256);
-      setOkMsg(chinese ? `飞书机器人「${res.feishuApp.botName}」已同步至 fnOS 凭据池并自动选中。` : `Feishu bot ${res.feishuApp.botName} registered & selected.`);
+      setOkMsg(chinese ? `飞书机器人「${res.feishuApp.botName}」已通过 OpenAPI 校验、同步至 fnOS 凭据池并自动选中。` : `Feishu bot ${res.feishuApp.botName} verified & selected.`);
       setBotName("");
       setBotAppId("");
       setBotAppSecret("");
@@ -217,17 +260,30 @@ export function Xr30QuickExpandDrawer({
         </div>
       )}
 
+      {deskFlashCmd && (
+        <div className="dash-traffic-wizard-selection" style={{ marginTop: 8, padding: 10 }}>
+          <strong>{chinese ? "Mac 本机网线一键刷机入库命令（已复制到剪贴板）：" : "Mac Ethernet Flash & Cloud-Enroll Command:"}</strong>
+          <pre className="dash-usvc-meta" style={{ marginTop: 6, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+            {deskFlashCmd}
+          </pre>
+        </div>
+      )}
+
       {activeTab === "us_exit" && (
         <div className="dash-traffic-grid-12" style={{ marginTop: 10 }}>
-          <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">{chinese ? "美国家宽公网 IP" : "US Server IPv4"}</span>
+          <label className="dash-traffic-field dash-traffic-span-2">
+            <span className="dash-traffic-field-label">{chinese ? "美国家宽 IP" : "US Server IPv4"}</span>
             <input type="text" value={exitIp} placeholder="x.x.x.x" onChange={(e) => setExitIp(e.target.value)} />
           </label>
           <label className="dash-traffic-field dash-traffic-span-2">
             <span className="dash-traffic-field-label">{chinese ? "SSH 端口" : "SSH Port"}</span>
             <input type="number" min={1} max={65535} value={exitPort} onChange={(e) => setExitPort(e.target.value)} />
           </label>
-          <label className="dash-traffic-field dash-traffic-span-3">
+          <label className="dash-traffic-field dash-traffic-span-2">
+            <span className="dash-traffic-field-label">{chinese ? "初始 root 密码（选填）" : "Initial Password (opt)"}</span>
+            <input type="password" value={exitSshPassword} placeholder={chinese ? "新购机器首次自动装公钥" : "Auto-install SSH key"} onChange={(e) => setExitSshPassword(e.target.value)} />
+          </label>
+          <label className="dash-traffic-field dash-traffic-span-2">
             <span className="dash-traffic-field-label">{chinese ? "备注名称" : "Label"}</span>
             <input type="text" value={exitLabel} placeholder="US-LA-ATT-03" onChange={(e) => setExitLabel(e.target.value)} />
           </label>
@@ -244,7 +300,7 @@ export function Xr30QuickExpandDrawer({
           </label>
           <div className="dash-traffic-span-12">
             <button type="button" className="dash-primary-link" disabled={busy || !exitIp.trim()} onClick={() => void handleBootstrapUsExit()}>
-              {busy ? (chinese ? "正在经跳板初始化 WG/DNS/防火墙/fnOS..." : "Bootstrapping...") : (chinese ? "一键初始化并入库" : "Bootstrap & Enroll")}
+              {busy ? (chinese ? "正在经跳板初始化公钥/WG/DNS/防火墙/fnOS..." : "Bootstrapping...") : (chinese ? "一键初始化并入库" : "Bootstrap & Enroll")}
             </button>
           </div>
         </div>
@@ -252,7 +308,7 @@ export function Xr30QuickExpandDrawer({
 
       {activeTab === "relay" && (
         <div className="dash-traffic-grid-12" style={{ marginTop: 10 }}>
-          <label className="dash-traffic-field dash-traffic-span-5">
+          <label className="dash-traffic-field dash-traffic-span-4">
             <span className="dash-traffic-field-label">{chinese ? "选择已添加的 3x-ui 节点" : "Select 3x-ui Node"}</span>
             <select value={relayNodeId} onChange={(e) => setRelayNodeId(Number(e.target.value))}>
               {nodes.map((n) => (
@@ -262,13 +318,17 @@ export function Xr30QuickExpandDrawer({
               ))}
             </select>
           </label>
-          <label className="dash-traffic-field dash-traffic-span-4">
-            <span className="dash-traffic-field-label">{chinese ? "SSH 地址（留空自动用节点 IP）" : "SSH Host (optional)"}</span>
+          <label className="dash-traffic-field dash-traffic-span-3">
+            <span className="dash-traffic-field-label">{chinese ? "SSH 地址（留空用节点 IP）" : "SSH Host (optional)"}</span>
             <input type="text" value={relaySshHost} placeholder={chinese ? "默认读取节点中转 IP" : "Auto from node IP"} onChange={(e) => setRelaySshHost(e.target.value)} />
           </label>
-          <label className="dash-traffic-field dash-traffic-span-3">
+          <label className="dash-traffic-field dash-traffic-span-2">
             <span className="dash-traffic-field-label">{chinese ? "SSH 端口" : "SSH Port"}</span>
             <input type="number" min={1} max={65535} value={relaySshPort} onChange={(e) => setRelaySshPort(e.target.value)} />
+          </label>
+          <label className="dash-traffic-field dash-traffic-span-3">
+            <span className="dash-traffic-field-label">{chinese ? "初始 root 密码（选填）" : "Initial Password (opt)"}</span>
+            <input type="password" value={relaySshPassword} placeholder={chinese ? "新中转首次自动装公钥" : "Auto-install SSH key"} onChange={(e) => setRelaySshPassword(e.target.value)} />
           </label>
           <div className="dash-traffic-span-12">
             <button type="button" className="dash-primary-link" disabled={busy || nodes.length === 0} onClick={() => void handleBootstrapRelay()}>
@@ -284,22 +344,45 @@ export function Xr30QuickExpandDrawer({
             <span className="dash-traffic-field-label">{chinese ? "路由器库存编号" : "Router Label"}</span>
             <input type="text" value={routerLabel} placeholder="XR30-VIP-03" onChange={(e) => setRouterLabel(e.target.value)} />
           </label>
-          <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">{chinese ? "当前网线连接 IP" : "Router LAN IP"}</span>
+          <label className="dash-traffic-field dash-traffic-span-2">
+            <span className="dash-traffic-field-label">{chinese ? "网线连接 IP" : "Router LAN IP"}</span>
             <input type="text" value={routerHost} placeholder="192.168.6.1 或 192.168.1.1" onChange={(e) => setRouterHost(e.target.value)} />
           </label>
-          <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">{chinese ? "直播 Wi-Fi 密码（留空自动生成）" : "Live Wi-Fi PSK (optional)"}</span>
-            <input type="text" value={livePsk} placeholder={chinese ? "默认生成12位强密码" : "Auto 12-char"} onChange={(e) => setLivePsk(e.target.value)} />
+          <label className="dash-traffic-field dash-traffic-span-2">
+            <span className="dash-traffic-field-label">{chinese ? "固件初始密码（选填）" : "Router Password (opt)"}</span>
+            <input type="password" value={routerSshPassword} placeholder={chinese ? "未装公钥时填写" : "Optional"} onChange={(e) => setRouterSshPassword(e.target.value)} />
+          </label>
+          <label className="dash-traffic-field dash-traffic-span-2">
+            <span className="dash-traffic-field-label">{chinese ? "直播 Wi-Fi 密码（选填）" : "Live PSK (opt)"}</span>
+            <input type="text" value={livePsk} placeholder={chinese ? "留空生成12位" : "Auto"} onChange={(e) => setLivePsk(e.target.value)} />
           </label>
           <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">{chinese ? "日常 Wi-Fi 密码（留空自动生成）" : "Daily Wi-Fi PSK (optional)"}</span>
-            <input type="text" value={dailyPsk} placeholder={chinese ? "默认生成12位强密码" : "Auto 12-char"} onChange={(e) => setDailyPsk(e.target.value)} />
+            <span className="dash-traffic-field-label">{chinese ? "日常 Wi-Fi 密码（选填）" : "Daily PSK (opt)"}</span>
+            <input type="text" value={dailyPsk} placeholder={chinese ? "留空生成12位" : "Auto"} onChange={(e) => setDailyPsk(e.target.value)} />
           </label>
-          <div className="dash-traffic-span-12">
-            <button type="button" className="dash-primary-link" disabled={busy || !routerLabel.trim()} onClick={() => void handleFlashRouter()}>
-              {busy ? (chinese ? "正在编译/刷入固件代理并入库..." : "Flashing...") : (chinese ? "一键刷机入库并生成 Wi-Fi 贴纸" : "Flash & Enroll XR30")}
+          <div className="dash-traffic-span-12 dash-traffic-inline-row" style={{ gap: 10, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="dash-primary-link"
+              data-testid="mint-desk-flash-cmd-btn"
+              disabled={busy || !routerLabel.trim()}
+              onClick={() => void handleMintDeskFlashCommand()}
+            >
+              {busy
+                ? (chinese ? "正在签发入库令牌..." : "Minting...")
+                : (chinese ? "一键生成并复制 Mac 网线刷机命令（云端后台通用）" : "Copy Mac Desk Flash & Cloud-Enroll Cmd")}
             </button>
+            {isLocalHostConsole && (
+              <button
+                type="button"
+                className="dash-secondary-link"
+                data-testid="local-direct-flash-btn"
+                disabled={busy || !routerLabel.trim()}
+                onClick={() => void handleFlashRouterLocal()}
+              >
+                {busy ? (chinese ? "正在本机直刷..." : "Flashing...") : (chinese ? "本机后台直刷入库" : "Direct Local Flash")}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -307,16 +390,16 @@ export function Xr30QuickExpandDrawer({
       {activeTab === "feishu_bot" && (
         <div className="dash-traffic-grid-12" style={{ marginTop: 10 }}>
           <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">{chinese ? "机器人名称（需与飞书后台一致）" : "Bot Name"}</span>
-            <input type="text" value={botName} placeholder="VIP专线管家三号" onChange={(e) => setBotName(e.target.value)} />
-          </label>
-          <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">App ID</span>
+            <span className="dash-traffic-field-label">{chinese ? "App ID" : "App ID"}</span>
             <input type="text" value={botAppId} placeholder="cli_a9xxxxxx" onChange={(e) => setBotAppId(e.target.value)} />
           </label>
           <label className="dash-traffic-field dash-traffic-span-3">
-            <span className="dash-traffic-field-label">App Secret</span>
+            <span className="dash-traffic-field-label">{chinese ? "App Secret" : "App Secret"}</span>
             <input type="password" value={botAppSecret} placeholder="••••••••••••" onChange={(e) => setBotAppSecret(e.target.value)} />
+          </label>
+          <label className="dash-traffic-field dash-traffic-span-3">
+            <span className="dash-traffic-field-label">{chinese ? "机器人名称（留空自动读取飞书）" : "Bot Name (auto from Feishu)"}</span>
+            <input type="text" value={botName} placeholder={chinese ? "自动从飞书 OpenAPI 校对读取" : "Auto-detected"} onChange={(e) => setBotName(e.target.value)} />
           </label>
           <label className="dash-traffic-field dash-traffic-span-3">
             <span className="dash-traffic-field-label">
@@ -328,10 +411,10 @@ export function Xr30QuickExpandDrawer({
             <button
               type="button"
               className="dash-primary-link"
-              disabled={busy || !botName.trim() || !botAppId.trim() || !botAppSecret.trim() || (!hasExistingFeishuBot && !botAdminOpenId.trim())}
+              disabled={busy || !botAppId.trim() || !botAppSecret.trim() || (!hasExistingFeishuBot && !botAdminOpenId.trim())}
               onClick={() => void handleAddFeishuBot()}
             >
-              {busy ? (chinese ? "正在同步 fnOS 0600 凭据池..." : "Syncing fnOS...") : (chinese ? "一键同步 fnOS 并入库选中" : "Sync fnOS & Enroll Bot")}
+              {busy ? (chinese ? "正在校验飞书机器人并同步 fnOS..." : "Verifying & Syncing...") : (chinese ? "一键校验同步 fnOS 并入库选中" : "Verify, Sync fnOS & Enroll Bot")}
             </button>
           </div>
         </div>

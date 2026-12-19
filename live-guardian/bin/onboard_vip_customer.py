@@ -2356,7 +2356,7 @@ def _upsert_worker_gateway_route(
         eff_allowed_ip = str(allowed_xr30_ip or ("127.0.0.1" if allow_offline_loopback_test else "")).strip()
         routes_map[cid] = {
             "client_id": cid,
-            "enabled": True,
+            "enabled": bool(eff_allowed_ip),
             "device_id": str(device_id).strip().lower(),
             "order_scope": {
                 "account_id": int(account_id),

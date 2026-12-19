@@ -996,6 +996,8 @@ def _handle_stage_feishu_pool_cred(args) -> int:
     app_id = str(req.get("app_id") or "").strip()
     app_secret = str(req.get("app_secret") or "").strip()
     want_sha = str(req.get("app_id_sha256") or "").strip().lower()
+    expected_bot_name = str(req.get("expected_bot_name") or "").strip()
+    verified_bot_open_id = str(req.get("verified_bot_open_id") or "").strip()
     if (
         not re.fullmatch(r"cli_[a-zA-Z0-9_-]{6,64}", app_id)
         or len(app_secret) < 8
@@ -1008,13 +1010,254 @@ def _handle_stage_feishu_pool_cred(args) -> int:
     if actual_sha != want_sha:
         return _emit({"ok": False, "reason": "app_id_sha256_mismatch"}, 2)
 
+    # If caller didn't pre-verify bot identity via Feishu OpenAPI, verify `/open-apis/bot/v3/info/` on fnOS
+    if not verified_bot_open_id.startswith("ou_") or not expected_bot_name:
+        import urllib.request
+        tok_req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(tok_req, timeout=12) as resp:
+            tok_doc = json.loads(resp.read().decode("utf-8"))
+        t_tok = str(tok_doc.get("tenant_access_token") or "").strip()
+        if tok_doc.get("code") != 0 or not t_tok:
+            return _emit({"ok": False, "reason": "feishu_app_secret_auth_failed"}, 2)
+        info_req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/bot/v3/info/",
+            headers={"Authorization": f"Bearer {t_tok}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(info_req, timeout=12) as resp:
+            info_doc = json.loads(resp.read().decode("utf-8"))
+        bot_obj = info_doc.get("bot") or ((info_doc.get("data") or {}).get("bot")) or {}
+        api_oid = str(bot_obj.get("open_id") or "").strip()
+        api_name = str(bot_obj.get("app_name") or bot_obj.get("name") or "").strip()
+        if info_doc.get("code") != 0 or not api_oid.startswith("ou_") or not api_name:
+            return _emit({"ok": False, "reason": "feishu_bot_capability_not_enabled"}, 2)
+        verified_bot_open_id = api_oid
+        expected_bot_name = api_name
+
+    if len(expected_bot_name) > 64 or not re.fullmatch(r"ou_[a-zA-Z0-9_-]{6,96}", verified_bot_open_id):
+        return _emit({"ok": False, "reason": "invalid_verified_bot_identity"}, 2)
+
     creds_root = _assert_private_dir(args.creds_root, create=True)
     pool_dir = _assert_private_dir(os.path.join(creds_root, "_pool"), create=True)
     cred_ref = f"feishu_app_{actual_sha[:16]}.secret.json"
     dst_path = os.path.join(pool_dir, cred_ref)
-    doc_raw = json.dumps({"app_id": app_id, "app_secret": app_secret, "app_id_sha256": actual_sha}, indent=2) + "\n"
+    doc_raw = (
+        json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "xr30_feishu_sample_creds_v1",
+                "app_id_sha256": actual_sha,
+                "expected_bot_name": expected_bot_name,
+                "verified_bot_open_id": verified_bot_open_id,
+                "app_id": app_id,
+                "app_secret": app_secret,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
     _write_atomic_0600(dst_path, doc_raw)
-    return _emit({"ok": True, "cred_ref": cred_ref, "app_id_sha256": actual_sha}, 0)
+    return _emit(
+        {
+            "ok": True,
+            "cred_ref": cred_ref,
+            "app_id_sha256": actual_sha,
+            "expected_bot_name": expected_bot_name,
+            "verified_bot_open_id": verified_bot_open_id,
+        },
+        0,
+    )
+
+
+def _is_valid_tailscale_ipv4(ip_str: str) -> bool:
+    import ipaddress
+    try:
+        ip = ipaddress.IPv4Address(ip_str.strip())
+        return ip in ipaddress.IPv4Network("100.64.0.0/10") or ip == ipaddress.IPv4Address("127.0.0.1")
+    except Exception:
+        return False
+
+
+def _handle_sync_tenant_xr30_ip(args) -> int:
+    import fcntl
+    req = _read_stdin_json()
+    if req.get("schema_version") != 1 or req.get("kind") != "xr30_fnos_sync_tenant_xr30_ip_v1":
+        return _emit({"ok": False, "reason": "invalid_sync_xr30_ip_kind"}, 2)
+    cid = _assert_safe_cid(req.get("client_id"))
+    ts_ip = str(req.get("tailscale_ip") or "").strip()
+    if not _is_valid_tailscale_ipv4(ts_ip):
+        return _emit({"ok": False, "reason": "invalid_tailscale_ipv4"}, 2)
+
+    gcfg_updated = False
+    tenants_root = _assert_private_dir(args.tenants_root)
+    tenant_home = os.path.join(tenants_root, cid)
+    gcfg_path = os.path.join(tenant_home, "config", "guardian_config.json")
+    if os.path.isfile(gcfg_path) and not os.path.islink(gcfg_path):
+        gcfg = json.loads(_read_regular_0600_utf8(gcfg_path))
+        fapp = gcfg.setdefault("feishu_app", {})
+        if fapp.get("delegated_speedtest_allowed_xr30_tailscale_ipv4") != ts_ip:
+            fapp["delegated_speedtest_allowed_xr30_tailscale_ipv4"] = ts_ip
+            _write_atomic_0600(gcfg_path, json.dumps(gcfg, ensure_ascii=False, indent=2) + "\n")
+            gcfg_updated = True
+
+    worker_route_updated = False
+    if args.worker_routes_file and os.path.isfile(args.worker_routes_file) and not os.path.islink(args.worker_routes_file):
+        wr_parent = _assert_private_dir(os.path.dirname(args.worker_routes_file))
+        lock_p = os.path.join(wr_parent, ".worker_routes.lock")
+        lfd = os.open(lock_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            wdoc = json.loads(_read_regular_0600_utf8(args.worker_routes_file))
+            routes = wdoc.get("routes")
+            if isinstance(routes, dict) and isinstance(routes.get(cid), dict):
+                if routes[cid].get("allowed_xr30_ip") != ts_ip or routes[cid].get("enabled") is not True:
+                    routes[cid]["allowed_xr30_ip"] = ts_ip
+                    routes[cid]["enabled"] = True
+                    _write_atomic_0600(args.worker_routes_file, json.dumps(wdoc, ensure_ascii=False, indent=2) + "\n")
+                    worker_route_updated = True
+        finally:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+
+    if gcfg_updated:
+        try:
+            _ensure_tenant_ai_and_daemons(args, cid, restart_bot=True, enable_ai=True)
+        except Exception:
+            pass
+
+    return _emit(
+        {
+            "ok": True,
+            "client_id": cid,
+            "tailscale_ip": ts_ip,
+            "guardian_config_updated": gcfg_updated,
+            "worker_route_updated": worker_route_updated,
+        },
+        0,
+    )
+
+
+def _handle_retire_tenant(args) -> int:
+    import fcntl
+    req = _read_stdin_json()
+    if req.get("schema_version") != 1 or req.get("kind") != "xr30_fnos_retire_tenant_v1":
+        return _emit({"ok": False, "reason": "invalid_retire_tenant_kind"}, 2)
+    cid = _assert_safe_cid(req.get("client_id"))
+
+    tenants_root = _assert_private_dir(args.tenants_root)
+    creds_root = _assert_private_dir(args.creds_root)
+    stage4_root = _resolve_stage4_root(tenants_root)
+    run_dir = os.path.join(stage4_root, "run")
+    tenant_home = os.path.join(tenants_root, cid)
+    tenant_creds = os.path.join(creds_root, cid)
+
+    # 1. Stop feishu_ws_bot & collector daemons strictly scoped to this tenant cid
+    bot_script = os.path.join(SCRIPT_DIR, "feishu_ws_bot.py")
+    col_script = os.path.join(SCRIPT_DIR, "collector_and_guard.py")
+    stopped_pids = []
+    bot_pids = _find_matching_pids([bot_script, tenant_creds])
+    if bot_pids:
+        _stop_pids(bot_pids)
+        stopped_pids.extend(bot_pids)
+    for pid in _find_matching_pids([col_script, "--sample-passive-collector"]):
+        try:
+            env_raw = open(f"/proc/{pid}/environ", "rb").read().decode("utf-8", errors="ignore")
+            if f"LIVE_GUARDIAN_HOME={tenant_home}\x00" in env_raw:
+                _stop_pids([pid])
+                stopped_pids.append(pid)
+        except OSError:
+            pass
+    for pfile in (f"feishu_ws_bot_{cid}.pid", f"collector_{cid}.pid"):
+        pp = os.path.join(run_dir, pfile)
+        if os.path.isfile(pp) and not os.path.islink(pp):
+            try:
+                os.unlink(pp)
+            except OSError:
+                pass
+
+    # 2. Remove cid from worker_gateway_routes.json and shared_menu_routes.json (preserving all other tenants)
+    for rpath, lock_name in (
+        (args.worker_routes_file, ".worker_routes.lock"),
+        (args.routes_file, ".shared_menu_routes.lock"),
+    ):
+        if rpath and os.path.isfile(rpath) and not os.path.islink(rpath):
+            rparent = os.path.dirname(os.path.normpath(os.path.abspath(rpath)))
+            lock_p = os.path.join(rparent, lock_name)
+            lfd = os.open(lock_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX)
+                doc = json.loads(open(rpath, "r", encoding="utf-8").read())
+                routes = doc.get("routes")
+                if isinstance(routes, dict) and cid in routes:
+                    del routes[cid]
+                    st_mode = os.stat(rpath).st_mode & 0o777
+                    tmp_r = os.path.join(rparent, f".tmp_retire_{os.getpid()}_{uuid.uuid4().hex[:6]}")
+                    with open(tmp_r, "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+                    os.chmod(tmp_r, st_mode or 0o600)
+                    os.replace(tmp_r, rpath)
+            except Exception:
+                pass
+            finally:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lfd)
+
+    # 2b. Remove cid from deploy_ledger.json and claim_registry.sqlite so recycled Feishu bots & re-flashed routers can be reused
+    if args.deploy_ledger_file and os.path.isfile(args.deploy_ledger_file) and not os.path.islink(args.deploy_ledger_file):
+        lparent = os.path.dirname(os.path.normpath(os.path.abspath(args.deploy_ledger_file)))
+        lock_p = os.path.join(lparent, ".deploy_ledger.lock")
+        lfd = os.open(lock_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            ldoc = json.loads(_read_regular_0600_utf8(args.deploy_ledger_file))
+            changed_l = False
+            tmap = ldoc.get("tenants")
+            if isinstance(tmap, dict) and cid in tmap:
+                del tmap[cid]
+                changed_l = True
+            rmap = ldoc.get("requests")
+            if isinstance(rmap, dict):
+                stale_reqs = [rk for rk, rv in rmap.items() if isinstance(rv, dict) and rv.get("client_id") == cid]
+                for rk in stale_reqs:
+                    del rmap[rk]
+                    changed_l = True
+            if changed_l:
+                _write_atomic_0600(args.deploy_ledger_file, json.dumps(ldoc, ensure_ascii=False, indent=2) + "\n")
+        except Exception:
+            pass
+        finally:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+
+    if args.claim_registry_db and os.path.isfile(args.claim_registry_db) and not os.path.islink(args.claim_registry_db):
+        try:
+            import sqlite3
+            with sqlite3.connect(args.claim_registry_db, timeout=10.0) as cdb:
+                cdb.execute("DELETE FROM group_bindings WHERE client_id = ?", (cid,))
+                cdb.execute("DELETE FROM claim_codes WHERE client_id = ?", (cid,))
+                cdb.commit()
+        except Exception:
+            pass
+
+    # 3. Remove per-tenant workspace, creds copy, and isolated AI home (NEVER touches _pool or xr30-fsx!)
+    ai_home = os.path.join(stage4_root, "ai", "homes", cid)
+    for dpath in (tenant_home, tenant_creds, ai_home):
+        if os.path.isdir(dpath) and not os.path.islink(dpath):
+            shutil.rmtree(dpath, ignore_errors=True)
+
+    return _emit({"ok": True, "client_id": cid, "stopped_pids": stopped_pids}, 0)
 
 
 def main() -> int:
@@ -1054,6 +1297,10 @@ def main() -> int:
             return _handle_ensure_tenant_runtime(args)
         if action == "stage-feishu-pool-cred":
             return _handle_stage_feishu_pool_cred(args)
+        if action == "sync-tenant-xr30-ip":
+            return _handle_sync_tenant_xr30_ip(args)
+        if action == "retire-tenant":
+            return _handle_retire_tenant(args)
         return _emit({"ok": False, "reason": "forced_command_action_forbidden"}, 2)
     except Exception as exc:
         return _emit({"ok": False, "reason": str(exc)[:120]}, 2)

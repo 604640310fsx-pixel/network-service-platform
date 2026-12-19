@@ -57,6 +57,20 @@ start_service() {
 		if command -v ntpd >/dev/null 2>&1; then
 			ntpd -n -q -p 203.107.6.88 -p 162.159.200.1 -p 119.29.29.29 >/dev/null 2>&1 || true
 		fi
+		# First-WAN-boot Tailscale join for routers flashed offline at the warehouse desk
+		if [ -s /etc/nsp-secrets/.ts_join.key ] && command -v tailscale >/dev/null 2>&1; then
+			/etc/init.d/tailscale enable >/dev/null 2>&1 || true
+			/etc/init.d/tailscale start >/dev/null 2>&1 || true
+			TS_CUR="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+			if [ -z "$TS_CUR" ]; then
+				TS_HN="$(cat /etc/nsp-secrets/.ts_hostname 2>/dev/null || echo xr30-vip)"
+				if tailscale up --auth-key="$(cat /etc/nsp-secrets/.ts_join.key)" --hostname="$TS_HN" --accept-routes=false --accept-dns=false >/dev/null 2>&1; then
+					rm -f /etc/nsp-secrets/.ts_join.key /etc/nsp-secrets/.ts_hostname
+				fi
+			else
+				rm -f /etc/nsp-secrets/.ts_join.key /etc/nsp-secrets/.ts_hostname
+			fi
+		fi
 		ATTEMPT=0
 		while [ ! -f "/.nsp-standard-state/active-generation.json" ] && [ "$ATTEMPT" -lt 120 ]; do
 			ATTEMPT=$((ATTEMPT + 1))

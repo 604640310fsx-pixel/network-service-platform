@@ -247,25 +247,33 @@ class TestFleetExpansionOnboarding(unittest.TestCase):
 
             app_id = "cli_test_web_bot_3"
             app_sha = hashlib.sha256(app_id.encode("utf-8")).hexdigest()
+            base_args = [
+                sys.executable,
+                os.path.join(LG_BIN, "fnos_stage4_forced_cmd.py"),
+                "--tenants-root", os.path.join(td, "tenants"),
+                "--creds-root", os.path.join(td, "creds"),
+                "--staging-dir", os.path.join(td, "staging"),
+                "--trust-keys-file", os.path.join(td, "config/trust.json"),
+                "--deploy-ledger-file", os.path.join(td, "config/ledger.json"),
+                "--routes-file", os.path.join(td, "routes/menu.json"),
+                "--dispatcher-script", os.path.join(td, "routes/disp.py"),
+                "--worker-routes-file", os.path.join(td, "routes/worker.json"),
+            ]
+            w_routes_p = os.path.join(td, "routes/worker.json")
+            with open(w_routes_p, "w", encoding="utf-8") as fh:
+                json.dump({"routes": {"xr30-c9": {"allowed_xr30_ip": ""}, "xr30-fsx": {"allowed_xr30_ip": "100.64.0.1"}}}, fh)
+            os.chmod(w_routes_p, 0o600)
+
             pr = sp.run(
-                [
-                    sys.executable,
-                    os.path.join(LG_BIN, "fnos_stage4_forced_cmd.py"),
-                    "--action", "stage-feishu-pool-cred",
-                    "--tenants-root", os.path.join(td, "tenants"),
-                    "--creds-root", os.path.join(td, "creds"),
-                    "--staging-dir", os.path.join(td, "staging"),
-                    "--trust-keys-file", os.path.join(td, "config/trust.json"),
-                    "--deploy-ledger-file", os.path.join(td, "config/ledger.json"),
-                    "--routes-file", os.path.join(td, "routes/menu.json"),
-                    "--dispatcher-script", os.path.join(td, "routes/disp.py"),
-                ],
+                [*base_args, "--action", "stage-feishu-pool-cred"],
                 input=json.dumps({
                     "schema_version": 1,
                     "kind": "xr30_fnos_stage_pool_cred_v1",
                     "app_id": app_id,
                     "app_secret": "sec_super_secret_999",
                     "app_id_sha256": app_sha,
+                    "expected_bot_name": "VIP专线管家三号",
+                    "verified_bot_open_id": "ou_verified_bot_three_001",
                 }),
                 text=True,
                 capture_output=True,
@@ -277,6 +285,65 @@ class TestFleetExpansionOnboarding(unittest.TestCase):
             staged_p = os.path.join(td, "creds", "_pool", f"feishu_app_{app_sha[:16]}.secret.json")
             self.assertTrue(os.path.isfile(staged_p))
             self.assertEqual(os.stat(staged_p).st_mode & 0o777, 0o600)
+
+            # Verify staged 7-key payload passes feishu_ws_bot.parse_and_validate_sample_keychain_payload!
+            import feishu_ws_bot as ws_bot
+            parsed_kc = ws_bot.parse_and_validate_sample_keychain_payload(
+                open(staged_p, "rb").read(),
+                app_sha,
+                "VIP专线管家三号",
+            )
+            self.assertEqual(parsed_kc["verified_bot_open_id"], "ou_verified_bot_three_001")
+
+            # Test dynamic offline->online tailscale_ip sync & tenant retirement preserving _pool and xr30-fsx
+            c9_cfg_dir = os.path.join(td, "tenants", "xr30-c9", "config")
+            os.makedirs(c9_cfg_dir, mode=0o700)
+            os.chmod(os.path.join(td, "tenants", "xr30-c9"), 0o700)
+            os.chmod(c9_cfg_dir, 0o700)
+            c9_gcfg = os.path.join(c9_cfg_dir, "guardian_config.json")
+            with open(c9_gcfg, "w", encoding="utf-8") as fh:
+                json.dump({"feishu_app": {}, "vip_customers": {"xr30-c9": {"group_claim_state": "active_bound"}}}, fh)
+            os.chmod(c9_gcfg, 0o600)
+
+            pr_sync = sp.run(
+                [*base_args, "--action", "sync-tenant-xr30-ip"],
+                input=json.dumps({
+                    "schema_version": 1,
+                    "kind": "xr30_fnos_sync_tenant_xr30_ip_v1",
+                    "client_id": "xr30-c9",
+                    "tailscale_ip": "100.115.89.99",
+                }),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(pr_sync.stdout)["worker_route_updated"])
+            self.assertEqual(json.load(open(w_routes_p))["routes"]["xr30-c9"]["allowed_xr30_ip"], "100.115.89.99")
+            self.assertEqual(
+                json.load(open(c9_gcfg))["feishu_app"]["delegated_speedtest_allowed_xr30_tailscale_ipv4"],
+                "100.115.89.99",
+            )
+
+            pr_ret = sp.run(
+                [*base_args, "--action", "retire-tenant"],
+                input=json.dumps({
+                    "schema_version": 1,
+                    "kind": "xr30_fnos_retire_tenant_v1",
+                    "client_id": "xr30-c9",
+                }),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(pr_ret.stdout)["ok"])
+            self.assertNotIn("xr30-c9", json.load(open(w_routes_p))["routes"])
+            self.assertIn("xr30-fsx", json.load(open(w_routes_p))["routes"])
+            self.assertFalse(os.path.exists(os.path.join(td, "tenants", "xr30-c9")))
+            self.assertTrue(os.path.isfile(staged_p))
+
+            import nsp_ssh_bootstrap as ssh_boot
+            self.assertEqual(ssh_boot.parse_jump_ssh_spec("root@203.0.113.10:22022"), ("root@203.0.113.10", 22022))
+            self.assertEqual(ssh_boot.parse_jump_ssh_spec("root@203.0.113.10"), ("root@203.0.113.10", 22))
 
 
 if __name__ == "__main__":

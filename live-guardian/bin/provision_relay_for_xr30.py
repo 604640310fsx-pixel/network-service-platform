@@ -442,12 +442,15 @@ def main() -> int:
     else:
         fnos_pub = _auto_discover_fnos_outer_pubkey(fnos_cmd, fnos_outer_cfg_p)
 
-    admin_ssh_pub = _resolve_local_ssh_pubkey(args.ssh_identity)
     tmpl_reg_id = (
         (((s2_doc or {}).get("fourEndRemoteTransport") or {}).get("nodes") or {}).get("R1", {}).get("identityFilePath", "")
         if isinstance(s2_doc, dict)
         else ""
     )
+    eff_ssh_identity = os.path.expanduser(args.ssh_identity)
+    if not os.path.isfile(eff_ssh_identity) and tmpl_reg_id and os.path.isfile(os.path.expanduser(tmpl_reg_id)):
+        eff_ssh_identity = os.path.expanduser(tmpl_reg_id)
+    admin_ssh_pub = _resolve_local_ssh_pubkey(eff_ssh_identity)
     if args.auth_register_pubkey_file:
         auth_reg_pub = _resolve_local_ssh_pubkey(args.auth_register_pubkey_file)
     elif tmpl_reg_id:
@@ -467,10 +470,22 @@ def main() -> int:
         "adminSshPubkey": admin_ssh_pub,
     })
 
+    init_ssh_pass = os.environ.get("NSP_BOOTSTRAP_SSH_PASSWORD", "").strip("\r\n")
+    if init_ssh_pass:
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from nsp_ssh_bootstrap import ensure_ssh_pubkey_installed
+        ensure_ssh_pubkey_installed(
+            ssh_target=args.ssh_target.strip(),
+            ssh_port=int(args.ssh_port),
+            ssh_identity=eff_ssh_identity,
+            ssh_password=init_ssh_pass,
+        )
+
     res = subprocess.run(
         [
             "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
-            "-i", args.ssh_identity, "-p", str(args.ssh_port),
+            "-i", eff_ssh_identity, "-p", str(args.ssh_port),
             args.ssh_target.strip(),
             f"python3 -c {shlex.quote(REMOTE_RELAY_BOOTSTRAP_PY)}",
         ],
@@ -597,7 +612,7 @@ def main() -> int:
             registered_fnos = True
 
         if detected_relay_ip and not args.skip_exit_firewall_sync:
-            exits_whitelisted = _sync_relay_ip_to_existing_exits(ft, detected_relay_ip, admin_ssh_identity=args.ssh_identity)
+            exits_whitelisted = _sync_relay_ip_to_existing_exits(ft, detected_relay_ip, admin_ssh_identity=eff_ssh_identity)
 
     print(
         json.dumps(

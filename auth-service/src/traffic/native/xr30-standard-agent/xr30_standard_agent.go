@@ -941,6 +941,31 @@ func computeWorkerKexPoPHex(
 	return workerPubB64, proofHex, nil
 }
 
+func detectLocalTailscaleIPv4() string {
+	iface, err := net.InterfaceByName("tailscale0")
+	if err != nil || iface == nil {
+		return ""
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		ip4 := ip.To4()
+		if ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return ip4.String()
+		}
+	}
+	return ""
+}
+
 func runClaimAndPoP(cfg agentConfig) (map[string]any, error) {
 	if !uuidRe.MatchString(cfg.DeliveryID) {
 		return nil, errors.New("delivery_id_invalid")
@@ -954,7 +979,11 @@ func runClaimAndPoP(cfg agentConfig) (map[string]any, error) {
 		return nil, err
 	}
 	baseURL := strings.TrimRight(cfg.AuthURL, "/")
-	status, rawClaim, err := postJSON(client, baseURL+"/api/router-deliveries/"+cfg.DeliveryID+"/claim", token, map[string]any{})
+	claimReqBody := map[string]any{}
+	if tsIP := detectLocalTailscaleIPv4(); tsIP != "" {
+		claimReqBody["tailscaleIp"] = tsIP
+	}
+	status, rawClaim, err := postJSON(client, baseURL+"/api/router-deliveries/"+cfg.DeliveryID+"/claim", token, claimReqBody)
 	if err != nil || status != 200 {
 		return nil, fmt.Errorf("claim_failed_http_%d", status)
 	}
@@ -4790,11 +4819,15 @@ func resolveWarehouseOrderAssignment(cfg agentConfig) (agentConfig, error) {
 		return cfg, err
 	}
 	baseURL := strings.TrimRight(cfg.AuthURL, "/")
+	resolveBody := map[string]any{"deviceId": strings.TrimSpace(cfg.DeviceID)}
+	if tsIP := detectLocalTailscaleIPv4(); tsIP != "" {
+		resolveBody["tailscaleIp"] = tsIP
+	}
 	st, raw, err := postJSONIdempotentRetry(
 		client,
 		baseURL+"/api/router-deliveries/resolve-assignment",
 		token,
-		map[string]any{"deviceId": strings.TrimSpace(cfg.DeviceID)},
+		resolveBody,
 		2,
 	)
 	if err != nil || st != 200 {

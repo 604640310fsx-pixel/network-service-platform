@@ -705,7 +705,7 @@ export function startRouterRelease(db: DatabaseConnection, lease: RouterLeaseRow
   db.transaction(() => {
     requireState(db,lease.generation,"ready");
     const delivery = lease.account_id === null ? null : readRouterDelivery(db,lease.account_id);
-    if (delivery && !["staged","awaiting_signoff","stopped"].includes(delivery.state.phase)) {
+    if (delivery && !["staged","claimed","awaiting_signoff","active","stopped"].includes(delivery.state.phase)) {
       throw new RouterSlotError("router_delivery_close_first");
     }
     if (unresolvedRouterOperations(db,lease.generation)) throw new RouterSlotError("router_operation_completion_unknown");
@@ -729,7 +729,21 @@ export function finishRouterRelease(db: DatabaseConnection, generation: number,
     db.prepare(`UPDATE router_slot_leases SET account_id=NULL,state='released',updated_at=?,
       binding_plan_json=? WHERE generation=?`)
       .run(now,JSON.stringify({peers:[],relays:[],fixedRoutes}),generation);
-    if (lease.account_id !== null) db.prepare("DELETE FROM traffic_accounts WHERE id=?").run(lease.account_id);
+    if (lease.account_id !== null) {
+      db.prepare(
+        `UPDATE feishu_app_pool
+         SET status = 'available', assigned_account_id = NULL, updated_at = ?
+         WHERE assigned_account_id = ? AND status = 'assigned'`,
+      ).run(now, lease.account_id);
+      db.prepare(
+        `UPDATE xr30_device_inventory
+         SET status = CASE WHEN worker_kex_pop_verified = 0 THEN 'available' ELSE 'retired' END,
+             assigned_account_id = NULL,
+             updated_at = ?
+         WHERE assigned_account_id = ?`,
+      ).run(now, lease.account_id);
+      db.prepare("DELETE FROM traffic_accounts WHERE id=?").run(lease.account_id);
+    }
     db.prepare("DELETE FROM router_slot_claims WHERE generation=?").run(generation);
   }).immediate();
 }

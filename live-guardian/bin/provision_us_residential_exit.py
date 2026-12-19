@@ -751,6 +751,7 @@ def main() -> int:
                 break
 
     jump_ssh = args.jump_ssh.strip()
+    jump_identity_cfg = ""
     mgmt_jump_ips: list[str] = []
     if isinstance(s2_doc, dict):
         j_hosts = ((s2_doc.get("fourEndRemoteTransport") or {}).get("jumpHosts") or {})
@@ -758,6 +759,8 @@ def main() -> int:
             if isinstance(j_info, dict) and j_info.get("sshHost"):
                 if not jump_ssh:
                     jump_ssh = f"{j_info.get('sshUser', 'root')}@{j_info['sshHost']}:{j_info.get('sshPort', 22)}"
+                if not jump_identity_cfg and j_info.get("identityFilePath"):
+                    jump_identity_cfg = str(j_info["identityFilePath"]).strip()
                 try:
                     mgmt_jump_ips.append(str(ipaddress.IPv4Address(str(j_info["sshHost"]).strip())))
                 except Exception:
@@ -819,12 +822,23 @@ def main() -> int:
     else:
         fnos_pub = _auto_discover_fnos_outer_pubkey(fnos_cmd, fnos_outer_cfg_p)
 
-    admin_ssh_pub = _resolve_local_ssh_pubkey(args.ssh_identity)
     tmpl_reg_id = (
         (((s2_doc or {}).get("fourEndRemoteTransport") or {}).get("nodes") or {}).get("E1", {}).get("identityFilePath", "")
         if isinstance(s2_doc, dict)
         else ""
     )
+    eff_ssh_identity = os.path.expanduser(args.ssh_identity)
+    if not os.path.isfile(eff_ssh_identity):
+        for cand_id in (jump_identity_cfg, tmpl_reg_id):
+            if cand_id and os.path.isfile(os.path.expanduser(cand_id)):
+                eff_ssh_identity = os.path.expanduser(cand_id)
+                break
+    eff_jump_identity = (
+        os.path.expanduser(jump_identity_cfg)
+        if jump_identity_cfg and os.path.isfile(os.path.expanduser(jump_identity_cfg))
+        else eff_ssh_identity
+    )
+    admin_ssh_pub = _resolve_local_ssh_pubkey(eff_ssh_identity)
     if args.auth_register_pubkey_file:
         auth_reg_pub = _resolve_local_ssh_pubkey(args.auth_register_pubkey_file)
     elif tmpl_reg_id:
@@ -872,16 +886,35 @@ def main() -> int:
         }
     )
 
+    init_ssh_pass = os.environ.get("NSP_BOOTSTRAP_SSH_PASSWORD", "").strip("\r\n")
+    if init_ssh_pass:
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from nsp_ssh_bootstrap import ensure_ssh_pubkey_installed
+        ensure_ssh_pubkey_installed(
+            ssh_target=args.ssh_target.strip(),
+            ssh_port=int(args.ssh_port),
+            ssh_identity=eff_ssh_identity,
+            ssh_password=init_ssh_pass,
+            jump_ssh=jump_ssh,
+            jump_identity=eff_jump_identity,
+        )
+
     ssh_cmd = [
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=15",
-        "-i", args.ssh_identity,
+        "-i", eff_ssh_identity,
         "-p", str(args.ssh_port),
     ]
     if jump_ssh:
-        ssh_cmd.extend(["-J", jump_ssh])
+        j_host_only, j_port_only = (jump_ssh.rsplit(":", 1)[0], jump_ssh.rsplit(":", 1)[1]) if ":" in jump_ssh.split("@")[-1] else (jump_ssh, "22")
+        j_proxy = (
+            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "
+            f"-i {shlex.quote(eff_jump_identity)} -p {int(j_port_only)} -W %h:%p {shlex.quote(j_host_only)}"
+        )
+        ssh_cmd.extend(["-o", f"ProxyCommand={j_proxy}"])
     ssh_cmd.extend([args.ssh_target.strip(), f"python3 -c {shlex.quote(REMOTE_BOOTSTRAP_PY)}"])
 
     res = subprocess.run(ssh_cmd, input=payload, capture_output=True, text=True, timeout=360)
@@ -1168,7 +1201,7 @@ def main() -> int:
             "os.replace(t, p); os.chmod(p, 0o600)"
         )
         subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-i", args.ssh_identity, "-p", str(j_port), j_host, f"python3 -c {shlex.quote(j_py)}"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-i", eff_jump_identity, "-p", str(j_port), j_host, f"python3 -c {shlex.quote(j_py)}"],
             input=json.dumps({"alias": exit_alias, "ip": parsed["egressIp"], "port": args.ssh_port}),
             text=True,
             check=True,

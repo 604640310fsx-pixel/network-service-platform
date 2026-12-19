@@ -156,7 +156,7 @@ export function commitRouterMeter(db: DatabaseConnection, accountId: number, sam
   const expectedState = reason === "poll" ? "ready" : "releasing";
   if (!delivery?.activatedAt || !lease || lease.state !== expectedState ||
       lease.generation !== sample.generation || delivery.generation !== sample.generation ||
-      (reason === "retirement" && delivery.phase !== "stopped") ||
+      (reason === "retirement" && !["active","stopped"].includes(delivery.phase)) ||
       (reason === "poll" && !["active","stopped"].includes(delivery.phase))) fail();
   const previous = checkpoint(db,accountId);
   if (!previous) fail("router_retirement_meter_source_unproven");
@@ -182,7 +182,7 @@ export function commitRouterMeter(db: DatabaseConnection, accountId: number, sam
   const before = Date.parse(previous.sampledAt);
   const observed = Date.parse(sample.sampledAt);
   const end = current.cycle_days === 0 || current.cycle_reset_at === null ? Infinity : Date.parse(current.cycle_reset_at);
-  if (!(start <= before && before <= observed && observed < end)) fail("router_managed_meter_period_unproven");
+  if (!(start <= before && before <= observed && (reason === "retirement" || observed < end))) fail("router_managed_meter_period_unproven");
   const dtMs = observed - before;
   let delta = 0;
   let sawLiveSpeed = false;

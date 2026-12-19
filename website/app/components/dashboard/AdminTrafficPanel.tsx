@@ -9371,7 +9371,7 @@ export function AdminTrafficPanel({
                                         setConfirmDeleteAcctId(null);
                                       } else {
                                         setConfirmDeleteAcctId(acct.id);
-                                        setDeleteAcctAlsoRemote(false);
+                                        setDeleteAcctAlsoRemote(Boolean(acct.routerDelivery));
                                       }
                                     }}
                                   >

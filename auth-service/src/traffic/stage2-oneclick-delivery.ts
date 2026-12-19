@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import {
   createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   randomBytes,
@@ -23,7 +24,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { DatabaseConnection } from "../db.js";
 import { assignRouterDevice } from "./router-onboarding.js";
@@ -159,6 +160,8 @@ export interface Stage2RemoteFnosSshConfig {
   readonly fiveEndStatusCommand?: string;
   readonly pushOuterConfigCommand?: string;
   readonly stageFeishuPoolCredCommand?: string;
+  readonly syncTenantXr30IpCommand?: string;
+  readonly retireTenantCommand?: string;
   readonly timeoutMs?: number;
   readonly testExecutor?: Stage2RemoteSshExecutor;
 }
@@ -630,15 +633,316 @@ export function registerXr30DeviceInventory(
     throw new TrafficControlDomainError(400, "invalid_xr30_inventory_device");
   }
   try {
-    db.prepare(
-      `INSERT INTO xr30_device_inventory
-         (device_id, label, device_commitment, device_worker_kex_public_key, tailscale_ip, status, assigned_account_id, worker_kex_pop_verified, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'available', NULL, 0, ?, ?)`,
-    ).run(deviceId, label, deviceCommitment, deviceWorkerKexPublicKey, tailscaleIp, nowIso, nowIso);
-  } catch {
+    const existing = db
+      .prepare("SELECT status, assigned_account_id FROM xr30_device_inventory WHERE device_id = ? LIMIT 1")
+      .all(deviceId)[0] as { readonly status: string; readonly assigned_account_id: number | null } | undefined;
+    if (existing) {
+      if (existing.status === "assigned" || existing.assigned_account_id !== null) {
+        throw new TrafficControlDomainError(409, "xr30_inventory_device_conflict");
+      }
+      db.prepare(
+        `UPDATE xr30_device_inventory
+         SET label = ?, device_commitment = ?, device_worker_kex_public_key = ?, tailscale_ip = ?,
+             status = 'available', assigned_account_id = NULL, worker_kex_pop_verified = 0, updated_at = ?
+         WHERE device_id = ? AND status != 'assigned' AND assigned_account_id IS NULL`,
+      ).run(label, deviceCommitment, deviceWorkerKexPublicKey, tailscaleIp, nowIso, deviceId);
+    } else {
+      db.prepare(
+        `INSERT INTO xr30_device_inventory
+           (device_id, label, device_commitment, device_worker_kex_public_key, tailscale_ip, status, assigned_account_id, worker_kex_pop_verified, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'available', NULL, 0, ?, ?)`,
+      ).run(deviceId, label, deviceCommitment, deviceWorkerKexPublicKey, tailscaleIp, nowIso, nowIso);
+    }
+  } catch (err) {
+    if (err instanceof TrafficControlDomainError) throw err;
     throw new TrafficControlDomainError(409, "xr30_inventory_device_conflict");
   }
   return listXr30DeviceInventory(db).find((d) => d.deviceId === deviceId)!;
+}
+
+const WAREHOUSE_ENROLL_TOKEN_DOMAIN = "nsp-xr30-warehouse-enroll-v1";
+
+export function mintWarehouseXr30EnrollToken(
+  secretMaterial: Buffer | string,
+  input: { readonly adminId: number; readonly now: Date; readonly ttlSec?: number },
+): { readonly enrollToken: string; readonly expiresAt: string } {
+  const ttlSec = Math.max(300, Math.min(input.ttlSec ?? 24 * 3600, 7 * 24 * 3600));
+  const iat = Math.floor(input.now.getTime() / 1000);
+  const exp = iat + ttlSec;
+  const payloadObj = {
+    v: 1,
+    d: WAREHOUSE_ENROLL_TOKEN_DOMAIN,
+    aid: input.adminId,
+    iat,
+    exp,
+    jti: randomBytes(8).toString("hex"),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
+  const sigB64 = createHmac("sha256", secretMaterial).update(`${WAREHOUSE_ENROLL_TOKEN_DOMAIN}.${payloadB64}`).digest("base64url");
+  return {
+    enrollToken: `nspxr30e1.${payloadB64}.${sigB64}`,
+    expiresAt: new Date(exp * 1000).toISOString(),
+  };
+}
+
+export function verifyWarehouseXr30EnrollToken(
+  secretMaterial: Buffer | string,
+  rawToken: string,
+  now: Date,
+): { readonly ok: true; readonly adminId: number } | { readonly ok: false } {
+  const parts = rawToken.trim().split(".");
+  if (parts.length !== 3 || parts[0] !== "nspxr30e1" || !parts[1] || !parts[2]) {
+    return { ok: false };
+  }
+  const expectedSig = createHmac("sha256", secretMaterial).update(`${WAREHOUSE_ENROLL_TOKEN_DOMAIN}.${parts[1]}`).digest();
+  let gotSig: Buffer;
+  try {
+    gotSig = Buffer.from(parts[2], "base64url");
+  } catch {
+    return { ok: false };
+  }
+  if (gotSig.length !== expectedSig.length || !timingSafeEqual(gotSig, expectedSig)) {
+    return { ok: false };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    const nowSec = Math.floor(now.getTime() / 1000);
+    if (
+      parsed.v !== 1 ||
+      parsed.d !== WAREHOUSE_ENROLL_TOKEN_DOMAIN ||
+      typeof parsed.aid !== "number" ||
+      !Number.isSafeInteger(parsed.aid) ||
+      parsed.aid < 1 ||
+      typeof parsed.exp !== "number" ||
+      !(nowSec < parsed.exp)
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, adminId: parsed.aid };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function isValidTailscaleCgnatIpv4(ipRaw: string, allowLoopback = false): boolean {
+  const ip = ipRaw.trim();
+  if (!IPV4_STRICT_RE.test(ip)) return false;
+  if (allowLoopback && ip === "127.0.0.1") return true;
+  const octets = ip.split(".").map((n) => Number.parseInt(n, 10));
+  return octets.length === 4 && octets[0] === 100 && octets[1]! >= 64 && octets[1]! <= 127;
+}
+
+function deriveRemoteFnosSubcommand(receiveCmd: string, explicitCmd: string | undefined, suffix: string): string {
+  if (explicitCmd && explicitCmd.trim()) return explicitCmd.trim();
+  if (receiveCmd.endsWith("receive-deploy-unit")) {
+    return `${receiveCmd.slice(0, -"receive-deploy-unit".length)}${suffix}`;
+  }
+  return "";
+}
+
+export async function syncStage2TenantXr30TailscaleIpOnFnos(
+  runtime: Stage2LocalDeployRuntimeConfig | null | undefined,
+  clientId: string,
+  tailscaleIp: string,
+): Promise<boolean> {
+  if (!runtime || !SAFE_CID_RE.test(clientId)) return false;
+  const liveRuntime = resolveLiveStage2DeliveryRuntime(runtime);
+  if (!isValidTailscaleCgnatIpv4(tailscaleIp, liveRuntime.allowOfflineLoopbackTest === true)) return false;
+
+  const stdinPayload = JSON.stringify({
+    schema_version: 1,
+    kind: "xr30_fnos_sync_tenant_xr30_ip_v1",
+    client_id: clientId,
+    tailscale_ip: tailscaleIp.trim(),
+  });
+
+  if (liveRuntime.remoteFnosSsh) {
+    const r = liveRuntime.remoteFnosSsh;
+    const cmd = deriveRemoteFnosSubcommand(r.receiveDeployUnitCommand, r.syncTenantXr30IpCommand, "sync-tenant-xr30-ip");
+    if (!cmd || !isSafeForcedCommandLiteral(cmd)) return false;
+    try {
+      const sshRes = await runHardenedPinnedSshForcedCommand({
+        sshBin: r.sshBin,
+        sshUser: r.sshUser,
+        sshHost: r.sshHost,
+        sshPort: r.sshPort,
+        identityFilePath: r.identityFilePath,
+        knownHostsFilePath: r.knownHostsFilePath,
+        forcedCommandLiteral: cmd,
+        stdinJson: stdinPayload,
+        timeoutMs: r.timeoutMs ?? 15_000,
+        testExecutor: r.testExecutor,
+      });
+      return sshRes.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // Local fnOS workspace sync (guardian_config.json + workerRoutesFile)
+  try {
+    let changed = false;
+    if (liveRuntime.tenantsRoot) {
+      const gcfgPath = join(liveRuntime.tenantsRoot, clientId, "config", "guardian_config.json");
+      if (existsSync(gcfgPath)) {
+        const gcfg = JSON.parse(readFileSync(gcfgPath, "utf8")) as Record<string, unknown>;
+        const fapp =
+          typeof gcfg.feishu_app === "object" && gcfg.feishu_app !== null && !Array.isArray(gcfg.feishu_app)
+            ? (gcfg.feishu_app as Record<string, unknown>)
+            : {};
+        if (fapp.delegated_speedtest_allowed_xr30_tailscale_ipv4 !== tailscaleIp.trim()) {
+          fapp.delegated_speedtest_allowed_xr30_tailscale_ipv4 = tailscaleIp.trim();
+          gcfg.feishu_app = fapp;
+          const tmp = `${gcfgPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+          const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+          try {
+            writeSync(fd, Buffer.from(`${JSON.stringify(gcfg, null, 2)}\n`, "utf8"));
+          } finally {
+            closeSync(fd);
+          }
+          renameSync(tmp, gcfgPath);
+          chmodSync(gcfgPath, 0o600);
+          changed = true;
+        }
+      }
+    }
+    if (liveRuntime.workerRoutesFile && existsSync(liveRuntime.workerRoutesFile)) {
+      const wdoc = JSON.parse(readFileSync(liveRuntime.workerRoutesFile, "utf8")) as Record<string, unknown>;
+      const routes =
+        typeof wdoc.routes === "object" && wdoc.routes !== null && !Array.isArray(wdoc.routes)
+          ? (wdoc.routes as Record<string, Record<string, unknown>>)
+          : null;
+      if (routes && routes[clientId] && typeof routes[clientId] === "object") {
+        if (routes[clientId]!.allowed_xr30_ip !== tailscaleIp.trim() || routes[clientId]!.enabled !== true) {
+          routes[clientId]!.allowed_xr30_ip = tailscaleIp.trim();
+          routes[clientId]!.enabled = true;
+          const tmp = `${liveRuntime.workerRoutesFile}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+          const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+          try {
+            writeSync(fd, Buffer.from(`${JSON.stringify(wdoc, null, 2)}\n`, "utf8"));
+          } finally {
+            closeSync(fd);
+          }
+          renameSync(tmp, liveRuntime.workerRoutesFile);
+          chmodSync(liveRuntime.workerRoutesFile, 0o600);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateAuthenticatedXr30DeviceTailscaleIp(
+  db: DatabaseConnection,
+  runtime: Stage2LocalDeployRuntimeConfig | null | undefined,
+  deviceId: string,
+  reportedTailscaleIp: string | null | undefined,
+  nowIso: string,
+): Promise<boolean> {
+  if (typeof reportedTailscaleIp !== "string" || !reportedTailscaleIp.trim()) return false;
+  const tsIp = reportedTailscaleIp.trim();
+  const allowLoopback = runtime?.allowOfflineLoopbackTest === true;
+  if (!isValidTailscaleCgnatIpv4(tsIp, allowLoopback)) return false;
+
+  const row = db
+    .prepare("SELECT device_id, tailscale_ip, assigned_account_id FROM xr30_device_inventory WHERE device_id = ? LIMIT 1")
+    .all(deviceId.trim())[0] as
+    | { readonly device_id: string; readonly tailscale_ip: string | null; readonly assigned_account_id: number | null }
+    | undefined;
+  if (!row) return false;
+  const dbChanged = row.tailscale_ip !== tsIp;
+  if (dbChanged) {
+    db.prepare("UPDATE xr30_device_inventory SET tailscale_ip = ?, updated_at = ? WHERE device_id = ?").run(tsIp, nowIso, row.device_id);
+  }
+  if (row.assigned_account_id !== null) {
+    const s2 = db
+      .prepare("SELECT client_id FROM stage2_oneclick_deliveries WHERE account_id = ? LIMIT 1")
+      .all(row.assigned_account_id)[0] as { readonly client_id: string } | undefined;
+    if (s2?.client_id) {
+      await syncStage2TenantXr30TailscaleIpOnFnos(runtime, s2.client_id, tsIp);
+    }
+  }
+  return dbChanged;
+}
+
+export async function retireStage2TenantOnFnos(
+  runtime: Stage2LocalDeployRuntimeConfig | null | undefined,
+  clientId: string | null | undefined,
+): Promise<boolean> {
+  if (!runtime || typeof clientId !== "string" || !SAFE_CID_RE.test(clientId.trim()) || clientId.trim() === "xr30-fsx") {
+    return false;
+  }
+  const cid = clientId.trim();
+  const liveRuntime = resolveLiveStage2DeliveryRuntime(runtime);
+  const stdinPayload = JSON.stringify({
+    schema_version: 1,
+    kind: "xr30_fnos_retire_tenant_v1",
+    client_id: cid,
+  });
+
+  if (liveRuntime.remoteFnosSsh) {
+    const r = liveRuntime.remoteFnosSsh;
+    const cmd = deriveRemoteFnosSubcommand(r.receiveDeployUnitCommand, r.retireTenantCommand, "retire-tenant");
+    if (!cmd || !isSafeForcedCommandLiteral(cmd)) return false;
+    try {
+      const sshRes = await runHardenedPinnedSshForcedCommand({
+        sshBin: r.sshBin,
+        sshUser: r.sshUser,
+        sshHost: r.sshHost,
+        sshPort: r.sshPort,
+        identityFilePath: r.identityFilePath,
+        knownHostsFilePath: r.knownHostsFilePath,
+        forcedCommandLiteral: cmd,
+        stdinJson: stdinPayload,
+        timeoutMs: r.timeoutMs ?? 20_000,
+        testExecutor: r.testExecutor,
+      });
+      return sshRes.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // Local fnOS cleanup via fnos_stage4_forced_cmd.py if available next to onboardScriptPath
+  try {
+    const forcedCmdPath = join(dirname(liveRuntime.onboardScriptPath), "fnos_stage4_forced_cmd.py");
+    if (existsSync(forcedCmdPath)) {
+      const child = execFileAsync(
+        liveRuntime.pythonBin,
+        [
+          "-I",
+          "-B",
+          forcedCmdPath,
+          "--action",
+          "retire-tenant",
+          "--tenants-root",
+          liveRuntime.tenantsRoot,
+          "--creds-root",
+          liveRuntime.credsRoot,
+          "--staging-dir",
+          liveRuntime.stagingDir,
+          "--trust-keys-file",
+          liveRuntime.trustKeysFile,
+          "--deploy-ledger-file",
+          liveRuntime.deployLedgerFile,
+          "--routes-file",
+          liveRuntime.routesFile,
+          "--dispatcher-script",
+          liveRuntime.dispatcherScriptPath,
+          ...(liveRuntime.workerRoutesFile ? ["--worker-routes-file", liveRuntime.workerRoutesFile] : []),
+          ...(liveRuntime.claimRegistryDbPath ? ["--claim-registry-db", liveRuntime.claimRegistryDbPath] : []),
+        ],
+        { timeout: 15_000, maxBuffer: 256 * 1024 },
+      );
+      child.child.stdin?.end(stdinPayload, "utf8");
+      await child;
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 /**
@@ -771,15 +1075,85 @@ export function registerFeishuAppPool(
     throw new TrafficControlDomainError(400, "invalid_feishu_app_pool_entry");
   }
   try {
-    db.prepare(
-      `INSERT INTO feishu_app_pool
-         (app_id_sha256, bot_name, enterprise_tenant_key, admin_open_ids_json, cred_ref, status, assigned_account_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'available', NULL, ?, ?)`,
-    ).run(appIdSha256, botName, enterpriseTenantKey, JSON.stringify(adminOpenIds), credRef, nowIso, nowIso);
-  } catch {
+    const existing = db
+      .prepare("SELECT status, assigned_account_id FROM feishu_app_pool WHERE app_id_sha256 = ? LIMIT 1")
+      .all(appIdSha256)[0] as { readonly status: string; readonly assigned_account_id: number | null } | undefined;
+    if (existing) {
+      if (existing.status === "assigned" || existing.assigned_account_id !== null) {
+        throw new TrafficControlDomainError(409, "feishu_app_pool_conflict");
+      }
+      db.prepare(
+        `UPDATE feishu_app_pool
+         SET bot_name = ?, enterprise_tenant_key = ?, admin_open_ids_json = ?, cred_ref = ?,
+             status = 'available', assigned_account_id = NULL, updated_at = ?
+         WHERE app_id_sha256 = ? AND status != 'assigned' AND assigned_account_id IS NULL`,
+      ).run(botName, enterpriseTenantKey, JSON.stringify(adminOpenIds), credRef, nowIso, appIdSha256);
+    } else {
+      db.prepare(
+        `INSERT INTO feishu_app_pool
+           (app_id_sha256, bot_name, enterprise_tenant_key, admin_open_ids_json, cred_ref, status, assigned_account_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'available', NULL, ?, ?)`,
+      ).run(appIdSha256, botName, enterpriseTenantKey, JSON.stringify(adminOpenIds), credRef, nowIso, nowIso);
+    }
+  } catch (err) {
+    if (err instanceof TrafficControlDomainError) throw err;
     throw new TrafficControlDomainError(409, "feishu_app_pool_conflict");
   }
   return listFeishuAppPool(db).find((a) => a.appIdSha256 === appIdSha256)!;
+}
+
+async function verifyFeishuBotSelfIdentityOpenApi(input: {
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly feishuApiBaseUrl?: string;
+}): Promise<{ readonly verifiedBotOpenId: string; readonly verifiedBotName: string }> {
+  const baseUrl = (input.feishuApiBaseUrl ?? "https://open.feishu.cn").replace(/\/+$/, "");
+  let tokDoc: Record<string, unknown>;
+  try {
+    const tokResp = await fetch(`${baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ app_id: input.appId, app_secret: input.appSecret }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    tokDoc = (await tokResp.json()) as Record<string, unknown>;
+  } catch {
+    throw new TrafficControlDomainError(502, "feishu_openapi_unreachable");
+  }
+  const tenantToken = typeof tokDoc.tenant_access_token === "string" ? tokDoc.tenant_access_token.trim() : "";
+  if (tokDoc.code !== 0 || !tenantToken) {
+    throw new TrafficControlDomainError(400, "feishu_app_secret_auth_failed");
+  }
+  let infoDoc: Record<string, unknown>;
+  try {
+    const infoResp = await fetch(`${baseUrl}/open-apis/bot/v3/info/`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tenantToken}` },
+      signal: AbortSignal.timeout(12_000),
+    });
+    infoDoc = (await infoResp.json()) as Record<string, unknown>;
+  } catch {
+    throw new TrafficControlDomainError(502, "feishu_openapi_unreachable");
+  }
+  const botObj =
+    (typeof infoDoc.bot === "object" && infoDoc.bot !== null
+      ? (infoDoc.bot as Record<string, unknown>)
+      : typeof infoDoc.data === "object" &&
+          infoDoc.data !== null &&
+          typeof (infoDoc.data as Record<string, unknown>).bot === "object"
+        ? ((infoDoc.data as Record<string, unknown>).bot as Record<string, unknown>)
+        : null) ?? {};
+  const openId = typeof botObj.open_id === "string" ? botObj.open_id.trim() : "";
+  const appName =
+    typeof botObj.app_name === "string" && botObj.app_name.trim()
+      ? botObj.app_name.trim()
+      : typeof botObj.name === "string" && botObj.name.trim()
+        ? botObj.name.trim()
+        : "";
+  if (infoDoc.code !== 0 || !OPEN_ID_RE.test(openId) || !appName) {
+    throw new TrafficControlDomainError(400, "feishu_bot_capability_not_enabled");
+  }
+  return { verifiedBotOpenId: openId, verifiedBotName: appName };
 }
 
 export async function stageFeishuAppPoolCredentialToFnos(
@@ -787,30 +1161,59 @@ export async function stageFeishuAppPoolCredentialToFnos(
   input: {
     readonly appId: string;
     readonly appSecret: string;
+    readonly botName?: string;
+    readonly verifiedBotOpenId?: string;
+    readonly feishuApiBaseUrl?: string;
   },
 ): Promise<{
   readonly appIdSha256: string;
   readonly credRef: string;
   readonly stagedOnFnos: boolean;
+  readonly verifiedBotName: string;
+  readonly verifiedBotOpenId: string;
 }> {
   const appId = input.appId.trim();
   const appSecret = input.appSecret.trim();
+  const requestedBotName = (input.botName ?? "").trim();
   if (!/^cli_[a-zA-Z0-9_-]{6,64}$/.test(appId) || appSecret.length < 8 || appSecret.length > 256 || /\s/.test(appSecret)) {
     throw new TrafficControlDomainError(400, "invalid_feishu_app_credentials");
   }
   const appIdSha256 = sha256Hex(appId);
   const credRef = `feishu_app_${appIdSha256.slice(0, 16)}.secret.json`;
-  if (!runtime) {
-    return { appIdSha256, credRef, stagedOnFnos: false };
+
+  let verifiedBotOpenId = (input.verifiedBotOpenId ?? "").trim();
+  let verifiedBotName = requestedBotName;
+
+  const liveRuntime = runtime ? resolveLiveStage2DeliveryRuntime(runtime) : null;
+  const isOfflineSynthetic =
+    !liveRuntime || liveRuntime.allowOfflineLoopbackTest === true || liveRuntime.syntheticLoopbackFeishu === true;
+
+  if (!OPEN_ID_RE.test(verifiedBotOpenId) || !verifiedBotName) {
+    if (input.feishuApiBaseUrl || (!isOfflineSynthetic && !liveRuntime?.remoteFnosSsh)) {
+      const verified = await verifyFeishuBotSelfIdentityOpenApi({
+        appId,
+        appSecret,
+        ...(input.feishuApiBaseUrl ? { feishuApiBaseUrl: input.feishuApiBaseUrl } : {}),
+      });
+      verifiedBotOpenId = verified.verifiedBotOpenId;
+      verifiedBotName = verified.verifiedBotName;
+    } else if (isOfflineSynthetic) {
+      verifiedBotOpenId = OPEN_ID_RE.test(verifiedBotOpenId) ? verifiedBotOpenId : `ou_offline_${appIdSha256.slice(0, 16)}`;
+      verifiedBotName = verifiedBotName || `FeishuBot-${appIdSha256.slice(0, 6)}`;
+    }
   }
-  const liveRuntime = resolveLiveStage2DeliveryRuntime(runtime);
+
+  if (!liveRuntime) {
+    return { appIdSha256, credRef, stagedOnFnos: false, verifiedBotName, verifiedBotOpenId };
+  }
+
   if (liveRuntime.remoteFnosSsh) {
     const r = liveRuntime.remoteFnosSsh;
-    const derivedStageCmd = r.stageFeishuPoolCredCommand
-      ? r.stageFeishuPoolCredCommand
-      : r.receiveDeployUnitCommand.endsWith("receive-deploy-unit")
-        ? `${r.receiveDeployUnitCommand.slice(0, -"receive-deploy-unit".length)}stage-feishu-pool-cred`
-        : "";
+    const derivedStageCmd = deriveRemoteFnosSubcommand(
+      r.receiveDeployUnitCommand,
+      r.stageFeishuPoolCredCommand,
+      "stage-feishu-pool-cred",
+    );
     if (!derivedStageCmd || !isSafeForcedCommandLiteral(derivedStageCmd)) {
       throw new TrafficControlDomainError(409, "fnos_stage_pool_cred_command_unconfigured");
     }
@@ -828,6 +1231,8 @@ export async function stageFeishuAppPoolCredentialToFnos(
         app_id: appId,
         app_secret: appSecret,
         app_id_sha256: appIdSha256,
+        ...(verifiedBotName ? { expected_bot_name: verifiedBotName } : {}),
+        ...(OPEN_ID_RE.test(verifiedBotOpenId) ? { verified_bot_open_id: verifiedBotOpenId } : {}),
       }),
       timeoutMs: r.timeoutMs ?? 20_000,
       testExecutor: r.testExecutor,
@@ -840,16 +1245,41 @@ export async function stageFeishuAppPoolCredentialToFnos(
       doc = null;
     }
     if (sshRes.exitCode !== 0 || doc?.ok !== true || doc.app_id_sha256 !== appIdSha256) {
+      const reason = typeof doc?.reason === "string" ? doc.reason : "";
+      if (reason === "feishu_app_secret_auth_failed" || reason === "feishu_bot_capability_not_enabled") {
+        throw new TrafficControlDomainError(400, reason);
+      }
       throw new TrafficControlDomainError(502, "fnos_stage_feishu_cred_failed");
     }
-    return { appIdSha256, credRef, stagedOnFnos: true };
+    const returnedName = typeof doc.expected_bot_name === "string" && doc.expected_bot_name.trim() ? doc.expected_bot_name.trim() : verifiedBotName;
+    const returnedOid = typeof doc.verified_bot_open_id === "string" && OPEN_ID_RE.test(doc.verified_bot_open_id) ? doc.verified_bot_open_id : verifiedBotOpenId;
+    return {
+      appIdSha256,
+      credRef,
+      stagedOnFnos: true,
+      verifiedBotName: returnedName,
+      verifiedBotOpenId: returnedOid,
+    };
   }
 
   if (liveRuntime.credsRoot) {
     const poolDir = join(liveRuntime.credsRoot, "_pool");
     mkdirSync(poolDir, { recursive: true, mode: 0o700 });
     chmodSync(poolDir, 0o700);
-    const secretRaw = `${JSON.stringify({ app_id: appId, app_secret: appSecret, app_id_sha256: appIdSha256 }, null, 2)}\n`;
+    // Exact 7-key SAMPLE_KEYCHAIN_REQUIRED_KEYS schema enforced by feishu_ws_bot.py & stage4_bot2_alert_relay.py
+    const secretRaw = `${JSON.stringify(
+      {
+        schema_version: 1,
+        kind: "xr30_feishu_sample_creds_v1",
+        app_id_sha256: appIdSha256,
+        expected_bot_name: verifiedBotName,
+        verified_bot_open_id: verifiedBotOpenId,
+        app_id: appId,
+        app_secret: appSecret,
+      },
+      null,
+      2,
+    )}\n`;
     for (const targetDir of [poolDir, liveRuntime.credsRoot]) {
       const targetPath = join(targetDir, credRef);
       const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
@@ -869,9 +1299,9 @@ export async function stageFeishuAppPoolCredentialToFnos(
         throw err;
       }
     }
-    return { appIdSha256, credRef, stagedOnFnos: true };
+    return { appIdSha256, credRef, stagedOnFnos: true, verifiedBotName, verifiedBotOpenId };
   }
-  return { appIdSha256, credRef, stagedOnFnos: false };
+  return { appIdSha256, credRef, stagedOnFnos: false, verifiedBotName, verifiedBotOpenId };
 }
 
 export function lookupStage2RequestIdempotency(
@@ -2440,6 +2870,14 @@ export function loadTrustedStage2DeliveryConfig(
       typeof r.stageFeishuPoolCredCommand === "string" && r.stageFeishuPoolCredCommand.trim()
         ? r.stageFeishuPoolCredCommand.trim()
         : undefined;
+    const syncTenantXr30IpCommand =
+      typeof r.syncTenantXr30IpCommand === "string" && r.syncTenantXr30IpCommand.trim()
+        ? r.syncTenantXr30IpCommand.trim()
+        : undefined;
+    const retireTenantCommand =
+      typeof r.retireTenantCommand === "string" && r.retireTenantCommand.trim()
+        ? r.retireTenantCommand.trim()
+        : undefined;
     if (
       sshBin !== "/usr/bin/ssh" ||
       !SAFE_SSH_USER_RE.test(sshUser) ||
@@ -2451,7 +2889,9 @@ export function loadTrustedStage2DeliveryConfig(
       (retryClaimSyncCommand !== undefined && !isSafeForcedCommandLiteral(retryClaimSyncCommand)) ||
       (fiveEndStatusCommand !== undefined && !isSafeForcedCommandLiteral(fiveEndStatusCommand)) ||
       (pushOuterConfigCommand !== undefined && !isSafeForcedCommandLiteral(pushOuterConfigCommand)) ||
-      (stageFeishuPoolCredCommand !== undefined && !isSafeForcedCommandLiteral(stageFeishuPoolCredCommand))
+      (stageFeishuPoolCredCommand !== undefined && !isSafeForcedCommandLiteral(stageFeishuPoolCredCommand)) ||
+      (syncTenantXr30IpCommand !== undefined && !isSafeForcedCommandLiteral(syncTenantXr30IpCommand)) ||
+      (retireTenantCommand !== undefined && !isSafeForcedCommandLiteral(retireTenantCommand))
     ) {
       throw new Error("stage2_oneclick_delivery.remoteFnosSsh parameters invalid");
     }
@@ -2472,6 +2912,8 @@ export function loadTrustedStage2DeliveryConfig(
       ...(fiveEndStatusCommand ? { fiveEndStatusCommand } : {}),
       ...(pushOuterConfigCommand ? { pushOuterConfigCommand } : {}),
       ...(stageFeishuPoolCredCommand ? { stageFeishuPoolCredCommand } : {}),
+      ...(syncTenantXr30IpCommand ? { syncTenantXr30IpCommand } : {}),
+      ...(retireTenantCommand ? { retireTenantCommand } : {}),
       ...(typeof r.timeoutMs === "number" && Number.isSafeInteger(r.timeoutMs) && r.timeoutMs > 0
         ? { timeoutMs: r.timeoutMs }
         : {}),

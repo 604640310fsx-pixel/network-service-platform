@@ -2607,7 +2607,7 @@ export async function retryStage2OrderPostClaimSync(
 export async function registerFeishuBotOneClick(
   csrfToken: string,
   input: {
-    readonly botName: string;
+    readonly botName?: string;
     readonly appId: string;
     readonly appSecret: string;
     readonly adminOpenIds?: readonly string[];
@@ -2616,6 +2616,7 @@ export async function registerFeishuBotOneClick(
 ): Promise<{
   readonly feishuApp: AdminFeishuAppPoolItem;
   readonly stagedOnFnos?: boolean;
+  readonly verifiedBotOpenId?: string;
   readonly feishuAppPool: readonly AdminFeishuAppPoolItem[];
 }> {
   return requestJson("/api/admin/traffic/feishu-apps", {
@@ -2631,6 +2632,7 @@ export async function bootstrapXr30RelayNode(
   input: {
     readonly sshHost?: string;
     readonly sshPort?: number;
+    readonly sshPassword?: string;
   } = {},
 ): Promise<AdminTrafficOverview & { readonly ok: boolean; readonly bootstrap: Record<string, unknown> }> {
   return requestJson(`/api/admin/traffic/nodes/${nodeId}/bootstrap-xr30-relay`, {
@@ -2645,6 +2647,7 @@ export async function bootstrapUsResidentialExitHost(
   input: {
     readonly sshHost: string;
     readonly sshPort?: number;
+    readonly sshPassword?: string;
     readonly label?: string;
     readonly region?: string;
     readonly isp?: string;
@@ -2674,6 +2677,7 @@ export async function flashLocalXr30IntoInventory(
   input: {
     readonly label: string;
     readonly routerHost?: string;
+    readonly sshPassword?: string;
     readonly livePsk?: string;
     readonly dailyPsk?: string;
   },
@@ -2684,6 +2688,27 @@ export async function flashLocalXr30IntoInventory(
   readonly xr30DeviceInventory: readonly AdminXr30DeviceInventoryItem[];
 }> {
   return requestJson("/api/admin/traffic/xr30-inventory/flash-local", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
+export async function mintWarehouseXr30EnrollCommand(
+  csrfToken: string,
+  input: {
+    readonly label: string;
+    readonly routerHost?: string;
+    readonly livePsk?: string;
+    readonly dailyPsk?: string;
+  },
+): Promise<{
+  readonly enrollToken: string;
+  readonly expiresAt: string;
+  readonly enrollApiUrl: string;
+  readonly flashCommand: string;
+}> {
+  return requestJson("/api/admin/traffic/xr30-inventory/enroll-token", {
     method: "POST",
     headers: csrfHeaders(csrfToken),
     body: JSON.stringify(input),

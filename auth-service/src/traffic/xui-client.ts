@@ -1,5 +1,5 @@
 import { canonicalRouterIp, routerManagementTarget, RouterSlotError, type RouterLeasedRelay, type RouterLocalLifecycleCommand, type RouterLocalLifecycleEvidence, type RouterLocalLifecycleRequest, type RouterManagedMeterProof, type RouterMutationFence, type RouterPairedPeer, type RouterMutationTerminal, type RouterRetirementProof, type RouterSlotRuntime } from "./router-slot-leases.js";
-import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -265,6 +265,7 @@ export interface XuiClient {
   ) => Promise<RouterMutationTerminal>;
   testConnection(auth: XuiNodeAuth): Promise<XuiConnectionTestResult>;
   listInbounds(auth: XuiNodeAuth): Promise<readonly XuiInboundSummary[]>;
+  ensureDefaultRealityInbound443?(auth: XuiNodeAuth): Promise<{ readonly created: boolean }>;
   getPanelBillingFactor?(
     auth: XuiNodeAuth,
     probeClientEmail?: string,
@@ -3514,6 +3515,74 @@ export class HttpXuiClient implements XuiClient {
       this.panelBillingFactorCache.delete(base.toString());
     }
     return summaries;
+  }
+
+  async ensureDefaultRealityInbound443(auth: XuiNodeAuth): Promise<{ readonly created: boolean }> {
+    const existing = await this.listInbounds(auth);
+    if (existing.some((item) => item.port === 443)) {
+      return { created: false };
+    }
+    const { publicKey, privateKey } = generateKeyPairSync("x25519");
+    const rawPriv = privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32).toString("base64url");
+    const rawPub = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64url");
+    const shortId = randomBytes(4).toString("hex");
+    const base = normalizeXuiBaseUrl(auth.baseUrl, this.allowLocalLoopback);
+    const response = await sendJsonRequest(buildEndpointUrl(base, "/panel/api/inbounds/add"), {
+      method: "POST",
+      apiToken: auth.apiToken,
+      body: {
+        up: 0,
+        down: 0,
+        total: 0,
+        remark: "nsp-xr30-reality-443",
+        enable: true,
+        expiryTime: 0,
+        listen: "",
+        port: 443,
+        protocol: "vless",
+        settings: JSON.stringify({ clients: [], decryption: "none", fallbacks: [] }),
+        streamSettings: JSON.stringify({
+          network: "tcp",
+          security: "reality",
+          externalProxy: [],
+          realitySettings: {
+            show: false,
+            xver: 0,
+            dest: "www.microsoft.com:443",
+            serverNames: ["www.microsoft.com"],
+            privateKey: rawPriv,
+            minClient: "",
+            maxClient: "",
+            maxTimediff: 0,
+            shortIds: [shortId],
+            settings: {
+              publicKey: rawPub,
+              fingerprint: "chrome",
+              serverName: "",
+              spiderX: "/",
+            },
+          },
+          tcpSettings: { acceptProxyProtocol: false, header: { type: "none" } },
+        }),
+        sniffing: JSON.stringify({
+          enabled: false,
+          destOverride: ["http", "tls", "quic", "fakedns"],
+          metadataOnly: false,
+          routeOnly: false,
+        }),
+      },
+      allowLocalLoopback: this.allowLocalLoopback,
+      timeoutMs: this.timeoutMs,
+    });
+    if (response.status < 200 || response.status >= 300 || response.json.success !== true) {
+      throw new XuiClientError(
+        "upstream_error",
+        typeof response.json.msg === "string"
+          ? response.json.msg
+          : "3x-ui inbounds/add returned failure",
+      );
+    }
+    return { created: true };
   }
 
   async testConnection(auth: XuiNodeAuth): Promise<XuiConnectionTestResult> {
