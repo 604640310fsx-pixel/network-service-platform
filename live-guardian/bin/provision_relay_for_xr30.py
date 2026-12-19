@@ -81,6 +81,7 @@ outer_disp_src = cfg["outerDispatchSource"]
 outer_reg_src = cfg["outerRegisterSource"]
 fnos_pub = (cfg.get("fnosOuterPubkey") or "").strip()
 auth_reg_pub = (cfg.get("authRegisterPubkey") or "").strip()
+admin_ssh_pub = (cfg.get("adminSshPubkey") or "").strip()
 
 def write_file(path: str, content: str, mode: int = 0o700):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -112,20 +113,24 @@ write_file(
 )
 write_file("/opt/nsp-stage4-outer/nsp-four-end-tenant-register.py", outer_reg_src, 0o700)
 
-if fnos_pub or auth_reg_pub:
+if fnos_pub or auth_reg_pub or admin_ssh_pub:
     os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
     ak_path = "/root/.ssh/authorized_keys"
     existing_ak = open(ak_path, "r", encoding="utf-8").read() if os.path.isfile(ak_path) else ""
     ak_lines = existing_ak.splitlines()
     changed = False
+    admin_key_body = " ".join(admin_ssh_pub.split()[:2]) if admin_ssh_pub else ""
     fnos_key_body = " ".join(fnos_pub.split()[:2]) if fnos_pub else ""
     auth_key_body = " ".join(auth_reg_pub.split()[:2]) if auth_reg_pub else ""
-    if fnos_key_body and fnos_key_body not in existing_ak:
+    if admin_key_body and admin_key_body not in existing_ak:
+        ak_lines.append(admin_ssh_pub)
+        changed = True
+    if fnos_key_body and fnos_key_body != admin_key_body and fnos_key_body not in existing_ak:
         ak_lines.append(
             f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/local/bin/nsp-xr30-passive-v2" {fnos_pub}'
         )
         changed = True
-    if auth_key_body and auth_key_body not in existing_ak:
+    if auth_key_body and auth_key_body != admin_key_body and auth_key_body not in existing_ak:
         ak_lines.append(
             f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role RELAY --tenants-dir /etc/nsp-outer-ro/tenants.d" {auth_reg_pub}'
         )
@@ -254,18 +259,41 @@ def _build_fnos_ssh_cmd(s2_doc: dict | None, fnos_ssh_arg: str) -> list[str] | N
     return None
 
 
+def _resolve_local_ssh_pubkey(key_or_pub_path: str) -> str:
+    if not key_or_pub_path:
+        return ""
+    p = os.path.expanduser(key_or_pub_path.strip())
+    if p.endswith(".pub") and os.path.isfile(p):
+        return open(p, "r", encoding="utf-8").read().strip()
+    if os.path.isfile(p + ".pub"):
+        return open(p + ".pub", "r", encoding="utf-8").read().strip()
+    if os.path.isfile(p):
+        try:
+            pr = subprocess.run(["ssh-keygen", "-y", "-f", p], capture_output=True, text=True, timeout=5)
+            if pr.returncode == 0 and pr.stdout.strip().startswith("ssh-"):
+                return pr.stdout.strip()
+        except Exception:
+            pass
+    return ""
+
+
 def _auto_discover_fnos_outer_pubkey(fnos_cmd: list[str] | None, fnos_outer_cfg_path: str) -> str:
     if not fnos_cmd or not fnos_outer_cfg_path:
         return ""
     probe_py = (
-        "import os, re, sys\n"
+        "import os, re, subprocess, sys\n"
         "cfg_p = sys.stdin.read().strip()\n"
         "if not os.path.isfile(cfg_p): sys.exit(0)\n"
         "txt = open(cfg_p, 'r', encoding='utf-8').read()\n"
         "m = re.search(r'(?mi)^\\s*IdentityFile\\s+(\\S+)', txt)\n"
         "if not m: sys.exit(0)\n"
-        "pub_p = os.path.expanduser(m.group(1).strip().strip('\"').strip(\"'\")) + '.pub'\n"
-        "if os.path.isfile(pub_p): sys.stdout.write(open(pub_p, 'r', encoding='utf-8').read().strip())\n"
+        "priv_p = os.path.expanduser(m.group(1).strip().strip('\"').strip(\"'\"))\n"
+        "pub_p = priv_p + '.pub'\n"
+        "if os.path.isfile(pub_p):\n"
+        "    sys.stdout.write(open(pub_p, 'r', encoding='utf-8').read().strip())\n"
+        "elif os.path.isfile(priv_p):\n"
+        "    pr = subprocess.run(['ssh-keygen', '-y', '-f', priv_p], capture_output=True, text=True)\n"
+        "    if pr.returncode == 0: sys.stdout.write(pr.stdout.strip())\n"
     )
     try:
         pr = subprocess.run(
@@ -279,9 +307,11 @@ def _auto_discover_fnos_outer_pubkey(fnos_cmd: list[str] | None, fnos_outer_cfg_
     return ""
 
 
-def _sync_relay_ip_to_existing_exits(ft: dict, relay_ip: str) -> int:
+def _sync_relay_ip_to_existing_exits(ft: dict, relay_ip: str, admin_ssh_identity: str = "") -> int:
     jumps = ft.get("jumpHosts") or {}
     ssh_bin = str(ft.get("sshBin") or "/usr/bin/ssh")
+    use_admin_key = bool(admin_ssh_identity and os.path.isfile(os.path.expanduser(admin_ssh_identity)))
+    eff_admin_key = os.path.expanduser(admin_ssh_identity) if use_admin_key else ""
     seen_targets = set()
     candidates = []
     for role in ("E1", "E2"):
@@ -299,26 +329,38 @@ def _sync_relay_ip_to_existing_exits(ft: dict, relay_ip: str) -> int:
         if not h or (h, p) in seen_targets:
             continue
         seen_targets.add((h, p))
-        argv = [
-            ssh_bin, "-F", "/dev/null",
-            "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=yes",
-            "-o", f"UserKnownHostsFile={spec['knownHostsFilePath']}",
-            "-o", "IdentitiesOnly=yes",
-            "-o", "ConnectTimeout=12",
-            "-i", spec["identityFilePath"],
-            "-p", str(p),
-        ]
         j_alias = str(spec.get("requiredJumpAlias") or "").strip()
         jump = jumps.get(j_alias) if j_alias else None
-        if isinstance(jump, dict) and jump.get("sshHost"):
-            jcmd = (
-                f"{ssh_bin} -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes "
-                f"-o UserKnownHostsFile={jump['knownHostsFilePath']} -o IdentitiesOnly=yes "
-                f"-o ConnectTimeout=10 -i {jump['identityFilePath']} -p {int(jump.get('sshPort') or 22)} "
-                f"-W %h:%p -- {jump.get('sshUser') or 'root'}@{jump['sshHost']}"
-            )
-            argv.extend(["-o", f"ProxyCommand={jcmd}", "-o", "ProxyJump=none"])
+        if use_admin_key:
+            argv = [
+                ssh_bin,
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=12",
+                "-i", eff_admin_key,
+                "-p", str(p),
+            ]
+            if isinstance(jump, dict) and jump.get("sshHost"):
+                argv.extend(["-J", f"{jump.get('sshUser') or 'root'}@{jump['sshHost']}:{int(jump.get('sshPort') or 22)}"])
+        else:
+            argv = [
+                ssh_bin, "-F", "/dev/null",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={spec['knownHostsFilePath']}",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "ConnectTimeout=12",
+                "-i", spec["identityFilePath"],
+                "-p", str(p),
+            ]
+            if isinstance(jump, dict) and jump.get("sshHost"):
+                jcmd = (
+                    f"{ssh_bin} -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes "
+                    f"-o UserKnownHostsFile={jump['knownHostsFilePath']} -o IdentitiesOnly=yes "
+                    f"-o ConnectTimeout=10 -i {jump['identityFilePath']} -p {int(jump.get('sshPort') or 22)} "
+                    f"-W %h:%p -- {jump.get('sshUser') or 'root'}@{jump['sshHost']}"
+                )
+                argv.extend(["-o", f"ProxyCommand={jcmd}", "-o", "ProxyJump=none"])
         argv.extend([
             "--",
             f"{spec.get('sshUser') or 'root'}@{h}",
@@ -359,6 +401,13 @@ def main() -> int:
                     sys.stderr.write(f"ERROR: xui_nodes code={args.node_code} not found in SQLite\n")
                     return 2
                 node_id = int(row[0])
+            elif node_id <= 0 and ssh_host:
+                rows = db.execute(
+                    "SELECT id FROM xui_nodes WHERE trim(COALESCE(relay_ip, '')) = ? OR lower(trim(COALESCE(public_host, ''))) = lower(?)",
+                    (ssh_host.strip(), ssh_host.strip()),
+                ).fetchall()
+                if len(rows) == 1:
+                    node_id = int(rows[0][0])
             elif node_id > 0:
                 row = db.execute("SELECT id FROM xui_nodes WHERE id = ? LIMIT 1", (node_id,)).fetchone()
                 if not row:
@@ -366,7 +415,7 @@ def main() -> int:
                     return 2
 
     if node_id <= 0 and cdir:
-        sys.stderr.write("ERROR: specify --node-id (or --node-code with --register-sqlite) when using --register-creds-dir\n")
+        sys.stderr.write("ERROR: specify --node-id (or --node-code / matching relay_ip in --register-sqlite) when using --register-creds-dir\n")
         return 2
 
     s2_doc = None
@@ -388,11 +437,19 @@ def main() -> int:
     else:
         fnos_pub = _auto_discover_fnos_outer_pubkey(fnos_cmd, fnos_outer_cfg_p)
 
+    admin_ssh_pub = _resolve_local_ssh_pubkey(args.ssh_identity)
+    tmpl_reg_id = (
+        (((s2_doc or {}).get("fourEndRemoteTransport") or {}).get("nodes") or {}).get("R1", {}).get("identityFilePath", "")
+        if isinstance(s2_doc, dict)
+        else ""
+    )
     if args.auth_register_pubkey_file:
-        auth_reg_pub = open(args.auth_register_pubkey_file, "r", encoding="utf-8").read().strip()
-    elif os.path.isfile(args.ssh_identity + ".pub"):
-        auth_reg_pub = open(args.ssh_identity + ".pub", "r", encoding="utf-8").read().strip()
+        auth_reg_pub = _resolve_local_ssh_pubkey(args.auth_register_pubkey_file)
+    elif tmpl_reg_id:
+        auth_reg_pub = _resolve_local_ssh_pubkey(tmpl_reg_id)
     else:
+        auth_reg_pub = ""
+    if auth_reg_pub and admin_ssh_pub and " ".join(auth_reg_pub.split()[:2]) == " ".join(admin_ssh_pub.split()[:2]):
         auth_reg_pub = ""
 
     payload = json.dumps({
@@ -402,6 +459,7 @@ def main() -> int:
         "outerRegisterSource": outer_reg_src,
         "fnosOuterPubkey": fnos_pub,
         "authRegisterPubkey": auth_reg_pub,
+        "adminSshPubkey": admin_ssh_pub,
     })
 
     res = subprocess.run(
@@ -534,7 +592,7 @@ def main() -> int:
             registered_fnos = True
 
         if detected_relay_ip and not args.skip_exit_firewall_sync:
-            exits_whitelisted = _sync_relay_ip_to_existing_exits(ft, detected_relay_ip)
+            exits_whitelisted = _sync_relay_ip_to_existing_exits(ft, detected_relay_ip, admin_ssh_identity=args.ssh_identity)
 
     print(
         json.dumps(

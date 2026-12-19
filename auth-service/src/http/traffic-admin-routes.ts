@@ -4761,6 +4761,14 @@ export function registerTrafficAdminHttpRoutes(
           deliveryClock(),
           auth.admin.userId,
         );
+        if (stage2DeliveryRuntime && onboarding?.runtime) {
+          armStage3AutonomousProgression({
+            db: dependencies.database,
+            accountId,
+            actorAdminId: auth.admin.userId,
+            now: deliveryClock(),
+          });
+        }
         // Device-first order: if device already paired before Feishu/fnOS was bound, immediately refresh 7+N supplement with worker-config.json
         const postBindState = readRouterDelivery(dependencies.database, accountId)?.state;
         if (
@@ -4779,6 +4787,7 @@ export function registerTrafficAdminHttpRoutes(
             });
           } catch {}
         }
+        void triggerStage3AutonomousProgression(accountId, "stage2_bind_resources");
         return reply.code(200).send({
           delivery: summarizeRouterDelivery(accountId),
           stage2Delivery: res.summary,

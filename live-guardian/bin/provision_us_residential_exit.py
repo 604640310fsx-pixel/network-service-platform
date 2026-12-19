@@ -138,6 +138,7 @@ outer_dispatch_src = cfg.get("outerDispatchSource") or ""
 outer_register_src = cfg.get("outerRegisterSource") or ""
 fnos_outer_pubkey = (cfg.get("fnosOuterPubkey") or "").strip()
 auth_register_pubkey = (cfg.get("authRegisterPubkey") or "").strip()
+admin_ssh_pubkey = (cfg.get("adminSshPubkey") or "").strip()
 enable_daily = bool(cfg.get("enableDailyApp"))
 daily_port = int(cfg.get("dailyPort") or 51828)
 daily_user = cfg.get("dailyUser") or ""
@@ -514,20 +515,24 @@ if outer_dispatch_src:
 if outer_register_src:
     write_file("/opt/nsp-stage4-outer/nsp-four-end-tenant-register.py", outer_register_src, 0o700)
 
-if fnos_outer_pubkey or auth_register_pubkey:
+if fnos_outer_pubkey or auth_register_pubkey or admin_ssh_pubkey:
     os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
     ak_path = "/root/.ssh/authorized_keys"
     existing_ak = open(ak_path, "r", encoding="utf-8").read() if os.path.isfile(ak_path) else ""
     ak_lines = existing_ak.splitlines()
     changed_ak = False
+    admin_key_body = " ".join(admin_ssh_pubkey.split()[:2]) if admin_ssh_pubkey else ""
     fnos_key_body = " ".join(fnos_outer_pubkey.split()[:2]) if fnos_outer_pubkey else ""
     auth_key_body = " ".join(auth_register_pubkey.split()[:2]) if auth_register_pubkey else ""
-    if fnos_key_body and fnos_key_body not in existing_ak:
+    if admin_key_body and admin_key_body not in existing_ak:
+        ak_lines.append(admin_ssh_pubkey)
+        changed_ak = True
+    if fnos_key_body and fnos_key_body != admin_key_body and fnos_key_body not in existing_ak:
         ak_lines.append(
             f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/local/bin/nsp-xr30-passive-v2" {fnos_outer_pubkey}'
         )
         changed_ak = True
-    if auth_key_body and auth_key_body not in existing_ak:
+    if auth_key_body and auth_key_body != admin_key_body and auth_key_body not in existing_ak:
         ak_lines.append(
             f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role EXIT --tenants-dir /etc/nsp-outer-ro/tenants.d" {auth_register_pubkey}'
         )
@@ -626,18 +631,41 @@ def _build_fnos_ssh_cmd(s2_doc: dict | None, fnos_ssh_arg: str) -> list[str] | N
     return None
 
 
+def _resolve_local_ssh_pubkey(key_or_pub_path: str) -> str:
+    if not key_or_pub_path:
+        return ""
+    p = os.path.expanduser(key_or_pub_path.strip())
+    if p.endswith(".pub") and os.path.isfile(p):
+        return open(p, "r", encoding="utf-8").read().strip()
+    if os.path.isfile(p + ".pub"):
+        return open(p + ".pub", "r", encoding="utf-8").read().strip()
+    if os.path.isfile(p):
+        try:
+            pr = subprocess.run(["ssh-keygen", "-y", "-f", p], capture_output=True, text=True, timeout=5)
+            if pr.returncode == 0 and pr.stdout.strip().startswith("ssh-"):
+                return pr.stdout.strip()
+        except Exception:
+            pass
+    return ""
+
+
 def _auto_discover_fnos_outer_pubkey(fnos_cmd: list[str] | None, fnos_outer_cfg_path: str) -> str:
     if not fnos_cmd or not fnos_outer_cfg_path:
         return ""
     probe_py = (
-        "import os, re, sys\n"
+        "import os, re, subprocess, sys\n"
         "cfg_p = sys.stdin.read().strip()\n"
         "if not os.path.isfile(cfg_p): sys.exit(0)\n"
         "txt = open(cfg_p, 'r', encoding='utf-8').read()\n"
         "m = re.search(r'(?mi)^\\s*IdentityFile\\s+(\\S+)', txt)\n"
         "if not m: sys.exit(0)\n"
-        "pub_p = os.path.expanduser(m.group(1).strip().strip('\"').strip(\"'\")) + '.pub'\n"
-        "if os.path.isfile(pub_p): sys.stdout.write(open(pub_p, 'r', encoding='utf-8').read().strip())\n"
+        "priv_p = os.path.expanduser(m.group(1).strip().strip('\"').strip(\"'\"))\n"
+        "pub_p = priv_p + '.pub'\n"
+        "if os.path.isfile(pub_p):\n"
+        "    sys.stdout.write(open(pub_p, 'r', encoding='utf-8').read().strip())\n"
+        "elif os.path.isfile(priv_p):\n"
+        "    pr = subprocess.run(['ssh-keygen', '-y', '-f', priv_p], capture_output=True, text=True)\n"
+        "    if pr.returncode == 0: sys.stdout.write(pr.stdout.strip())\n"
     )
     try:
         pr = subprocess.run(
@@ -786,11 +814,19 @@ def main() -> int:
     else:
         fnos_pub = _auto_discover_fnos_outer_pubkey(fnos_cmd, fnos_outer_cfg_p)
 
+    admin_ssh_pub = _resolve_local_ssh_pubkey(args.ssh_identity)
+    tmpl_reg_id = (
+        (((s2_doc or {}).get("fourEndRemoteTransport") or {}).get("nodes") or {}).get("E1", {}).get("identityFilePath", "")
+        if isinstance(s2_doc, dict)
+        else ""
+    )
     if args.auth_register_pubkey_file:
-        auth_reg_pub = open(args.auth_register_pubkey_file, "r", encoding="utf-8").read().strip()
-    elif os.path.isfile(args.ssh_identity + ".pub"):
-        auth_reg_pub = open(args.ssh_identity + ".pub", "r", encoding="utf-8").read().strip()
+        auth_reg_pub = _resolve_local_ssh_pubkey(args.auth_register_pubkey_file)
+    elif tmpl_reg_id:
+        auth_reg_pub = _resolve_local_ssh_pubkey(tmpl_reg_id)
     else:
+        auth_reg_pub = ""
+    if auth_reg_pub and admin_ssh_pub and " ".join(auth_reg_pub.split()[:2]) == " ".join(admin_ssh_pub.split()[:2]):
         auth_reg_pub = ""
 
     xray_b64 = ""
@@ -819,6 +855,7 @@ def main() -> int:
             "outerRegisterSource": outer_reg_src,
             "fnosOuterPubkey": fnos_pub,
             "authRegisterPubkey": auth_reg_pub,
+            "adminSshPubkey": admin_ssh_pub,
             "enableDailyApp": enable_daily,
             "dailyPort": 51828,
             "dailyUser": daily_user,

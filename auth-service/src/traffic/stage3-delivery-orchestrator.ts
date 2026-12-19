@@ -1034,7 +1034,8 @@ export async function syncStage3FourEndRegistrationLive(params: {
     registeredCount === 4 ? "registered_all_4" : failedRoles.length > 0 ? "partial_failed" : "pending";
 
   let passiveOuterConfigPath = prev.passiveOuterConfigPath;
-  if (registeredCount === 4 && delivery.device?.id) {
+  const shouldPushFnosOuterConfig = !runtime.remoteFnosSsh || Boolean(s2.feishuAppIdSha256);
+  if (registeredCount === 4 && delivery.device?.id && shouldPushFnosOuterConfig) {
     const outerDoc = buildRealFnosPassiveOuterSourcesConfig(transport, {
       clientId: s2.clientId,
       deviceId: delivery.device.id,
@@ -1569,7 +1570,9 @@ export function armStage3AutonomousProgression(params: {
     lastAction: "one_click_armed_autonomous_progression",
     failureCode: null,
     completedSteps: ["one_click_provision"],
-    incompleteItems: ["awaiting_device_7_plus_18_ack", "awaiting_feishu_group_claim"],
+    incompleteItems: s2.feishuAppIdSha256
+      ? ["awaiting_device_7_plus_18_ack", "awaiting_feishu_group_claim"]
+      : ["awaiting_device_7_plus_18_ack"],
     updatedAt: nowIso,
   };
   saveStage3ContinuationSummary(db, accountId, next, nowIso);
@@ -1577,22 +1580,49 @@ export function armStage3AutonomousProgression(params: {
 }
 
 /**
- * Lists accounts with armed autonomous progression that have not yet reached a terminal state.
+ * Lists accounts with armed autonomous progression that have not yet reached a terminal state
+ * (including already-activated orders whose optional Feishu group claim / menu sync is still pending).
  */
 export function listAutonomousStage3PendingAccountIds(db: DatabaseConnection): readonly number[] {
   const rows = db
     .prepare(
-      `SELECT account_id, stage3_continuation_json FROM stage2_oneclick_deliveries
+      `SELECT account_id, stage3_continuation_json, feishu_app_id_sha256, deploy_status, claim_status, group_menu_status, claim_expires_at
+       FROM stage2_oneclick_deliveries
        WHERE stage3_continuation_json IS NOT NULL AND stage3_continuation_json != ''`,
     )
-    .all() as Array<{ readonly account_id: number; readonly stage3_continuation_json: string }>;
+    .all() as Array<{
+      readonly account_id: number;
+      readonly stage3_continuation_json: string;
+      readonly feishu_app_id_sha256: string | null;
+      readonly deploy_status: Stage2OrderDeliverySummary["deployStatus"];
+      readonly claim_status: string | null;
+      readonly group_menu_status: string | null;
+      readonly claim_expires_at: string | null;
+    }>;
+  const nowMs = Date.now();
   const pending: number[] = [];
   for (const row of rows) {
     try {
       const parsed = JSON.parse(row.stage3_continuation_json) as Stage3ContinuationSummary;
       if (parsed?.autoProgressionEnabled !== true) continue;
       const delivery = readRouterDelivery(db, row.account_id)?.state;
-      if (!delivery || delivery.activatedAt) continue;
+      if (!delivery) continue;
+      if (delivery.activatedAt || delivery.phase === "active") {
+        // Router already activated first: keep polling read-only Feishu claim sync until external group is claimed!
+        if (delivery.phase === "active" && row.feishu_app_id_sha256) {
+          const claimPending = row.claim_status !== "active_bound" || row.group_menu_status !== "synced";
+          const contStaleAfterClaim =
+            !claimPending &&
+            (!(parsed.completedSteps ?? []).includes("feishu_group_claim_3_menus") ||
+              (parsed.incompleteItems ?? []).length > 0);
+          const expMs = row.claim_expires_at ? Date.parse(row.claim_expires_at) : Number.POSITIVE_INFINITY;
+          const notExpired = !Number.isFinite(expMs) || expMs > nowMs || row.claim_status === "active_bound";
+          if ((!isStage2DeployConfirmed(row.deploy_status) || claimPending || contStaleAfterClaim) && notExpired) {
+            pending.push(row.account_id);
+          }
+        }
+        continue;
+      }
       // Keep reconciling while trial_closing even if trialTimedOut=true so async close readback finishes!
       const isActivePhase =
         delivery.phase === "assigned" ||
@@ -1718,28 +1748,6 @@ async function runAutonomousProgressionUnlocked(params: {
     };
   }
 
-  // HARD INVARIANT: NEVER touch already-activated or post-signoff orders!
-  if (
-    deliveryInitial.activatedAt ||
-    deliveryInitial.phase === "activating" ||
-    deliveryInitial.phase === "active" ||
-    deliveryInitial.phase === "stopping" ||
-    deliveryInitial.phase === "stopped" ||
-    deliveryInitial.phase === "resuming" ||
-    deliveryInitial.phase === "frozen"
-  ) {
-    return {
-      accountId,
-      skippedReason: `phase_terminal_${deliveryInitial.phase}`,
-      phase: deliveryInitial.phase,
-      stage: prevCont.stage ?? null,
-      status: prevCont.status,
-      failureCode: prevCont.failureCode ?? null,
-      actionsTaken,
-      incompleteItems: prevCont.incompleteItems ?? [],
-    };
-  }
-
   const actorAdminId = prevCont.actorAdminId && prevCont.actorAdminId > 0 ? prevCont.actorAdminId : 1;
   const standardEnabled = Boolean(runtimeMasterProvider?.standardProfile?.enabled);
 
@@ -1770,6 +1778,134 @@ async function runAutonomousProgressionUnlocked(params: {
     if (deliv.phase === "awaiting_signoff") steps.push("trial_closed_awaiting_signoff");
     return steps;
   };
+
+  // HARD INVARIANT: NEVER touch router delivery state on already-activated or post-signoff orders!
+  // Only allow read-only Feishu group claim sync if the router activated BEFORE the external Feishu group was claimed.
+  if (
+    deliveryInitial.activatedAt ||
+    deliveryInitial.phase === "activating" ||
+    deliveryInitial.phase === "active" ||
+    deliveryInitial.phase === "stopping" ||
+    deliveryInitial.phase === "stopped" ||
+    deliveryInitial.phase === "resuming" ||
+    deliveryInitial.phase === "frozen"
+  ) {
+    let postActiveS2 = s2Initial;
+    const postActiveContNeedsClaimRefresh =
+      postActiveS2.claimStatus === "active_bound" &&
+      postActiveS2.groupMenuStatus === "synced" &&
+      (!(prevCont.completedSteps ?? []).includes("feishu_group_claim_3_menus") ||
+        (prevCont.incompleteItems ?? []).length > 0);
+    if (
+      deliveryInitial.phase === "active" &&
+      postActiveS2.feishuAppIdSha256 &&
+      (postActiveContNeedsClaimRefresh ||
+        (runtime &&
+          (!isStage2DeployConfirmed(postActiveS2.deployStatus) ||
+            postActiveS2.claimStatus !== "active_bound" ||
+            postActiveS2.groupMenuStatus !== "synced" ||
+            (postActiveS2.fourEndRegistration?.status === "registered_all_4" &&
+              !postActiveS2.fourEndRegistration.passiveOuterConfigPath &&
+              Boolean(runtime.fourEndRemoteTransport)))))
+    ) {
+      const nowMs = now().getTime();
+      const lastSyncMs = lastAutoClaimSyncMsByAccount.get(accountId) ?? 0;
+      const immediateTrigger =
+        postActiveContNeedsClaimRefresh ||
+        trigger === "manual_continue" ||
+        trigger === "feishu_claim_receipt" ||
+        trigger === "stage2_bind_resources";
+      if (immediateTrigger || nowMs - lastSyncMs >= 5_000) {
+        if (runtime) {
+          lastAutoClaimSyncMsByAccount.set(accountId, nowMs);
+          if (!isStage2DeployConfirmed(postActiveS2.deployStatus)) {
+            try {
+              await deliverSignedUnitToLocalFnosReceiver(db, runtime, accountId, now());
+              postActiveS2 = readStage2OrderDeliverySummary(db, accountId) ?? postActiveS2;
+              if (isStage2DeployConfirmed(postActiveS2.deployStatus)) {
+                actionsTaken.push("post_active_fnos_deploy_verified");
+              }
+            } catch {}
+          }
+          if (
+            isStage2DeployConfirmed(postActiveS2.deployStatus) &&
+            postActiveS2.fourEndRegistration?.status === "registered_all_4" &&
+            !postActiveS2.fourEndRegistration.passiveOuterConfigPath &&
+            runtime.fourEndRemoteTransport
+          ) {
+            try {
+              await syncStage3FourEndRegistrationLive({ db, runtime, accountId, now: now() });
+              postActiveS2 = readStage2OrderDeliverySummary(db, accountId) ?? postActiveS2;
+              if (postActiveS2.fourEndRegistration?.passiveOuterConfigPath) {
+                actionsTaken.push("post_active_fnos_outer_config_pushed");
+              }
+            } catch {}
+          }
+          if (
+            isStage2DeployConfirmed(postActiveS2.deployStatus) &&
+            (postActiveS2.claimStatus !== "active_bound" || postActiveS2.groupMenuStatus !== "synced") &&
+            (runtime.remoteFnosSsh?.retryClaimSyncCommand || runtime.tenantsRoot)
+          ) {
+            try {
+              const syncRes = await retryStage2PostClaimSync({
+                db,
+                runtime,
+                accountId,
+                now: now(),
+              });
+              postActiveS2 = syncRes.summary;
+              if (postActiveS2.claimStatus === "active_bound" && postActiveS2.groupMenuStatus === "synced") {
+                actionsTaken.push("post_active_claim_sync_active_bound");
+              }
+            } catch {}
+          }
+        }
+        const nextSteps = computeCompletedSteps(postActiveS2, deliveryInitial);
+        const nextIncomplete =
+          postActiveS2.claimStatus === "active_bound" && postActiveS2.groupMenuStatus === "synced"
+            ? []
+            : ["awaiting_feishu_group_claim_and_3_menus"];
+        if (
+          actionsTaken.length > 0 ||
+          JSON.stringify(nextSteps) !== JSON.stringify(prevCont.completedSteps ?? []) ||
+          JSON.stringify(nextIncomplete) !== JSON.stringify(prevCont.incompleteItems ?? [])
+        ) {
+          const nowIso = now().toISOString();
+          const updatedCont: Stage3ContinuationSummary = {
+            ...prevCont,
+            status: "awaiting_signoff",
+            stage: "awaiting_signoff",
+            lastAction: `auto_progression:${trigger}${actionsTaken.length > 0 ? `(${actionsTaken.join(";")})` : ""}`,
+            failureCode: null,
+            completedSteps: nextSteps,
+            incompleteItems: nextIncomplete,
+            updatedAt: nowIso,
+          };
+          saveStage3ContinuationSummary(db, accountId, updatedCont, nowIso);
+          return {
+            accountId,
+            skippedReason: null,
+            phase: deliveryInitial.phase,
+            stage: updatedCont.stage ?? null,
+            status: updatedCont.status,
+            failureCode: null,
+            actionsTaken,
+            incompleteItems: nextIncomplete,
+          };
+        }
+      }
+    }
+    return {
+      accountId,
+      skippedReason: `phase_terminal_${deliveryInitial.phase}`,
+      phase: deliveryInitial.phase,
+      stage: prevCont.stage ?? null,
+      status: prevCont.status,
+      failureCode: prevCont.failureCode ?? null,
+      actionsTaken,
+      incompleteItems: prevCont.incompleteItems ?? [],
+    };
+  }
 
   let curS2 = s2Initial;
   let curDelivery = deliveryInitial;
@@ -1834,7 +1970,8 @@ async function runAutonomousProgressionUnlocked(params: {
         }
       }
     }
-    const groupReady = curS2.claimStatus === "active_bound" && curS2.groupMenuStatus === "synced";
+    const hasFeishuBot = Boolean(curS2.feishuAppIdSha256);
+    const groupReady = !hasFeishuBot || (curS2.claimStatus === "active_bound" && curS2.groupMenuStatus === "synced");
     const hasFourEndChannel = Boolean(runtime?.fourEndRoots || runtime?.fourEndRemoteTransport);
 
     if (!deviceApplied) incompleteItems.push("awaiting_device_7_plus_18_ack");
@@ -1843,7 +1980,7 @@ async function runAutonomousProgressionUnlocked(params: {
         `pending_local_secrets_not_cleared:${(supp?.pendingLocalSecretFunctions ?? []).join(",") || supp?.status || "unproven"}`,
       );
     }
-    if (!groupReady) incompleteItems.push("awaiting_feishu_group_claim_and_3_menus");
+    if (hasFeishuBot && !groupReady) incompleteItems.push("awaiting_feishu_group_claim_and_3_menus");
     if (!hasFourEndChannel) incompleteItems.push("four_end_channel_unavailable");
     if (!params.runDeliveryCommand) incompleteItems.push("trial_runtime_unavailable");
     if (!params.directActivationWithoutReceiver && !params.verifySixLanes) {
@@ -1867,7 +2004,8 @@ async function runAutonomousProgressionUnlocked(params: {
       curDelivery = readRouterDelivery(db, accountId)!.state;
     }
 
-    const groupReadyAfterFourEnd = curS2.claimStatus === "active_bound" && curS2.groupMenuStatus === "synced";
+    const groupReadyAfterFourEnd =
+      !curS2.feishuAppIdSha256 || (curS2.claimStatus === "active_bound" && curS2.groupMenuStatus === "synced");
     if (groupReadyAfterFourEnd) {
       incompleteItems = incompleteItems.filter((item) => item !== "awaiting_feishu_group_claim_and_3_menus");
     }
@@ -1880,7 +2018,6 @@ async function runAutonomousProgressionUnlocked(params: {
     if (
       params.directActivationWithoutReceiver === true &&
       deviceFullyReadyForAutoTrial &&
-      groupReadyAfterFourEnd &&
       fourEndReady &&
       curDelivery.phase === "claimed" &&
       params.runDeliveryCommand
@@ -2036,7 +2173,10 @@ async function runAutonomousProgressionUnlocked(params: {
     stage = "awaiting_signoff";
     status = "awaiting_signoff";
     failureCode = null;
-    incompleteItems = [];
+    incompleteItems =
+      curS2.feishuAppIdSha256 && (curS2.claimStatus !== "active_bound" || curS2.groupMenuStatus !== "synced")
+        ? ["awaiting_feishu_group_claim_and_3_menus"]
+        : [];
   } else if (curDelivery.phase === "awaiting_signoff") {
     if (trialTimedOut) {
       // Only mark closed_incomplete AFTER real trial_close confirmation finished!

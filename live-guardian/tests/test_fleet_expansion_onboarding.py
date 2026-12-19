@@ -207,6 +207,21 @@ class TestFleetExpansionOnboarding(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_resolve_local_ssh_pubkey_from_private_key_and_pub_file(self):
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = os.path.realpath(raw_td)
+            os.chmod(td, 0o700)
+            priv = os.path.join(td, "test_ed25519")
+            sp.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", priv, "-q"], check=True)
+            pub_from_file = prov_exit._resolve_local_ssh_pubkey(priv)
+            self.assertTrue(pub_from_file.startswith("ssh-ed25519 "))
+            os.unlink(priv + ".pub")
+            # Even when .pub is absent, ssh-keygen -y derives the exact same public key body!
+            pub_from_priv = prov_relay._resolve_local_ssh_pubkey(priv)
+            self.assertEqual(pub_from_priv.split()[:2], pub_from_file.split()[:2])
+
 
 if __name__ == "__main__":
     unittest.main()

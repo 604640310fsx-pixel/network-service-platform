@@ -1159,6 +1159,7 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       readonly expectedTsIp: string;
       readonly appSha: string;
       readonly targetRoot: string;
+      readonly claimGroupAfterRouterActive?: boolean;
     }) => {
       // Refresh relay poll evidence right before one-click
       const tickMs = Date.now();
@@ -1386,7 +1387,29 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       });
       assert.equal(ack18.statusCode, 200, ack18.body);
 
-      // E) External Feishu group claim receipt arrives -> triggers Route A autonomous direct activation!
+      const waitForRouterActive = async () => {
+        let phase = "";
+        for (let i = 0; i < 25; i++) {
+          const ov = await app!.inject({
+            method: "GET",
+            url: "/api/admin/traffic/overview",
+            headers: { cookie: session.cookie },
+          });
+          const acct = ov.json().accounts.find((a: { id: number }) => a.id === accountId);
+          phase = acct?.routerDelivery?.phase ?? "";
+          if (phase === "active") break;
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        assert.equal(phase, "active", `Expected Customer #${params.orderIdx} to reach 'active' automatically without E13, got '${phase}'`);
+      };
+
+      // If customer plugs in router at home BEFORE pulling bot into external Feishu group,
+      // router MUST still auto-activate immediately with full internet (6 Xray lanes + 3 WG peers)!
+      if (params.claimGroupAfterRouterActive) {
+        await waitForRouterActive();
+      }
+
+      // E) External Feishu group claim receipt arrives (either before or AFTER router activation!)
       const chatSha = sha256(`oc_external_vip_group_${params.orderIdx}`);
       const claimerSha = sha256("ou_admin_engineer_01");
       const claimedAtCst = "2026-12-19 09:30:00";
@@ -1409,6 +1432,18 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
         activated: false,
       };
       const sigB64 = cryptoSign(null, buildGroupClaimReceiptSigningPayload(receiptFields), fnosReceiptKp.privateKey).toString("base64");
+
+      const gCfgPath = join(tenantsRoot, cid, "config", "guardian_config.json");
+      const gDoc = JSON.parse(readFileSync(gCfgPath, "utf8")) as Record<string, unknown>;
+      const vips = gDoc.vip_customers as Record<string, Record<string, unknown>>;
+      vips[cid]!.vip_chat_id_sha256 = chatSha;
+      vips[cid]!.group_claim_state = "active_bound";
+      vips[cid]!.group_menu_status = "synced";
+      vips[cid]!.group_menu_item_ids = menuItems;
+      vips[cid]!.claimed_by_open_id_sha256 = claimerSha;
+      vips[cid]!.claimed_at_cst = claimedAtCst;
+      writePrivate0600(gCfgPath, `${JSON.stringify(gDoc, null, 2)}\n`);
+
       const recHttp = await builtApp.inject({
         method: "POST",
         url: "/api/admin/traffic/live-guardian/claim-receipt",
@@ -1421,28 +1456,32 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       });
       assert.equal(recHttp.statusCode, 200, recHttp.body);
 
-      const gCfgPath = join(tenantsRoot, cid, "config", "guardian_config.json");
-      const gDoc = JSON.parse(readFileSync(gCfgPath, "utf8")) as Record<string, unknown>;
-      const vips = gDoc.vip_customers as Record<string, Record<string, unknown>>;
-      vips[cid]!.vip_chat_id_sha256 = chatSha;
-      vips[cid]!.group_claim_state = "active_bound";
-      vips[cid]!.group_menu_status = "synced";
-      writePrivate0600(gCfgPath, `${JSON.stringify(gDoc, null, 2)}\n`);
-
-      // Wait briefly for async triggerStage3AutonomousProgression to finish 4-end + direct activate!
-      let finalPhase = "";
-      for (let i = 0; i < 20; i++) {
-        const ov = await app!.inject({
-          method: "GET",
-          url: "/api/admin/traffic/overview",
-          headers: { cookie: session.cookie },
-        });
-        const acct = ov.json().accounts.find((a: { id: number }) => a.id === accountId);
-        finalPhase = acct?.routerDelivery?.phase ?? "";
-        if (finalPhase === "active") break;
-        await new Promise((r) => setTimeout(r, 150));
+      if (!params.claimGroupAfterRouterActive) {
+        await waitForRouterActive();
+      } else {
+        // Verify post-activation Feishu claim sync updated stage3Continuation.completedSteps & cleared incompleteItems!
+        let claimSynced = false;
+        for (let i = 0; i < 15; i++) {
+          const ov = await builtApp.inject({
+            method: "GET",
+            url: "/api/admin/traffic/overview",
+            headers: { cookie: session.cookie },
+          });
+          const acct = ov.json().accounts.find((a: { id: number }) => a.id === accountId);
+          const s2Summary = acct?.routerDelivery?.stage2Delivery;
+          if (
+            s2Summary?.claimStatus === "active_bound" &&
+            s2Summary?.groupMenuStatus === "synced" &&
+            s2Summary?.stage3Continuation?.incompleteItems?.length === 0 &&
+            s2Summary?.stage3Continuation?.completedSteps?.includes("feishu_group_claim_3_menus")
+          ) {
+            claimSynced = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        assert.equal(claimSynced, true, "Expected post-activation external Feishu group claim to sync cleanly into stage3Continuation");
       }
-      assert.equal(finalPhase, "active", `Expected Customer #${params.orderIdx} to reach 'active' automatically without E13, got '${finalPhase}'`);
       return { accountId, cid, resolved };
     };
 
@@ -1507,6 +1546,7 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       expectedTsIp: "100.115.89.18",
       appSha: app2Sha,
       targetRoot: targetRoot2,
+      claimGroupAfterRouterActive: true,
     });
 
     // Verify BOTH customers' 6 clients (3 + 3) coexist & are enabled on R1 and R2, and WG peers landed on E3 & E4!
