@@ -2428,12 +2428,14 @@ export function wizardRecordedRelayIp(
   node: Pick<AdminXuiNode, "relayIp" | "maskedBaseUrl">,
 ): string | null {
   const ip = trafficIpLiteral(node.relayIp);
-  if (!ip) return null;
+  if (!ip || ip.startsWith("127.")) return null;
   try {
     const parsed = new URL(node.maskedBaseUrl);
+    const hostIp = trafficIpLiteral(parsed.hostname);
     const effectivePort = Number(parsed.port || (parsed.protocol === "https:" ? "443" : "80"));
-    // Older relay records may have copied a :443 endpoint into relayIp; dedicated management ports on the relay IP are valid.
-    return ip === trafficIpLiteral(parsed.hostname) && effectivePort === 443 ? null : ip;
+    // Withhold IPv6 management endpoints or :443 panel hosts auto-copied into relayIp; dedicated IPv4 management ports are valid.
+    if (ip === hostIp && (ip.includes(":") || effectivePort === 443)) return null;
+    return ip;
   } catch {
     return null;
   }

@@ -4696,6 +4696,47 @@ export function AdminTrafficPanel({
                 ? copy.console.sharedIpOccupied : copy.console.notFree;
               return copy.console.cannotTellFree;
             };
+            const standbyExitOccupiedCount = (exit: AdminResidentialPoolExit) => {
+              const group = poolGroupByExitId.get(exit.id);
+              return group
+                ? group.accountsPrimary + group.accountsStandby
+                : exit.activePrimaryAccounts.length + exit.activeBackupAccounts.length;
+            };
+            const isStandbyExitExclusive = (exit: AdminResidentialPoolExit) =>
+              exit.allocationMode === "exclusive" ||
+              Boolean(poolGroupByExitId.get(exit.id)?.exits.some((m) => m.allocationMode === "exclusive"));
+            const isStandbyExitDisabled = (exit: AdminResidentialPoolExit) => {
+              if (
+                exitUpstreamExpired(exit) ||
+                exit.purityStatus === "polluted_disabled" ||
+                exit.hostId === selectedPoolExit?.hostId ||
+                wizardRecordedExitIp(exit) === (selectedPoolExit && wizardRecordedExitIp(selectedPoolExit))
+              ) {
+                return true;
+              }
+              if (stockSampleWizard.isSampleStandbyExit(exit.id)) return false;
+              const bound = standbyExitOccupiedCount(exit);
+              if (isStandbyExitExclusive(exit)) return bound >= 1;
+              return bound >= Math.max(3, exit.maxAccounts);
+            };
+            const standbyExitStatusText = (exit: AdminResidentialPoolExit) => {
+              if (exitUpstreamExpired(exit)) return copy.console.upstreamExpired;
+              if (exit.purityStatus === "polluted_disabled") {
+                return exit.unassignableReason ?? copy.oneClick.exitUnavailable;
+              }
+              const bound = standbyExitOccupiedCount(exit);
+              const cap = Math.max(3, exit.maxAccounts);
+              if (isStandbyExitExclusive(exit) && bound >= 1) {
+                return lang.startsWith("zh") ? "独享已占" : copy.console.sharedIpOccupied;
+              }
+              if (!isStandbyExitExclusive(exit) && bound > 0) {
+                return lang.startsWith("zh")
+                  ? bound >= cap ? `共享热备已满 (${bound}/${cap})` : `共享热备可用 (${bound}/${cap})`
+                  : `Shared standby (${bound}/${cap})`;
+              }
+              if (exit.exitClass === "wg_carrier") return copy.oneClick.exitUnoccupied;
+              return exitStatusText(exit);
+            };
             const exitFacts = (exit: AdminResidentialPoolExit) => (
               <span className="dash-traffic-wizard-facts">
                 <span>{exitIpText(exit)}</span>
@@ -4928,10 +4969,10 @@ export function AdminTrafficPanel({
                         <option value={0} disabled>{copy.oneClick.noExitSelected}</option>
                         {routerStandbyExits.map((exit) => (
                           <option key={exit.id} value={exit.id}
-                            disabled={exitUpstreamExpired(exit) || exit.hostId === selectedPoolExit?.hostId || wizardRecordedExitIp(exit) === (selectedPoolExit && wizardRecordedExitIp(selectedPoolExit))}>
+                            disabled={isStandbyExitDisabled(exit)}>
                             {exitIpText(exit)} · {exit.label} · {stockSampleWizard.isSampleStandbyExit(exit.id)
                               ? stockSampleWizard.sampleBadgeLabel(lang.startsWith("zh"))
-                              : copy.oneClick.exitAssignmentStatus(exitStatusText(exit))}
+                              : copy.oneClick.exitAssignmentStatus(standbyExitStatusText(exit))}
                           </option>
                         ))}
                       </select>

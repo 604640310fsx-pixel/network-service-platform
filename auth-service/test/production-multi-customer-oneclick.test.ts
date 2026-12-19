@@ -858,14 +858,11 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       db,
     );
 
-    // Seed 2 fresh poll ticks on R1 & R2 so routing evidence is ready & idle
-    for (const [nid, rSrv] of [
-      [r1Id, relay1],
-      [r2Id, relay2],
-    ] as const) {
-      const inbs = await xuiClient.listInbounds({ baseUrl: rSrv.baseUrl, apiToken: rSrv.apiToken });
-      recordNodePollEvidence(db, nid, inbs, now0.getTime() - 15_000);
-      recordNodePollEvidence(db, nid, inbs, now0.getTime());
+    // Seed poll ticks ONLY on existing R1; newly added vanilla R2 will be primed solely via Web UI "测试连接" (/nodes/:id/test)!
+    {
+      const inbs = await xuiClient.listInbounds({ baseUrl: relay1.baseUrl, apiToken: relay1.apiToken });
+      recordNodePollEvidence(db, r1Id, inbs, now0.getTime() - 15_000);
+      recordNodePollEvidence(db, r1Id, inbs, now0.getTime());
     }
 
     // 4. Configure Stage2/3 local fnOS signing & dynamic multi-exit 4-end SSH transport
@@ -1063,6 +1060,16 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       cookie: session.cookie,
       "x-csrf-token": session.csrfToken,
     };
+
+    // Clicking "测试连接" once on a newly added empty 3x-ui relay immediately primes routingEvidence='ready'!
+    const testR2Res = await builtApp.inject({
+      method: "POST",
+      url: `/api/admin/traffic/nodes/${r2Id}/test`,
+      headers: adminHeaders,
+      payload: {},
+    });
+    assert.equal(testR2Res.statusCode, 200, testR2Res.body);
+    assert.equal(testR2Res.json().ok, true);
 
     // 5. Warehouse pre-flashes 2 XR30 stock routers & 2 Feishu bots BEFORE any customer order exists!
     const dev1Id = randomUUID();
@@ -1473,6 +1480,26 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       { hostId: 3, carrierExitId: 302, egressIp: "203.0.113.33", srv: exit3, ref: "exit_3_token" },
       { hostId: 4, carrierExitId: 401, egressIp: "203.0.113.44", srv: exit4, ref: "exit_4_token" },
     ]);
+    // Configure E4 (id=401) as a shared hot-standby carrier (max_accounts=16) already backing up 3 other accounts,
+    // proving shared hot-standby scales beyond the legacy 3-account cap without forcing 1:1 standby server purchases!
+    db.prepare("UPDATE residential_exits SET allocation_mode = 'shared', max_accounts = 16 WHERE id = 401").run();
+    for (const priorIdx of [1, 2, 3]) {
+      const priorAcctId = Number(
+        db.prepare(
+          `INSERT INTO traffic_accounts (
+             account_key, display_name, status, monthly_quota_bytes, extra_quota_bytes,
+             cycle_days, cycle_started_at, created_at, updated_at
+           ) VALUES (?, ?, 'active', 0, 0, 30, ?, ?, ?)`,
+        ).run(`prior-sb-${priorIdx}`, `Prior Standby ${priorIdx}`, nowIso, nowIso, nowIso).lastInsertRowid,
+      );
+      db.prepare(
+        `INSERT INTO traffic_account_bindings (
+           account_id, node_id, inbound_id, inbound_port, client_uuid, client_email,
+           role, exit_group_key, desired_exit_group_key, remote_enabled, created_at, updated_at
+         ) VALUES (?, ?, 1, 443, ?, ?, 'backup', 'exit-wg-4', 'exit-wg-4', 0, ?, ?)`,
+      ).run(priorAcctId, r1Id, randomUUID(), `prior-sb-${priorIdx}@nsp.test`, nowIso, nowIso);
+    }
+
     const cust2 = await completeCustomerOnboarding({
       orderIdx: 2,
       primaryExitId: 301,

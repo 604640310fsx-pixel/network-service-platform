@@ -2130,6 +2130,23 @@ export async function testXuiNodeConnection(
   try {
     const auth = decryptNodeAuth(row, options.encKeyring);
     const result = await options.xuiClient.testConnection(auth);
+    try {
+      if (typeof options.xuiClient.listInbounds === "function") {
+        const inbounds = await options.xuiClient.listInbounds(auth);
+        const nowMs = Date.parse(nowIso);
+        recordNodePollEvidence(options.database, nodeId, inbounds, nowMs);
+        recordNodeClientRawSpeeds(options.database, nodeId, inbounds, nowMs);
+        options.database
+          .prepare(
+            `UPDATE xui_nodes
+             SET last_sync_status = 'ok', last_synced_at = ?, last_sync_error = NULL, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(nowIso, nowIso, nodeId);
+      }
+    } catch {
+      // Non-fatal for lightweight test stubs that only implement testConnection.
+    }
     if (
       (row.relay_ip === null || row.relay_ip.trim() === "") &&
       row.relay_domain !== null &&

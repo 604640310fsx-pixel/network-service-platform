@@ -5942,7 +5942,7 @@ function readRouterCapacity(database: DatabaseConnection, exit: ExitRow,
     }
   }
   const exclusive = exit.allocation_mode === "exclusive";
-  const limit = exclusive ? 1 : use === "primary" ? Math.min(2, exit.max_accounts) : 3;
+  const limit = exclusive ? 1 : use === "primary" ? Math.min(2, exit.max_accounts) : Math.max(3, exit.max_accounts);
   return { egressIp, use, exclusive, limit,
     existingAccounts: [...occupants].map(([accountId, exclusive]) => ({ accountId, exclusive })) };
 }
