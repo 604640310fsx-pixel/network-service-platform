@@ -606,10 +606,7 @@ function evaluateSinglePinnedJumpAccess(
       throw new TrafficControlDomainError(409, "residential_management_jump_required");
     }
     normalizedPinnedUrl = normalizeXuiBaseUrl(pinnedJump.managementBaseUrl, allowLoopback).toString();
-    const normalizedDirectUrl = normalizeXuiBaseUrl(host.managementBaseUrl, allowLoopback).toString();
-    if (normalizedPinnedUrl === normalizedDirectUrl) {
-      throw new TrafficControlDomainError(409, "residential_management_jump_invalid");
-    }
+    normalizeXuiBaseUrl(host.managementBaseUrl, allowLoopback);
     computedPinnedTargetSha256 = routerManagementTarget({ baseUrl: normalizedPinnedUrl, apiToken: "" });
     if (
       pinnedJump.managementTargetSha256 &&

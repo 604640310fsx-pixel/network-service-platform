@@ -737,7 +737,7 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
               carrierExitId: h.carrierExitId,
               egressIp: h.egressIp,
               authoritativeRegion: "US",
-              managementBaseUrl: h.srv.baseUrl,
+              managementBaseUrl: h.hostId === 3 ? jumpBaseUrl : h.srv.baseUrl,
               managementApiTokenRef: h.ref,
               managementWhitelist: {
                 jumpId: "r11-jump",
@@ -858,12 +858,7 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
       db,
     );
 
-    // Seed poll ticks ONLY on existing R1; newly added vanilla R2 will be primed solely via Web UI "测试连接" (/nodes/:id/test)!
-    {
-      const inbs = await xuiClient.listInbounds({ baseUrl: relay1.baseUrl, apiToken: relay1.apiToken });
-      recordNodePollEvidence(db, r1Id, inbs, now0.getTime() - 15_000);
-      recordNodePollEvidence(db, r1Id, inbs, now0.getTime());
-    }
+    // Intentionally leave R1 with ZERO pre-seeded poll ticks (cold-start auth-service!) and prime R2 via /nodes/:id/test!
 
     // 4. Configure Stage2/3 local fnOS signing & dynamic multi-exit 4-end SSH transport
     const authSignKp = generateKeyPairSync("ed25519");

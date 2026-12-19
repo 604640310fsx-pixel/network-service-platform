@@ -406,7 +406,7 @@ def main() -> int:
 
     res = subprocess.run(
         [
-            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+            "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
             "-i", args.ssh_identity, "-p", str(args.ssh_port),
             args.ssh_target.strip(),
             f"python3 -c {shlex.quote(REMOTE_RELAY_BOOTSTRAP_PY)}",

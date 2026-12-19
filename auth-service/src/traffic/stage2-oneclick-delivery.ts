@@ -22,7 +22,7 @@ const execFileAsync = promisify(execFile);
 
 export const STAGE2_CLAIM_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ" as const;
 export const STAGE2_CLAIM_CODE_LENGTH = 20 as const;
-export const STAGE2_DEFAULT_CLAIM_TTL_SEC = 1800 as const;
+export const STAGE2_DEFAULT_CLAIM_TTL_SEC = 30 * 24 * 3600;
 export const STAGE2_DEFAULT_CLAIM_MAX_ATTEMPTS = 5 as const;
 
 const HEX_64_RE = /^[a-f0-9]{64}$/;

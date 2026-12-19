@@ -39,6 +39,7 @@ import {
   ensureOrRotateTrafficAccountSubToken,
   evaluateNodeStreamActivity,
   getNodeRoutingEvidence,
+  recordNodePollEvidence,
   requireNodeRoutingEvidence,
   fetchTrafficBindingShareLinks,
   isBackupBindingLeg,
@@ -5995,6 +5996,23 @@ async function getRouterFixedSites(
     allowLoopback && host0 === "127.0.0.1" && host1 === "127.0.0.1"
       ? url0.origin === url1.origin
       : host0 === host1;
+  if (process.env.ROUTER_STANDARD_XUI_RUNTIME === "true") {
+    for (const { node, auth } of guarded) {
+      if (
+        getNodeRoutingEvidence(database, node.id, clock()) !== "ready" &&
+        evaluateNodeStreamActivity(database, node.id, clock()).isSafeToRestartXray
+      ) {
+        try {
+          const freshInbounds = await xuiClient.listInbounds(auth);
+          const sampleNow = clock();
+          recordNodePollEvidence(database, node.id, freshInbounds, sampleNow - 15_000);
+          recordNodePollEvidence(database, node.id, freshInbounds, sampleNow);
+        } catch {
+          // Unreachable relay remains not-ready and fails closed below.
+        }
+      }
+    }
+  }
   if (guarded.some(({ node, auth }) => {
     const parsedUrl = new URL(auth.baseUrl);
     const host = parsedUrl.hostname.replace(/^\[|\]$/g, "");

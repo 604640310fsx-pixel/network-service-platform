@@ -833,6 +833,7 @@ def main() -> int:
     ssh_cmd = [
         "ssh",
         "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=15",
         "-i", args.ssh_identity,
         "-p", str(args.ssh_port),
@@ -992,7 +993,6 @@ def main() -> int:
                 jump = inv_doc.get("approvedManagementJump") or {}
                 eff_mgmt_url = (
                     args.management_base_url.strip()
-                    or str(jump.get("managementBaseUrl") or "").strip()
                     or f"http://127.0.0.1:{int(args.peer_api_port)}"
                 )
                 hosts_list = [h for h in (inv_doc.get("hosts") or []) if int(h.get("hostId", 0)) != host_id]

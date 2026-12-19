@@ -19,6 +19,7 @@ Supports two clean modes:
        - Enrolls directly into NSP via `--register-sqlite <db_path>` or `--register-api-url`!
 """
 import argparse
+import atexit
 import base64
 import datetime
 import hashlib
@@ -26,9 +27,11 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import uuid
 
@@ -184,6 +187,13 @@ def main() -> int:
     ]
     if args.known_hosts_file:
         ssh_base.extend(["-o", f"UserKnownHostsFile={args.known_hosts_file}", "-o", "StrictHostKeyChecking=yes"])
+    else:
+        # Warehouse batch flashing connects to multiple distinct routers at 192.168.6.1/192.168.1.1;
+        # isolate per-run known_hosts so Router #2..#N never fails due to Router #1's cached host key!
+        eph_kh_dir = tempfile.mkdtemp(prefix="xr30-flash-kh-")
+        atexit.register(shutil.rmtree, eph_kh_dir, True)
+        eph_kh = os.path.join(eph_kh_dir, "known_hosts")
+        ssh_base.extend(["-o", f"UserKnownHostsFile={eph_kh}", "-o", "StrictHostKeyChecking=accept-new"])
     target = f"root@{args.router_host.strip()}"
 
     def upload_bytes(remote_path: str, data: bytes, mode_octal: str):
