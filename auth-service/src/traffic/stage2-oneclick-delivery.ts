@@ -8,7 +8,21 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { DatabaseConnection } from "../db.js";
@@ -144,6 +158,7 @@ export interface Stage2RemoteFnosSshConfig {
   readonly retryClaimSyncCommand?: string;
   readonly fiveEndStatusCommand?: string;
   readonly pushOuterConfigCommand?: string;
+  readonly stageFeishuPoolCredCommand?: string;
   readonly timeoutMs?: number;
   readonly testExecutor?: Stage2RemoteSshExecutor;
 }
@@ -765,6 +780,98 @@ export function registerFeishuAppPool(
     throw new TrafficControlDomainError(409, "feishu_app_pool_conflict");
   }
   return listFeishuAppPool(db).find((a) => a.appIdSha256 === appIdSha256)!;
+}
+
+export async function stageFeishuAppPoolCredentialToFnos(
+  runtime: Stage2LocalDeployRuntimeConfig | null | undefined,
+  input: {
+    readonly appId: string;
+    readonly appSecret: string;
+  },
+): Promise<{
+  readonly appIdSha256: string;
+  readonly credRef: string;
+  readonly stagedOnFnos: boolean;
+}> {
+  const appId = input.appId.trim();
+  const appSecret = input.appSecret.trim();
+  if (!/^cli_[a-zA-Z0-9_-]{6,64}$/.test(appId) || appSecret.length < 8 || appSecret.length > 256 || /\s/.test(appSecret)) {
+    throw new TrafficControlDomainError(400, "invalid_feishu_app_credentials");
+  }
+  const appIdSha256 = sha256Hex(appId);
+  const credRef = `feishu_app_${appIdSha256.slice(0, 16)}.secret.json`;
+  if (!runtime) {
+    return { appIdSha256, credRef, stagedOnFnos: false };
+  }
+  const liveRuntime = resolveLiveStage2DeliveryRuntime(runtime);
+  if (liveRuntime.remoteFnosSsh) {
+    const r = liveRuntime.remoteFnosSsh;
+    const derivedStageCmd = r.stageFeishuPoolCredCommand
+      ? r.stageFeishuPoolCredCommand
+      : r.receiveDeployUnitCommand.endsWith("receive-deploy-unit")
+        ? `${r.receiveDeployUnitCommand.slice(0, -"receive-deploy-unit".length)}stage-feishu-pool-cred`
+        : "";
+    if (!derivedStageCmd || !isSafeForcedCommandLiteral(derivedStageCmd)) {
+      throw new TrafficControlDomainError(409, "fnos_stage_pool_cred_command_unconfigured");
+    }
+    const sshRes = await runHardenedPinnedSshForcedCommand({
+      sshBin: r.sshBin,
+      sshUser: r.sshUser,
+      sshHost: r.sshHost,
+      sshPort: r.sshPort,
+      identityFilePath: r.identityFilePath,
+      knownHostsFilePath: r.knownHostsFilePath,
+      forcedCommandLiteral: derivedStageCmd,
+      stdinJson: JSON.stringify({
+        schema_version: 1,
+        kind: "xr30_fnos_stage_pool_cred_v1",
+        app_id: appId,
+        app_secret: appSecret,
+        app_id_sha256: appIdSha256,
+      }),
+      timeoutMs: r.timeoutMs ?? 20_000,
+      testExecutor: r.testExecutor,
+    });
+    const lastLine = sshRes.stdout.trim().split(/\r?\n/).pop() ?? "";
+    let doc: Record<string, unknown> | null = null;
+    try {
+      doc = lastLine ? (JSON.parse(lastLine) as Record<string, unknown>) : null;
+    } catch {
+      doc = null;
+    }
+    if (sshRes.exitCode !== 0 || doc?.ok !== true || doc.app_id_sha256 !== appIdSha256) {
+      throw new TrafficControlDomainError(502, "fnos_stage_feishu_cred_failed");
+    }
+    return { appIdSha256, credRef, stagedOnFnos: true };
+  }
+
+  if (liveRuntime.credsRoot) {
+    const poolDir = join(liveRuntime.credsRoot, "_pool");
+    mkdirSync(poolDir, { recursive: true, mode: 0o700 });
+    chmodSync(poolDir, 0o700);
+    const secretRaw = `${JSON.stringify({ app_id: appId, app_secret: appSecret, app_id_sha256: appIdSha256 }, null, 2)}\n`;
+    for (const targetDir of [poolDir, liveRuntime.credsRoot]) {
+      const targetPath = join(targetDir, credRef);
+      const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+      const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+      try {
+        writeSync(fd, Buffer.from(secretRaw, "utf8"));
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        renameSync(tmpPath, targetPath);
+        chmodSync(targetPath, 0o600);
+      } catch (err) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {}
+        throw err;
+      }
+    }
+    return { appIdSha256, credRef, stagedOnFnos: true };
+  }
+  return { appIdSha256, credRef, stagedOnFnos: false };
 }
 
 export function lookupStage2RequestIdempotency(
@@ -2329,6 +2436,10 @@ export function loadTrustedStage2DeliveryConfig(
       typeof r.pushOuterConfigCommand === "string" && r.pushOuterConfigCommand.trim()
         ? r.pushOuterConfigCommand.trim()
         : undefined;
+    const stageFeishuPoolCredCommand =
+      typeof r.stageFeishuPoolCredCommand === "string" && r.stageFeishuPoolCredCommand.trim()
+        ? r.stageFeishuPoolCredCommand.trim()
+        : undefined;
     if (
       sshBin !== "/usr/bin/ssh" ||
       !SAFE_SSH_USER_RE.test(sshUser) ||
@@ -2339,7 +2450,8 @@ export function loadTrustedStage2DeliveryConfig(
       !isSafeForcedCommandLiteral(receiveDeployUnitCommand) ||
       (retryClaimSyncCommand !== undefined && !isSafeForcedCommandLiteral(retryClaimSyncCommand)) ||
       (fiveEndStatusCommand !== undefined && !isSafeForcedCommandLiteral(fiveEndStatusCommand)) ||
-      (pushOuterConfigCommand !== undefined && !isSafeForcedCommandLiteral(pushOuterConfigCommand))
+      (pushOuterConfigCommand !== undefined && !isSafeForcedCommandLiteral(pushOuterConfigCommand)) ||
+      (stageFeishuPoolCredCommand !== undefined && !isSafeForcedCommandLiteral(stageFeishuPoolCredCommand))
     ) {
       throw new Error("stage2_oneclick_delivery.remoteFnosSsh parameters invalid");
     }
@@ -2359,6 +2471,7 @@ export function loadTrustedStage2DeliveryConfig(
       ...(retryClaimSyncCommand ? { retryClaimSyncCommand } : {}),
       ...(fiveEndStatusCommand ? { fiveEndStatusCommand } : {}),
       ...(pushOuterConfigCommand ? { pushOuterConfigCommand } : {}),
+      ...(stageFeishuPoolCredCommand ? { stageFeishuPoolCredCommand } : {}),
       ...(typeof r.timeoutMs === "number" && Number.isSafeInteger(r.timeoutMs) && r.timeoutMs > 0
         ? { timeoutMs: r.timeoutMs }
         : {}),

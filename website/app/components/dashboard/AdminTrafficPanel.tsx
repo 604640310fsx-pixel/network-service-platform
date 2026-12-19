@@ -1,5 +1,6 @@
 import { QRCodeSVG } from "qrcode.react";
 import { RouterDeliveryControls, routerDeliveryPhaseLabel } from "./RouterDeliveryControls";
+import { Xr30QuickExpandDrawer } from "./Xr30QuickExpandDrawer";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   addAdminTrafficAccountBinding,
@@ -5262,6 +5263,20 @@ export function AdminTrafficPanel({
                                 ? `检测到未确认的同单提交 (${pendingStage2Request.displayName || pendingStage2Request.requestId.slice(0, 8)})：重新提交相同资料将原单幂等续接，不会重复建单。`
                                 : `Pending one-click submission detected (${pendingStage2Request.requestId.slice(0, 8)}): re-submitting identical details resumes the same order without duplicates.`}
                             </p>
+                          )}
+                          {!noRemoteWrites && (
+                            <div className="dash-traffic-span-12">
+                              <Xr30QuickExpandDrawer
+                                csrfToken={csrfToken}
+                                chinese={lang.startsWith("zh")}
+                                nodes={overview?.nodes ?? []}
+                                hasExistingFeishuBot={(overview?.feishuAppPool?.length ?? 0) > 0}
+                                onOverviewUpdated={(next) => setOverview(next)}
+                                onPoolsUpdated={(pools) => setOverview((prev) => (prev ? { ...prev, ...pools } : prev))}
+                                onSelectDevice={(devId) => setOneClickInventoryDeviceId(devId)}
+                                onSelectFeishuBot={(appSha) => setOneClickFeishuAppSha(appSha)}
+                              />
+                            </div>
                           )}
                         </div>
                       )}

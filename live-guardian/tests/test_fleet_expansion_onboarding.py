@@ -222,6 +222,62 @@ class TestFleetExpansionOnboarding(unittest.TestCase):
             pub_from_priv = prov_relay._resolve_local_ssh_pubkey(priv)
             self.assertEqual(pub_from_priv.split()[:2], pub_from_file.split()[:2])
 
+    def test_alert_relay_tailnet_tokenless_path_and_fnos_pool_cred_staging(self):
+        import hashlib
+        import subprocess as sp
+        import stage4_bot2_alert_relay as alert_relay
+
+        self.assertEqual(alert_relay._parse_alert_post_path("/alert"), (True, "", ""))
+        self.assertEqual(alert_relay._parse_alert_post_path("/stage4-alert"), (True, "", ""))
+        self.assertEqual(alert_relay._parse_alert_post_path("/alert/tok123"), (True, "", "tok123"))
+        self.assertEqual(alert_relay._parse_alert_post_path("/alert/xr30-c2/tok123"), (True, "xr30-c2", "tok123"))
+
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = os.path.realpath(raw_td)
+            os.chmod(td, 0o700)
+            for sub in ("tenants", "creds", "staging", "config", "routes"):
+                p = os.path.join(td, sub)
+                os.makedirs(p, mode=0o700)
+                os.chmod(p, 0o700)
+            for f in ("config/trust.json", "config/ledger.json", "routes/menu.json", "routes/disp.py"):
+                fp = os.path.join(td, f)
+                with open(fp, "w", encoding="utf-8") as fh:
+                    fh.write("{}\n")
+                os.chmod(fp, 0o600)
+
+            app_id = "cli_test_web_bot_3"
+            app_sha = hashlib.sha256(app_id.encode("utf-8")).hexdigest()
+            pr = sp.run(
+                [
+                    sys.executable,
+                    os.path.join(LG_BIN, "fnos_stage4_forced_cmd.py"),
+                    "--action", "stage-feishu-pool-cred",
+                    "--tenants-root", os.path.join(td, "tenants"),
+                    "--creds-root", os.path.join(td, "creds"),
+                    "--staging-dir", os.path.join(td, "staging"),
+                    "--trust-keys-file", os.path.join(td, "config/trust.json"),
+                    "--deploy-ledger-file", os.path.join(td, "config/ledger.json"),
+                    "--routes-file", os.path.join(td, "routes/menu.json"),
+                    "--dispatcher-script", os.path.join(td, "routes/disp.py"),
+                ],
+                input=json.dumps({
+                    "schema_version": 1,
+                    "kind": "xr30_fnos_stage_pool_cred_v1",
+                    "app_id": app_id,
+                    "app_secret": "sec_super_secret_999",
+                    "app_id_sha256": app_sha,
+                }),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            out = json.loads(pr.stdout.strip())
+            self.assertTrue(out["ok"])
+            self.assertNotIn("sec_super_secret_999", pr.stdout)
+            staged_p = os.path.join(td, "creds", "_pool", f"feishu_app_{app_sha[:16]}.secret.json")
+            self.assertTrue(os.path.isfile(staged_p))
+            self.assertEqual(os.stat(staged_p).st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

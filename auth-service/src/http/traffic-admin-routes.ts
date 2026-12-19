@@ -1,4 +1,12 @@
+import { execFile as execFileCb } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFileCb);
 import { readRouterDelivery, type RouterDeliveryCommand, type RouterDeliveryState } from "../traffic/router-onboarding-state.js";
 import { readRouterMeterAuth } from "../traffic/traffic-service.js";
 import { readBoundRouterPlan, readRouterActivations, type ReadRouterDeviceObservation } from "../traffic/router-device-activation.js";
@@ -157,6 +165,7 @@ import {
   reissueStage2GroupClaimCode,
   resolveAssignedXr30DeviceDelivery,
   retryStage2PostClaimSync,
+  stageFeishuAppPoolCredentialToFnos,
   type Stage2LocalDeployRuntimeConfig,
 } from "../traffic/stage2-oneclick-delivery.js";
 import {
@@ -4686,6 +4695,33 @@ export function registerTrafficAdminHttpRoutes(
     }
   });
 
+  function resolveLiveGuardianBinScript(scriptName: string): string {
+    const hereDir = dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      resolve(hereDir, "../../../live-guardian/bin", scriptName),
+      resolve(hereDir, "../../../../live-guardian/bin", scriptName),
+    ];
+    for (const c of candidates) {
+      if (existsSync(c)) return c;
+    }
+    throw new TrafficControlDomainError(503, "ops_script_not_found");
+  }
+
+  function resolveMainSqliteFilePath(): string {
+    try {
+      const rows = dependencies.database.prepare("PRAGMA database_list").all() as Array<{
+        readonly name?: string;
+        readonly file?: string;
+      }>;
+      const mainRow = rows.find((r) => r.name === "main" && typeof r.file === "string" && r.file.length > 0 && r.file !== ":memory:");
+      if (mainRow?.file) return mainRow.file;
+    } catch {}
+    if (process.env.DB_PATH && process.env.DB_PATH !== ":memory:") {
+      return process.env.DB_PATH;
+    }
+    throw new TrafficControlDomainError(409, "persistent_sqlite_path_required");
+  }
+
   app.post<{ Body: unknown }>("/api/admin/traffic/feishu-apps", async (request, reply) => {
     setNoStore(reply);
     const auth = authorizeAdmin(request, dependencies);
@@ -4694,10 +4730,53 @@ export function registerTrafficAdminHttpRoutes(
       return reply.code(403).send(errorBody("csrf_invalid"));
     }
     const body = plainObject(request.body);
+    if (!body || typeof body.botName !== "string") {
+      return reply.code(400).send(errorBody("invalid_request"));
+    }
+
+    // Mode A: 1-Click Web UI registration with plain { botName, appId, appSecret } -> auto-stages 0600 on fnOS _pool/
+    if (typeof body.appId === "string" && typeof body.appSecret === "string") {
+      try {
+        const existingPool = listFeishuAppPool(dependencies.database);
+        const rawTenantKey =
+          typeof body.enterpriseTenantKey === "string" && body.enterpriseTenantKey.trim()
+            ? body.enterpriseTenantKey.trim()
+            : existingPool[0]?.enterpriseTenantKey ?? "nsp-enterprise";
+        const rawAdmins = Array.isArray(body.adminOpenIds) && body.adminOpenIds.every((id) => typeof id === "string")
+          ? (body.adminOpenIds as string[]).map((s) => s.trim()).filter(Boolean)
+          : [];
+        const effectiveAdmins = rawAdmins.length > 0 ? rawAdmins : [...(existingPool[0]?.adminOpenIds ?? [])];
+        if (effectiveAdmins.length === 0) {
+          return reply.code(400).send(errorBody("admin_open_id_required_for_first_bot"));
+        }
+        const staged = await stageFeishuAppPoolCredentialToFnos(stage2DeliveryRuntime, {
+          appId: body.appId,
+          appSecret: body.appSecret,
+        });
+        const appItem = registerFeishuAppPool(
+          dependencies.database,
+          {
+            appIdSha256: staged.appIdSha256,
+            botName: body.botName,
+            enterpriseTenantKey: rawTenantKey,
+            adminOpenIds: effectiveAdmins,
+            credRef: staged.credRef,
+          },
+          deliveryClock().toISOString(),
+        );
+        return reply.code(200).send({
+          feishuApp: appItem,
+          stagedOnFnos: staged.stagedOnFnos,
+          feishuAppPool: listFeishuAppPool(dependencies.database),
+        });
+      } catch (error) {
+        return domainErrorReply(error, reply);
+      }
+    }
+
+    // Mode B: Legacy pre-staged { appIdSha256, botName, enterpriseTenantKey, adminOpenIds, credRef }
     if (
-      !body ||
       typeof body.appIdSha256 !== "string" ||
-      typeof body.botName !== "string" ||
       typeof body.enterpriseTenantKey !== "string" ||
       !Array.isArray(body.adminOpenIds) ||
       !body.adminOpenIds.every((id) => typeof id === "string") ||
@@ -4722,6 +4801,253 @@ export function registerTrafficAdminHttpRoutes(
       return domainErrorReply(error, reply);
     }
   });
+
+  // 1-Click Web UI: Bootstrap 3x-ui Relay for XR30 (4-end + fnOS outer probe + whitelist IP across all US exit firewalls + prime connection)
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/api/admin/traffic/nodes/:id/bootstrap-xr30-relay",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      if (blockIfNoRemoteWrites(reply)) return;
+      const nodeId = positiveId(request.params.id);
+      const body = plainObject(request.body) ?? {};
+      if (!nodeId) return reply.code(400).send(errorBody("invalid_request"));
+      try {
+        const nodeRow = dependencies.database
+          .prepare("SELECT id, code, relay_ip, public_host FROM xui_nodes WHERE id = ? LIMIT 1")
+          .all(nodeId)[0] as
+          | { readonly id: number; readonly code: string; readonly relay_ip: string | null; readonly public_host: string | null }
+          | undefined;
+        if (!nodeRow) return reply.code(404).send(errorBody("node_not_found"));
+        const rawHost =
+          typeof body.sshHost === "string" && body.sshHost.trim()
+            ? body.sshHost.trim()
+            : (nodeRow.relay_ip ?? nodeRow.public_host ?? "").trim();
+        if (!rawHost || /^127\./.test(rawHost) || !/^[A-Za-z0-9._-]+$/.test(rawHost)) {
+          return reply.code(400).send(errorBody("relay_ssh_host_required"));
+        }
+        const sshPort =
+          typeof body.sshPort === "number" && Number.isSafeInteger(body.sshPort) && body.sshPort >= 1 && body.sshPort <= 65535
+            ? body.sshPort
+            : 22;
+        const sshUser =
+          typeof body.sshUser === "string" && /^[a-z0-9_][a-z0-9_.-]{0,31}$/.test(body.sshUser.trim())
+            ? body.sshUser.trim()
+            : "root";
+        const remoteDbPath =
+          typeof body.remoteDbPath === "string" && body.remoteDbPath.trim().startsWith("/")
+            ? body.remoteDbPath.trim()
+            : "/etc/x-ui/x-ui.db";
+        const scriptPath = resolveLiveGuardianBinScript("provision_relay_for_xr30.py");
+        const dbPath = resolveMainSqliteFilePath();
+        const credsDir = process.env.CREDENTIALS_DIRECTORY ?? "";
+        const args = [
+          scriptPath,
+          "--ssh-target",
+          `${sshUser}@${rawHost}`,
+          "--ssh-port",
+          String(sshPort),
+          "--node-id",
+          String(nodeId),
+          "--remote-db-path",
+          remoteDbPath,
+          "--register-sqlite",
+          dbPath,
+          ...(credsDir ? ["--register-creds-dir", credsDir] : []),
+        ];
+        const { stdout } = await execFileAsync("python3", args, { timeout: 150_000, maxBuffer: 2 * 1024 * 1024 });
+        const bootstrap = JSON.parse(stdout.trim()) as Record<string, unknown>;
+        try {
+          await testXuiNodeConnection(serviceOptions, nodeId);
+        } catch {}
+        return reply.code(200).send({
+          ok: true,
+          bootstrap,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        if (error instanceof TrafficControlDomainError) return domainErrorReply(error, reply);
+        return reply.code(502).send(errorBody("relay_xr30_bootstrap_failed"));
+      }
+    },
+  );
+
+  // 1-Click Web UI: Bootstrap brand-new US Residential Exit VPS (WireGuard + Unbound + BBR + Daily :51828 + nftables + R11 Jump + fnOS + SQLite)
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/residential-exits/bootstrap-us-host",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      if (blockIfNoRemoteWrites(reply)) return;
+      const body = plainObject(request.body);
+      if (!body || typeof body.sshHost !== "string") {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const sshHost = body.sshHost.trim();
+      if (isIP(sshHost) !== 4 || sshHost.startsWith("127.")) {
+        return reply.code(400).send(errorBody("invalid_exit_ipv4"));
+      }
+      const sshPort =
+        typeof body.sshPort === "number" && Number.isSafeInteger(body.sshPort) && body.sshPort >= 1 && body.sshPort <= 65535
+          ? body.sshPort
+          : 22;
+      const sshUser =
+        typeof body.sshUser === "string" && /^[a-z0-9_][a-z0-9_.-]{0,31}$/.test(body.sshUser.trim())
+          ? body.sshUser.trim()
+          : "root";
+      const label = typeof body.label === "string" && body.label.trim() ? body.label.trim().slice(0, 64) : "";
+      const region = typeof body.region === "string" && body.region.trim() ? body.region.trim().slice(0, 32) : "US-LA";
+      const isp = typeof body.isp === "string" && body.isp.trim() ? body.isp.trim().slice(0, 48) : "AT&T Fiber";
+      const allocationMode = body.allocationMode === "shared" ? "shared" : "exclusive";
+      const maxAccounts =
+        typeof body.maxAccounts === "number" && Number.isSafeInteger(body.maxAccounts) && body.maxAccounts >= 1 && body.maxAccounts <= 32
+          ? body.maxAccounts
+          : 16;
+      const standbyWgOnly = body.standbyWgOnly === true;
+      try {
+        const scriptPath = resolveLiveGuardianBinScript("provision_us_residential_exit.py");
+        const dbPath = resolveMainSqliteFilePath();
+        const credsDir = process.env.CREDENTIALS_DIRECTORY ?? "";
+        if (!credsDir) {
+          return reply.code(409).send(errorBody("credentials_directory_required"));
+        }
+        const args = [
+          scriptPath,
+          "--ssh-target",
+          `${sshUser}@${sshHost}`,
+          "--ssh-port",
+          String(sshPort),
+          ...(label ? ["--label", label] : []),
+          "--region",
+          region,
+          "--isp",
+          isp,
+          "--allocation-mode",
+          allocationMode,
+          "--max-accounts",
+          String(maxAccounts),
+          ...(standbyWgOnly ? ["--standby-wg-only"] : []),
+          "--register-sqlite",
+          dbPath,
+          "--register-creds-dir",
+          credsDir,
+          "--register-jump-targets",
+        ];
+        const { stdout } = await execFileAsync("python3", args, { timeout: 360_000, maxBuffer: 2 * 1024 * 1024 });
+        const bootstrap = JSON.parse(stdout.trim()) as Record<string, unknown>;
+        return reply.code(200).send({
+          ok: true,
+          bootstrap,
+          ...buildOverviewPayload(),
+        });
+      } catch (error) {
+        if (error instanceof TrafficControlDomainError) return domainErrorReply(error, reply);
+        return reply.code(502).send(errorBody("us_exit_bootstrap_failed"));
+      }
+    },
+  );
+
+  // 1-Click Web UI: Flash local Ethernet-connected Kwrt XR30 & enroll into inventory + return one-time Wi-Fi sticker card
+  app.post<{ Body: unknown }>(
+    "/api/admin/traffic/xr30-inventory/flash-local",
+    async (request, reply) => {
+      setNoStore(reply);
+      const auth = authorizeAdmin(request, dependencies);
+      if (!auth.ok) return reply.code(auth.statusCode).send(errorBody(auth.code));
+      if (!verifyAdminCsrf(request, dependencies, auth.admin.sessionTokenHash)) {
+        return reply.code(403).send(errorBody("csrf_invalid"));
+      }
+      if (blockIfNoRemoteWrites(reply)) return;
+      const body = plainObject(request.body);
+      if (!body || typeof body.label !== "string" || !body.label.trim()) {
+        return reply.code(400).send(errorBody("invalid_request"));
+      }
+      const routerHost =
+        typeof body.routerHost === "string" && body.routerHost.trim() ? body.routerHost.trim() : "192.168.6.1";
+      if (isIP(routerHost) !== 4) {
+        return reply.code(400).send(errorBody("invalid_router_lan_ip"));
+      }
+      const defaultAuthUrl =
+        typeof body.authUrl === "string" && body.authUrl.trim()
+          ? body.authUrl.trim()
+          : dependencies.publicWebOrigin && dependencies.publicWebOrigin.startsWith("https://")
+            ? dependencies.publicWebOrigin
+            : "https://stage4-auth.invalid:44943";
+      const allowPublicWebpki =
+        typeof body.allowPublicWebpki === "boolean"
+          ? body.allowPublicWebpki
+          : !defaultAuthUrl.includes(".invalid");
+      const credsDir = process.env.CREDENTIALS_DIRECTORY ?? "";
+      let caCertFile = "";
+      if (!allowPublicWebpki && credsDir) {
+        for (const cand of ["router_device_tls_ca.crt", "router_preflight_tls_ca.crt"]) {
+          const p = join(credsDir, cand);
+          if (existsSync(p)) {
+            caCertFile = p;
+            break;
+          }
+        }
+      }
+      const tmpCardDir = mkdtempSync(join(tmpdir(), "xr30-card-"));
+      const cardFile = join(tmpCardDir, "card.json");
+      try {
+        const scriptPath = resolveLiveGuardianBinScript("flash_and_enroll_xr30.py");
+        const dbPath = resolveMainSqliteFilePath();
+        const fnosAlertPort = stage2DeliveryRuntime?.isolatedNonProdTailscaleWorkerPort ? 28473 : 28473;
+        const fnosAlertHost =
+          stage2DeliveryRuntime?.workerFnosEndpoint
+            ? new URL(stage2DeliveryRuntime.workerFnosEndpoint).hostname
+            : "100.99.104.108";
+        const args = [
+          scriptPath,
+          "--router-host",
+          routerHost,
+          "--label",
+          body.label.trim().slice(0, 64),
+          "--auth-url",
+          defaultAuthUrl,
+          ...(allowPublicWebpki ? ["--allow-public-webpki"] : []),
+          ...(caCertFile ? ["--ca-cert-file", caCertFile] : []),
+          ...(typeof body.connectIp === "string" && body.connectIp.trim() ? ["--connect-ip", body.connectIp.trim()] : []),
+          "--fnos-alert-url",
+          `http://${fnosAlertHost}:${fnosAlertPort}/alert`,
+          ...(stage2DeliveryRuntime?.isolatedNonProdTailscaleWorkerPort
+            ? ["--isolated-nonprod-worker-port", String(stage2DeliveryRuntime.isolatedNonProdTailscaleWorkerPort)]
+            : []),
+          ...(typeof body.livePsk === "string" && body.livePsk.trim() ? ["--live-psk", body.livePsk.trim()] : []),
+          ...(typeof body.dailyPsk === "string" && body.dailyPsk.trim() ? ["--daily-psk", body.dailyPsk.trim()] : []),
+          "--output-customer-card-file",
+          cardFile,
+          "--register-sqlite",
+          dbPath,
+        ];
+        const { stdout } = await execFileAsync("python3", args, { timeout: 180_000, maxBuffer: 2 * 1024 * 1024 });
+        const flashed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+        const customerCard = existsSync(cardFile)
+          ? (JSON.parse(readFileSync(cardFile, "utf8")) as Record<string, unknown>)
+          : null;
+        return reply.code(200).send({
+          ok: true,
+          flashed,
+          customerCard,
+          xr30DeviceInventory: listXr30DeviceInventory(dependencies.database),
+        });
+      } catch (error) {
+        if (error instanceof TrafficControlDomainError) return domainErrorReply(error, reply);
+        return reply.code(502).send(errorBody("xr30_local_flash_failed"));
+      } finally {
+        rmSync(tmpCardDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   // Stage 2: Same-order continuation (back-select XR30 / Feishu bot, reissue unbound claim code, retry post-claim menu/receipt)
   app.post<{ Params: { id: string }; Body: unknown }>(

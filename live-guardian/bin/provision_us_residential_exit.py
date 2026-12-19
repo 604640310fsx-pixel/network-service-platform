@@ -514,6 +514,11 @@ if outer_dispatch_src:
     )
 if outer_register_src:
     write_file("/opt/nsp-stage4-outer/nsp-four-end-tenant-register.py", outer_register_src, 0o700)
+    write_file(
+        "/usr/local/bin/nsp-xr30-4end-register",
+        "#!/bin/sh\nexec /usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role EXIT --tenants-dir /etc/nsp-outer-ro/tenants.d\n",
+        0o700,
+    )
 
 if fnos_outer_pubkey or auth_register_pubkey or admin_ssh_pubkey:
     os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
@@ -534,7 +539,7 @@ if fnos_outer_pubkey or auth_register_pubkey or admin_ssh_pubkey:
         changed_ak = True
     if auth_key_body and auth_key_body != admin_key_body and auth_key_body not in existing_ak:
         ak_lines.append(
-            f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role EXIT --tenants-dir /etc/nsp-outer-ro/tenants.d" {auth_register_pubkey}'
+            f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/local/bin/nsp-xr30-4end-register" {auth_register_pubkey}'
         )
         changed_ak = True
     if changed_ak:
@@ -1083,7 +1088,7 @@ def main() -> int:
                     "expectedHostKeySha256": parsed["hostKeySha256"],
                     "identityFilePath": tmpl_e1.get("identityFilePath", args.ssh_identity),
                     "knownHostsFilePath": kh_path or args.ssh_identity,
-                    "registerTenantCommand": "/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role EXIT --tenants-dir /etc/nsp-outer-ro/tenants.d",
+                    "registerTenantCommand": "/usr/local/bin/nsp-xr30-4end-register",
                     "remoteConfigDir": "/etc/nsp-outer-ro/tenants.d",
                     "authoritativeRegion": "US",
                     "requiredJumpAlias": jump_alias,

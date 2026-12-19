@@ -232,19 +232,22 @@ def _read_tenant_alert_token(creds_root: str, cid: str) -> str:
 def _parse_alert_post_path(raw_path: str) -> tuple[bool, str, str]:
     """
     Parses:
-      - `/stage4-alert/<token>` -> (True, "", token)
+      - `/alert` or `/stage4-alert` -> (True, "", "") (authenticated strictly via Tailnet worker_gateway_routes.json peer IP)
+      - `/stage4-alert/<token>` or `/alert/<token>` -> (True, "", token)
       - `/stage4-alert/<cid>/<token>` -> (True, cid, token)
       - `/alert/<cid>/<token>` -> (True, cid, token)
     """
     if not raw_path or "?" in raw_path:
         return False, "", ""
+    if raw_path in ("/alert", "/stage4-alert"):
+        return True, "", ""
     for prefix in ("/stage4-alert/", "/alert/"):
         if raw_path.startswith(prefix):
             rest = raw_path[len(prefix):]
             if not rest or rest.startswith("/") or rest.endswith("/"):
                 return False, "", ""
             parts = rest.split("/")
-            if len(parts) == 1 and prefix == "/stage4-alert/":
+            if len(parts) == 1:
                 return True, "", parts[0]
             if len(parts) == 2 and CID_RE.fullmatch(parts[0]) and parts[0] not in FORBIDDEN_CIDS:
                 return True, parts[0], parts[1]
@@ -409,17 +412,31 @@ def main() -> int:
                     self._reply(403, {"ok": False, "reason": "tenant_peer_ip_mismatch"})
                     return
 
-            valid_tokens = [expected_token]
-            eff_tok_cid = req_cid
-            if not eff_tok_cid and peer_ip in ip_to_cids and len(ip_to_cids[peer_ip]) == 1:
-                eff_tok_cid = ip_to_cids[peer_ip][0]
-            if eff_tok_cid:
-                t_tok = _read_tenant_alert_token(args.creds_root, eff_tok_cid)
-                if t_tok:
-                    valid_tokens.append(t_tok)
-            if not any(hmac.compare_digest(supplied_tok, vt) for vt in valid_tokens):
-                self._reply(403, {"ok": False, "reason": "forbidden"})
-                return
+            if not supplied_tok:
+                # Tokenless `/alert` from warehouse-flashed XR30: ONLY allowed over Tailnet when
+                # peer_ip uniquely maps to a single tenant in worker_gateway_routes.json!
+                if (
+                    bind_host != "127.0.0.1"
+                    and peer_ip != bind_host
+                    and peer_ip in ip_to_cids
+                    and len(ip_to_cids[peer_ip]) == 1
+                ):
+                    req_cid = ip_to_cids[peer_ip][0]
+                else:
+                    self._reply(403, {"ok": False, "reason": "forbidden"})
+                    return
+            else:
+                valid_tokens = [expected_token]
+                eff_tok_cid = req_cid
+                if not eff_tok_cid and peer_ip in ip_to_cids and len(ip_to_cids[peer_ip]) == 1:
+                    eff_tok_cid = ip_to_cids[peer_ip][0]
+                if eff_tok_cid:
+                    t_tok = _read_tenant_alert_token(args.creds_root, eff_tok_cid)
+                    if t_tok:
+                        valid_tokens.append(t_tok)
+                if not any(hmac.compare_digest(supplied_tok, vt) for vt in valid_tokens):
+                    self._reply(403, {"ok": False, "reason": "forbidden"})
+                    return
 
             try:
                 clen = int(self.headers.get("Content-Length") or "0")

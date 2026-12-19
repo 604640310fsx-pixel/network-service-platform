@@ -1096,28 +1096,44 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
 
     const app1Sha = sha256("cli_prod_bot_1");
     const app2Sha = sha256("cli_prod_bot_2");
-    for (const [sha, name] of [
-      [app1Sha, "VIP专线管家一号"],
-      [app2Sha, "VIP专线管家二号"],
-    ] as const) {
-      writePrivate0600(
-        join(fnosCredsRoot, `feishu_app_${sha.slice(0, 16)}.secret.json`),
-        JSON.stringify({ app_id: `cli_${name}`, app_secret: "sec_mock" }) + "\n",
-      );
-      const botRes = await builtApp.inject({
-        method: "POST",
-        url: "/api/admin/traffic/feishu-apps",
-        headers: adminHeaders,
-        payload: {
-          appIdSha256: sha,
-          botName: name,
-          enterpriseTenantKey: "ent_nsp_prod",
-          adminOpenIds: ["ou_admin_engineer_01"],
-          credRef: `feishu_app_${sha.slice(0, 16)}.secret.json`,
-        },
-      });
-      assert.equal(botRes.statusCode, 200, botRes.body);
-    }
+    writePrivate0600(
+      join(fnosCredsRoot, `feishu_app_${app1Sha.slice(0, 16)}.secret.json`),
+      JSON.stringify({ app_id: "cli_prod_bot_1", app_secret: "sec_mock_1" }) + "\n",
+    );
+    const bot1Res = await builtApp.inject({
+      method: "POST",
+      url: "/api/admin/traffic/feishu-apps",
+      headers: adminHeaders,
+      payload: {
+        appIdSha256: app1Sha,
+        botName: "VIP专线管家一号",
+        enterpriseTenantKey: "ent_nsp_prod",
+        adminOpenIds: ["ou_admin_engineer_01"],
+        credRef: `feishu_app_${app1Sha.slice(0, 16)}.secret.json`,
+      },
+    });
+    assert.equal(bot1Res.statusCode, 200, bot1Res.body);
+
+    // Bot #2 enrolled via 1-Click Web UI payload `{ botName, appId, appSecret }` -> auto-stages 0600 into fnOS `_pool/` & inherits adminOpenIds!
+    const bot2Res = await builtApp.inject({
+      method: "POST",
+      url: "/api/admin/traffic/feishu-apps",
+      headers: adminHeaders,
+      payload: {
+        botName: "VIP专线管家二号",
+        appId: "cli_prod_bot_2",
+        appSecret: "sec_oneclick_bot_2_secret",
+      },
+    });
+    assert.equal(bot2Res.statusCode, 200, bot2Res.body);
+    assert.equal(bot2Res.json().feishuApp.appIdSha256, app2Sha);
+    assert.equal(bot2Res.json().feishuApp.enterpriseTenantKey, "ent_nsp_prod");
+    assert.equal(bot2Res.json().stagedOnFnos, true);
+    assert.equal(bot2Res.body.includes("sec_oneclick_bot_2_secret"), false, "appSecret must never leak in API response");
+    assert.equal(
+      JSON.parse(readFileSync(join(fnosCredsRoot, "_pool", `feishu_app_${app2Sha.slice(0, 16)}.secret.json`), "utf8")).app_id,
+      "cli_prod_bot_2",
+    );
 
     // Before order creation, pre-flashed stock router querying `/api/router-deliveries/resolve-assignment` over public HTTPS proxy gets `{ assigned: false }`
     const preAssignRes = await builtApp.inject({

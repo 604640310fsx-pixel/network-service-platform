@@ -112,6 +112,11 @@ write_file(
     0o700,
 )
 write_file("/opt/nsp-stage4-outer/nsp-four-end-tenant-register.py", outer_reg_src, 0o700)
+write_file(
+    "/usr/local/bin/nsp-xr30-4end-register",
+    "#!/bin/sh\nexec /usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role RELAY --tenants-dir /etc/nsp-outer-ro/tenants.d\n",
+    0o700,
+)
 
 if fnos_pub or auth_reg_pub or admin_ssh_pub:
     os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
@@ -132,7 +137,7 @@ if fnos_pub or auth_reg_pub or admin_ssh_pub:
         changed = True
     if auth_key_body and auth_key_body != admin_key_body and auth_key_body not in existing_ak:
         ak_lines.append(
-            f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role RELAY --tenants-dir /etc/nsp-outer-ro/tenants.d" {auth_reg_pub}'
+            f'restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="/usr/local/bin/nsp-xr30-4end-register" {auth_reg_pub}'
         )
         changed = True
     if changed:
@@ -533,7 +538,7 @@ def main() -> int:
             "expectedHostKeySha256": parsed["hostKeySha256"],
             "identityFilePath": tmpl_r1.get("identityFilePath", args.ssh_identity),
             "knownHostsFilePath": kh_path or args.ssh_identity,
-            "registerTenantCommand": "/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role RELAY --tenants-dir /etc/nsp-outer-ro/tenants.d",
+            "registerTenantCommand": "/usr/local/bin/nsp-xr30-4end-register",
             "remoteConfigDir": "/etc/nsp-outer-ro/tenants.d",
             "remoteDbPath": args.remote_db_path.strip(),
         }

@@ -2604,6 +2604,92 @@ export async function retryStage2OrderPostClaimSync(
   });
 }
 
+export async function registerFeishuBotOneClick(
+  csrfToken: string,
+  input: {
+    readonly botName: string;
+    readonly appId: string;
+    readonly appSecret: string;
+    readonly adminOpenIds?: readonly string[];
+    readonly enterpriseTenantKey?: string;
+  },
+): Promise<{
+  readonly feishuApp: AdminFeishuAppPoolItem;
+  readonly stagedOnFnos?: boolean;
+  readonly feishuAppPool: readonly AdminFeishuAppPoolItem[];
+}> {
+  return requestJson("/api/admin/traffic/feishu-apps", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
+export async function bootstrapXr30RelayNode(
+  csrfToken: string,
+  nodeId: number,
+  input: {
+    readonly sshHost?: string;
+    readonly sshPort?: number;
+  } = {},
+): Promise<AdminTrafficOverview & { readonly ok: boolean; readonly bootstrap: Record<string, unknown> }> {
+  return requestJson(`/api/admin/traffic/nodes/${nodeId}/bootstrap-xr30-relay`, {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
+export async function bootstrapUsResidentialExitHost(
+  csrfToken: string,
+  input: {
+    readonly sshHost: string;
+    readonly sshPort?: number;
+    readonly label?: string;
+    readonly region?: string;
+    readonly isp?: string;
+    readonly allocationMode?: "exclusive" | "shared";
+    readonly maxAccounts?: number;
+    readonly standbyWgOnly?: boolean;
+  },
+): Promise<AdminTrafficOverview & { readonly ok: boolean; readonly bootstrap: Record<string, unknown> }> {
+  return requestJson("/api/admin/traffic/residential-exits/bootstrap-us-host", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
+export interface FlashedXr30CustomerWifiCard {
+  readonly deviceId: string;
+  readonly label: string;
+  readonly lanAdminIp: string;
+  readonly liveWifi: { readonly ssid: string; readonly password: string; readonly gateway: string };
+  readonly dailyWifi: { readonly ssid: string; readonly password: string; readonly gateway: string };
+  readonly tailscaleIp?: string | null;
+}
+
+export async function flashLocalXr30IntoInventory(
+  csrfToken: string,
+  input: {
+    readonly label: string;
+    readonly routerHost?: string;
+    readonly livePsk?: string;
+    readonly dailyPsk?: string;
+  },
+): Promise<{
+  readonly ok: boolean;
+  readonly flashed: { readonly deviceId: string; readonly label: string };
+  readonly customerCard: FlashedXr30CustomerWifiCard | null;
+  readonly xr30DeviceInventory: readonly AdminXr30DeviceInventoryItem[];
+}> {
+  return requestJson("/api/admin/traffic/xr30-inventory/flash-local", {
+    method: "POST",
+    headers: csrfHeaders(csrfToken),
+    body: JSON.stringify(input),
+  });
+}
+
 export async function continueStage3OrderDelivery(
   csrfToken: string,
   accountId: number,

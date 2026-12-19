@@ -989,6 +989,34 @@ def _handle_five_end_status(args) -> int:
     }, 0)
 
 
+def _handle_stage_feishu_pool_cred(args) -> int:
+    req = _read_stdin_json()
+    if req.get("schema_version") != 1 or req.get("kind") != "xr30_fnos_stage_pool_cred_v1":
+        return _emit({"ok": False, "reason": "invalid_stage_pool_cred_kind"}, 2)
+    app_id = str(req.get("app_id") or "").strip()
+    app_secret = str(req.get("app_secret") or "").strip()
+    want_sha = str(req.get("app_id_sha256") or "").strip().lower()
+    if (
+        not re.fullmatch(r"cli_[a-zA-Z0-9_-]{6,64}", app_id)
+        or len(app_secret) < 8
+        or len(app_secret) > 256
+        or any(c.isspace() for c in app_secret)
+        or not HEX64_RE.fullmatch(want_sha)
+    ):
+        return _emit({"ok": False, "reason": "invalid_feishu_cred_fields"}, 2)
+    actual_sha = hashlib.sha256(app_id.encode("utf-8")).hexdigest()
+    if actual_sha != want_sha:
+        return _emit({"ok": False, "reason": "app_id_sha256_mismatch"}, 2)
+
+    creds_root = _assert_private_dir(args.creds_root, create=True)
+    pool_dir = _assert_private_dir(os.path.join(creds_root, "_pool"), create=True)
+    cred_ref = f"feishu_app_{actual_sha[:16]}.secret.json"
+    dst_path = os.path.join(pool_dir, cred_ref)
+    doc_raw = json.dumps({"app_id": app_id, "app_secret": app_secret, "app_id_sha256": actual_sha}, indent=2) + "\n"
+    _write_atomic_0600(dst_path, doc_raw)
+    return _emit({"ok": True, "cred_ref": cred_ref, "app_id_sha256": actual_sha}, 0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Stage 4 Isolated Non-Prod fnOS Forced-Command Dispatcher")
     ap.add_argument("--action", default="", help="Fixed action (or falls back to SSH_ORIGINAL_COMMAND)")
@@ -1024,6 +1052,8 @@ def main() -> int:
             return _handle_five_end_status(args)
         if action == "ensure-tenant-runtime":
             return _handle_ensure_tenant_runtime(args)
+        if action == "stage-feishu-pool-cred":
+            return _handle_stage_feishu_pool_cred(args)
         return _emit({"ok": False, "reason": "forced_command_action_forbidden"}, 2)
     except Exception as exc:
         return _emit({"ok": False, "reason": str(exc)[:120]}, 2)

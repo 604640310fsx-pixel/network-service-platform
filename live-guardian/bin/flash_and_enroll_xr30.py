@@ -157,19 +157,35 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0
 
-    if not args.label.strip() or not args.auth_url.strip() or not args.agent_arm64_bin.strip():
-        sys.stderr.write("ERROR: --label, --auth-url, and --agent-arm64-bin are required for router flashing\n")
+    if not args.label.strip() or not args.auth_url.strip():
+        sys.stderr.write("ERROR: --label and --auth-url are required for router flashing\n")
         return 2
 
     here = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.dirname(os.path.dirname(here))
     xr30_dir = os.path.join(os.path.dirname(here), "XR30")
     init_path = os.path.join(xr30_dir, "nsp-xr30-auto-enroll.init")
-    boot_owner_init_path = os.path.join(
-        repo_root, "auth-service", "src", "traffic", "native", "xr30-standard-agent", "init.d-nsp-xr30-standard"
-    )
+    agent_go_dir = os.path.join(repo_root, "auth-service", "src", "traffic", "native", "xr30-standard-agent")
+    boot_owner_init_path = os.path.join(agent_go_dir, "init.d-nsp-xr30-standard")
     idle_sh_path = os.path.join(xr30_dir, "xr30-idle-speedtest.sh")
     rec_ro_path = os.path.join(xr30_dir, "xr30-live-rec-readonly.sh")
+
+    agent_bin_path = args.agent_arm64_bin.strip()
+    worker_bin_path = args.worker_arm64_bin.strip()
+    go_bin = shutil.which("go") or "/opt/homebrew/bin/go"
+    if (not agent_bin_path or not os.path.isfile(agent_bin_path)) or (not worker_bin_path and os.path.isfile(os.path.join(xr30_dir, "main.go"))):
+        build_td = tempfile.mkdtemp(prefix="xr30-arm64-build-")
+        atexit.register(shutil.rmtree, build_td, True)
+        go_env = {**os.environ, "GOOS": "linux", "GOARCH": "arm64", "CGO_ENABLED": "0"}
+        if not agent_bin_path or not os.path.isfile(agent_bin_path):
+            if not os.path.isfile(go_bin) or not os.path.isdir(agent_go_dir):
+                sys.stderr.write("ERROR: --agent-arm64-bin missing and local Go source/compiler unavailable\n")
+                return 2
+            agent_bin_path = os.path.join(build_td, "xr30-standard-agent")
+            subprocess.run([go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", agent_bin_path, "."], cwd=agent_go_dir, env=go_env, check=True, timeout=60)
+        if not worker_bin_path and os.path.isfile(go_bin) and os.path.isfile(os.path.join(xr30_dir, "main.go")):
+            worker_bin_path = os.path.join(build_td, "nsp-speedtest-worker")
+            subprocess.run([go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", worker_bin_path, "."], cwd=xr30_dir, env=go_env, check=True, timeout=60)
 
     alpha_num = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
     device_id = (args.device_id.strip().lower() or str(uuid.uuid4()))
@@ -227,9 +243,9 @@ def main() -> int:
         ssh_base + [target, "mkdir -p /usr/local/bin /etc/nsp-speedtest /etc/nsp-secrets && chmod 0700 /etc/nsp-speedtest /etc/nsp-secrets"],
         check=True, timeout=20,
     )
-    upload_bytes("/usr/local/bin/xr30-standard-agent", open(args.agent_arm64_bin, "rb").read(), "0755")
-    if args.worker_arm64_bin and os.path.isfile(args.worker_arm64_bin):
-        upload_bytes("/usr/local/bin/nsp-speedtest-worker", open(args.worker_arm64_bin, "rb").read(), "0755")
+    upload_bytes("/usr/local/bin/xr30-standard-agent", open(agent_bin_path, "rb").read(), "0755")
+    if worker_bin_path and os.path.isfile(worker_bin_path):
+        upload_bytes("/usr/local/bin/nsp-speedtest-worker", open(worker_bin_path, "rb").read(), "0755")
     if os.path.isfile(boot_owner_init_path):
         upload_bytes("/etc/init.d/nsp-xr30-standard", open(boot_owner_init_path, "rb").read(), "0755")
     upload_bytes("/etc/init.d/nsp-speedtest", speedtest_init_body, "0755")
