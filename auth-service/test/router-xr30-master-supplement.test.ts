@@ -1187,3 +1187,104 @@ test("Section 5.10 live-rec.sh reads managed master.layout.runtimeDir & strict E
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("Sections 5.6, 5.7, and 5.10 align 95-wg-roam hotplug, wg-roam-alert, live-check, and worker passive roam events with managed runtimeDir/routeControllerPath", () => {
+  const now = new Date("2026-12-20T01:15:00.000Z");
+  const master = makeSyntheticBaseMaster();
+  const devPub = generateWireGuardKeyPair().publicKey;
+  const fnosPub = generateWireGuardKeyPair().publicKey;
+  const composed = composeXr30MasterSupplement(
+    master,
+    {
+      section56Cake: { wanUpMbit: "21mbit", ntpPrimaryHost: "ntp.ntsc.ac.cn" },
+      section57Alert: {
+        enabled: true,
+        clientTag: "demo-xr30",
+        wanInterface: "eth1",
+        r1Ip: "192.0.2.121",
+        r2Ip: "192.0.2.122",
+        fallbackGatewayIp: "192.0.2.1",
+        cnProbeIp: "223.5.5.5",
+        e1ProbeIp: "10.199.11.1",
+        e2ProbeIp: "10.199.22.1",
+      },
+      section510Observability: {
+        enabled: true,
+        wanInterface: "eth1",
+        r1Ip: "192.0.2.121",
+        r2Ip: "192.0.2.122",
+        e1Ip: "198.51.100.11",
+        e2Ip: "203.0.113.22",
+        liveSubnetPrefix: "192.168.50.",
+        fallbackGatewayIp: "192.0.2.1",
+        cnProbeIp: "223.5.5.5",
+        e1ProbeIp: "10.199.11.1",
+        e1BackupProbeIp: "10.199.11.5",
+        e2ProbeIp: "10.199.22.1",
+        workerConfig: {
+          enabled: true,
+          clientId: "demo-xr30",
+          deviceId: randomUUID(),
+          orderScope: { accountId: 1, deliveryId: randomUUID(), generation: 1 },
+          fnosEndpoint: "http://100.64.0.10:28462",
+          env: "prod",
+          receiverId: "fnos-prod-01",
+          keyVersion: 1,
+          deviceWorkerPublicKey: devPub,
+          fnosWorkerPublicKey: fnosPub,
+        },
+      },
+    },
+    now,
+  );
+
+  const hotplug = composed.files.find((f) => f.relativePath === "master-supplement/5.6-cake/95-wg-roam")!;
+  const alertSh = composed.files.find((f) => f.relativePath === "master-supplement/5.7-alert/wg-roam-alert.sh")!;
+  const checkSh = composed.files.find((f) => f.relativePath === "master-supplement/5.10-observability/live-check.sh")!;
+  const workerCfg = composed.files.find((f) => f.relativePath === "master-supplement/5.10-observability/worker-config.json")!;
+
+  assert.ok(hotplug.content.includes("/usr/local/bin/wg-roam-ctl.sh init"));
+  assert.ok(hotplug.content.includes("/usr/local/bin/wg-roam-ctl.sh restore"));
+  assert.ok(hotplug.content.includes("/var/run/nsp-wg-roam/wg-roam-ping.pid"));
+  assert.ok(hotplug.content.includes("/var/run/nsp-wg-roam/wg-probe-ping.pid"));
+  assert.ok(hotplug.content.includes("/.nsp-standard-state/active-generation.json"));
+  assert.equal(hotplug.content.includes("/usr/bin/wg-roam-ctl.sh"), false);
+  assert.equal(hotplug.content.includes("/var/run/wg-roam-ping.pid"), false);
+
+  assert.ok(alertSh.content.includes("/var/run/nsp-wg-roam/wg-active.exit"));
+  assert.ok(alertSh.content.includes("/var/run/nsp-wg-roam/wg-roam.state"));
+  assert.equal(alertSh.content.includes("cat /var/run/wg-active.exit"), false);
+  assert.equal(alertSh.content.includes("cat /var/run/wg-roam.state"), false);
+
+  assert.ok(checkSh.content.includes("/var/run/nsp-wg-roam/wg-active.exit"));
+  assert.ok(checkSh.content.includes("/var/run/nsp-wg-roam/wg-roam.state"));
+  assert.ok(checkSh.content.includes("/var/run/nsp-wg-roam/wg-e2.state"));
+  assert.equal(checkSh.content.includes("cat /var/run/wg-active.exit"), false);
+
+  const parsedWorker = JSON.parse(workerCfg.content) as Record<string, unknown>;
+  assert.equal(parsedWorker.passive_roam_events_enabled, true);
+  assert.equal(parsedWorker.passive_rec_role_witness_enabled, true);
+  assert.deepEqual(parsedWorker.relay_endpoint_roles, {
+    "127.0.0.1:51821": "R1",
+    "127.0.0.1:51822": "R2",
+    "127.0.0.1:51831": "R1",
+    "127.0.0.1:51832": "R2",
+  });
+
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nsp-roam-align-sh-")));
+  chmodSync(workDir, 0o700);
+  try {
+    for (const [name, body] of [
+      ["95-wg-roam", hotplug.content],
+      ["wg-roam-alert.sh", alertSh.content],
+      ["live-check.sh", checkSh.content],
+    ] as const) {
+      const p = join(workDir, name);
+      writeFileSync(p, body, { mode: 0o700 });
+      const syn = spawnSync("/bin/sh", ["-n", p], { encoding: "utf8" });
+      assert.equal(syn.status, 0, `${name} syntax check failed: ${syn.stderr}`);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

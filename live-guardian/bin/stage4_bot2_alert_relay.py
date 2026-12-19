@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
 """
-fnOS Isolated Multi-Tenant Feishu Alert Relay (`stage4_bot2_alert_relay.py`)
+fnOS Isolated Multi-Tenant Feishu Ops Alert Relay (`stage4_bot2_alert_relay.py`)
 
-Strict security & isolation guarantees:
+Strict security & Original-parity guarantees:
   - Binds EXCLUSIVELY to `127.0.0.1:<port>` or fnOS Tailscale IPv4 (`100.64.0.0/10`) (NEVER 0.0.0.0/LAN/public).
-  - Supports multi-tenant routing via:
-      1) Per-tenant path `POST /stage4-alert/<cid>/<token>` (or `POST /alert/<cid>/<token>`), authenticating
-         against `<creds_root>/<cid>/roam_alert.token` (or shared `--token-file`) and verifying caller source IP
-         against `worker_gateway_routes.json` (`routes[cid]["allowed_xr30_ip"]`) when configured.
-      2) Source-IP-mapped path `POST /stage4-alert/<token>`, resolving `<cid>` deterministically from caller
-         Tailscale IPv4 in `--worker-routes-file` (`worker_gateway_routes.json`) when multiple tenants exist,
-         falling back to single-tenant resolution only when `--worker-routes-file` has no match.
-  - NEVER allows caller to specify chat_id / receive_id / target / webhook_url (400 fail-closed).
-  - NEVER touches `~/.local/xr30-fsx` or legacy groups (`xr30-fsx` / `fsx` explicitly blocklisted).
-  - Requires target tenant `guardian_config.json` to have `group_claim_state == "active_bound"` and verified
-    `sha256(vip_chat_id) == vip_chat_id_sha256`; while unclaimed returns HTTP 409 and sends ZERO messages.
-  - Sends ONLY via that tenant's own verified OpenAPI credentials (`<creds_root>/<cid>/feishu_app_<sha16>.secret.json`)
-    to official `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id`.
-  - Never logs tokens, App Secret, or raw chat IDs.
+  - Customer XR30 routers only hold `http://<fnos_tailscale_ip>:28473/alert` (zero Feishu webhook tokens on customer hardware).
+  - Matches Original `BLUEPRINT_V1.md` §2.8: `wg-roam-alert.sh` root-cause alerts (containing internal ops phrasing
+    such as "客人家里本地设备问题") are delivered EXCLUSIVELY to the Internal Ops Feishu Webhook
+    (`--ops-webhook-file` or `<creds_root>/internal_ops_webhook.url`, `0600`), NEVER disturbing external customer groups!
+  - Works both BEFORE and AFTER external customer Feishu group binding (`awaiting_group_claim` & `active_bound`).
+  - Never logs tokens, webhook URLs, App Secret, or raw chat IDs.
 """
 import argparse
 import hashlib
@@ -255,6 +247,93 @@ def _parse_alert_post_path(raw_path: str) -> tuple[bool, str, str]:
     return False, "", ""
 
 
+def _read_ops_webhook_url(ops_webhook_file: str, creds_root: str, allow_loopback: bool = False) -> str:
+    cand = str(ops_webhook_file or "").strip()
+    if not cand and creds_root:
+        cand = os.path.join(os.path.normpath(os.path.abspath(creds_root)), "internal_ops_webhook.url")
+    if not cand or not os.path.isfile(cand) or os.path.islink(cand):
+        return ""
+    try:
+        raw = _read_regular_0600_utf8(cand, max_bytes=2048).strip()
+    except Exception:
+        return ""
+    if raw.startswith("https://open.feishu.cn/open-apis/bot/v2/hook/") and len(raw) > 52:
+        return raw
+    if allow_loopback and re.match(r"^http://127\.0\.0\.1:\d{4,5}/", raw):
+        return raw
+    return ""
+
+
+def _resolve_ops_alert_tenant_id(
+    tenants_root: str,
+    requested_cid: str = "",
+    peer_ip: str = "",
+    ip_to_cids: dict[str, list[str]] | None = None,
+) -> tuple[bool, str, str]:
+    ok_l, why_l, candidates = _list_installed_stage4_tenants(tenants_root)
+    cand_set = {c for c, _ in candidates} if ok_l else set()
+
+    req_cid = str(requested_cid or "").strip()
+    if req_cid:
+        if not CID_RE.fullmatch(req_cid) or req_cid in FORBIDDEN_CIDS:
+            return False, "invalid_client_id", ""
+        if cand_set and req_cid not in cand_set and (not ip_to_cids or all(req_cid not in v for v in ip_to_cids.values())):
+            return False, "tenant_not_found", ""
+        return True, "ok", req_cid
+
+    if ip_to_cids and peer_ip in ip_to_cids:
+        mapped = [c for c in ip_to_cids[peer_ip] if CID_RE.fullmatch(c) and c not in FORBIDDEN_CIDS]
+        if cand_set:
+            in_cand = [c for c in mapped if c in cand_set]
+            if in_cand:
+                mapped = in_cand
+        if len(mapped) == 1:
+            return True, "ok", mapped[0]
+        if len(mapped) > 1:
+            return False, "ambiguous_peer_ip_multiple_tenants", ""
+
+    if not ok_l:
+        return False, why_l, ""
+    if len(candidates) == 0:
+        return False, "tenant_not_found", ""
+    if len(candidates) != 1:
+        return False, "ambiguous_multiple_stage4_tenants", ""
+    return True, "ok", candidates[0][0]
+
+
+def _send_via_ops_webhook(ops_webhook_url: str, client_id: str, payload: dict) -> tuple[bool, str]:
+    raw_type = str(payload.get("msg_type") or "text").strip().lower()
+    if raw_type == "interactive" and isinstance(payload.get("card"), dict):
+        out_doc = {"msg_type": "interactive", "card": payload["card"]}
+    elif raw_type == "post" and isinstance(payload.get("content"), dict):
+        out_doc = {"msg_type": "post", "content": payload["content"]}
+    else:
+        c_obj = payload.get("content")
+        txt = ""
+        if isinstance(c_obj, dict) and isinstance(c_obj.get("text"), str):
+            txt = c_obj["text"]
+        elif isinstance(payload.get("text"), str):
+            txt = payload["text"]
+        else:
+            txt = json.dumps(payload, ensure_ascii=False)[:1500]
+        txt = txt.strip()
+        if client_id and not txt.lower().startswith(f"[{client_id.lower()}"):
+            txt = f"[{client_id}] {txt}"
+        out_doc = {"msg_type": "text", "content": {"text": txt[:2000]}}
+
+    send_req = urllib.request.Request(
+        ops_webhook_url,
+        data=json.dumps(out_doc, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    with urllib.request.urlopen(send_req, timeout=10) as r:
+        res_doc = json.loads(r.read().decode("utf-8"))
+    if res_doc.get("code") == 0 or res_doc.get("StatusCode") == 0:
+        return True, "ok"
+    return False, f"ops_webhook_err:{res_doc.get('code', res_doc.get('StatusCode'))}"
+
+
 def _send_via_bot2_openapi(target: dict, payload: dict) -> tuple[bool, str]:
     tok_req = urllib.request.Request(
         f"{FEISHU_API_BASE}/open-apis/auth/v3/tenant_access_token/internal",
@@ -317,6 +396,8 @@ def main() -> int:
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--tenants-root", required=True)
     ap.add_argument("--creds-root", required=True)
+    ap.add_argument("--ops-webhook-file", default="", help="0600 file containing Internal Ops Feishu webhook URL (defaults to <creds-root>/internal_ops_webhook.url)")
+    ap.add_argument("--allow-customer-group-fallback", action="store_true", help="Fallback to customer group ONLY when explicitly requested (default False: strictly ops-only)")
     args = ap.parse_args()
 
     bind_host = str(args.bind_host or "127.0.0.1").strip()
@@ -372,9 +453,10 @@ def main() -> int:
                 self._reply(403, {"ok": False, "reason": "peer_ip_forbidden"})
                 return
             if self.path == "/healthz":
+                ops_hook = _read_ops_webhook_url(args.ops_webhook_file, args.creds_root, allow_loopback=(bind_host == "127.0.0.1"))
                 ok_l, why_l, candidates = _list_installed_stage4_tenants(args.tenants_root)
                 if not ok_l:
-                    self._reply(200, {"ok": True, "claimed": False, "state": why_l, "tenant_count": 0})
+                    self._reply(200, {"ok": True, "ops_webhook_configured": bool(ops_hook), "claimed": False, "state": why_l, "tenant_count": 0})
                     return
                 claimed_cids = []
                 last_why = "tenant_not_claimed_yet"
@@ -387,8 +469,10 @@ def main() -> int:
                 any_claimed = len(claimed_cids) > 0
                 self._reply(200, {
                     "ok": True,
+                    "ops_webhook_configured": bool(ops_hook),
+                    "deliver_target": "internal_ops_webhook",
                     "claimed": any_claimed,
-                    "state": "ok" if any_claimed else last_why,
+                    "state": "ok" if (bool(ops_hook) or any_claimed) else last_why,
                     "tenant_count": len(candidates),
                     "claimed_count": len(claimed_cids),
                 })
@@ -456,6 +540,36 @@ def main() -> int:
                 return
             if any(k in body for k in FORBIDDEN_OVERRIDE_KEYS):
                 self._reply(400, {"ok": False, "reason": "target_override_forbidden"})
+                return
+
+            ops_hook = _read_ops_webhook_url(
+                args.ops_webhook_file,
+                args.creds_root,
+                allow_loopback=(bind_host == "127.0.0.1"),
+            )
+            if ops_hook:
+                ok_c, why_c, resolved_cid = _resolve_ops_alert_tenant_id(
+                    args.tenants_root,
+                    requested_cid=req_cid,
+                    peer_ip=peer_ip,
+                    ip_to_cids=ip_to_cids,
+                )
+                if not ok_c or not resolved_cid:
+                    self._reply(409, {"ok": False, "reason": why_c})
+                    return
+                try:
+                    ok_s, why_s = _send_via_ops_webhook(ops_hook, resolved_cid, body)
+                except Exception as exc:
+                    self._reply(502, {"ok": False, "reason": f"ops_relay_send_failed:{type(exc).__name__}"})
+                    return
+                if not ok_s:
+                    self._reply(502, {"ok": False, "reason": why_s})
+                    return
+                self._reply(200, {"ok": True, "code": 0, "client_id": resolved_cid, "delivered_to": "internal_ops_webhook"})
+                return
+
+            if not args.allow_customer_group_fallback:
+                self._reply(409, {"ok": False, "reason": "ops_webhook_not_configured"})
                 return
 
             ok_t, why_t, target = _resolve_claimed_stage4_target(

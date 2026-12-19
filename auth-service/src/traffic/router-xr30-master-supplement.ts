@@ -1176,23 +1176,50 @@ function renderSection56CakeHotplug(
   ref: Xr30OriginalSupplementReferenceBody,
   bwRaw: string | number,
   ntpHost: string,
+  layout: Pick<Xr30ComposedRuntimeMaster["layout"], "runtimeDir" | "routeControllerPath">,
 ): string {
   const bw = normalizeBandwidthMbit(bwRaw);
   if (!SAFE_BW_RE.test(bw)) reject("router_supplement_56_invalid", 400);
   const safeNtp = validateSafeIpOrHost(ntpHost, "router_supplement_56_invalid");
+  const roamRuntimeDir = layout.runtimeDir.trim().replace(/\/+$/, "");
+  const routeCtlPath = layout.routeControllerPath.trim();
+  if (
+    !roamRuntimeDir.startsWith("/") ||
+    roamRuntimeDir.includes("..") ||
+    roamRuntimeDir.includes("//") ||
+    !/^\/[A-Za-z0-9._/-]+$/.test(roamRuntimeDir) ||
+    SHELL_META_RE.test(roamRuntimeDir) ||
+    !routeCtlPath.startsWith("/") ||
+    routeCtlPath.includes("..") ||
+    routeCtlPath.includes("//") ||
+    !/^\/[A-Za-z0-9._/-]+$/.test(routeCtlPath) ||
+    SHELL_META_RE.test(routeCtlPath)
+  ) {
+    reject("router_supplement_56_invalid", 400);
+  }
 
-  // Reuse literal sanitized original 95-wg-roam.reference.sh body with explicit placeholder binding
-  // and safety guard suppressing unguarded wan-ifup service restarts unless explicitly enabled.
+  // Reuse literal sanitized original 95-wg-roam.reference.sh body with explicit placeholder binding,
+  // active-order runtime state alignment (/usr/local/bin/wg-roam-ctl.sh + /var/run/nsp-wg-roam + tc-full),
+  // and guard keeping unprovisioned/boot-initializing state inert while firing automatically on live WAN/WG hotplug.
   let rendered = ref.body
     .replace("<WAN_UP_MBIT>", bw)
     .replace(/@@ORIGINAL_6_IP_1@@/g, safeNtp)
+    .replaceAll("/usr/bin/wg-roam-ctl.sh", routeCtlPath)
+    .replaceAll("/var/run/wg-roam-ping.pid", `${roamRuntimeDir}/wg-roam-ping.pid`)
+    .replaceAll("/var/run/wg-probe-ping.pid", `${roamRuntimeDir}/wg-probe-ping.pid`)
+    .replaceAll("tc qdisc replace", "\"$TC_BIN\" qdisc replace")
     .replace(
       "    wan)\n        (",
-      "    wan)\n        [ \"${NSP_MASTER_WAN_REBIND_ENABLED:-0}\" = \"1\" ] || exit 0\n        (",
+      `    wan)\n        [ "\${NSP_MASTER_WAN_REBIND_ENABLED:-0}" = "1" ] || { [ -f /.nsp-standard-state/active-generation.json ] && [ -f "${roamRuntimeDir}/wg-roam.state" ]; } || exit 0\n        (`,
     );
   rendered = rendered.replace(
     "[ \"$ACTION\" = \"ifup\" ] || exit 0",
-    "[ \"${NSP_CAKE_HOTPLUG_ENABLED:-0}\" = \"1\" ] || exit 0\n[ \"$ACTION\" = \"ifup\" ] || exit 0",
+    [
+      `[ "\${NSP_CAKE_HOTPLUG_ENABLED:-0}" = "1" ] || { [ -f /.nsp-standard-state/active-generation.json ] && [ -d "${roamRuntimeDir}" ]; } || exit 0`,
+      "[ \"$ACTION\" = \"ifup\" ] || exit 0",
+      "TC_BIN=\"/usr/libexec/tc-full\"",
+      "[ -x \"$TC_BIN\" ] || TC_BIN=\"tc\"",
+    ].join("\n"),
   );
   assertCleanRenderedContent(rendered);
   return rendered;
@@ -1234,9 +1261,20 @@ function renderSection57AlertFiles(
   daemonRef: Xr30OriginalSupplementReferenceBody,
   initRef: Xr30OriginalSupplementReferenceBody,
   input: Xr30SupplementSection57Input,
+  layout: Pick<Xr30ComposedRuntimeMaster["layout"], "runtimeDir">,
 ): { readonly daemon: string; readonly init: string } {
   if ("webhookUrl" in input && (input as { webhookUrl?: unknown }).webhookUrl !== undefined) {
     reject("router_supplement_secret_or_webhook_forbidden", 400);
+  }
+  const roamRuntimeDir = layout.runtimeDir.trim().replace(/\/+$/, "");
+  if (
+    !roamRuntimeDir.startsWith("/") ||
+    roamRuntimeDir.includes("..") ||
+    roamRuntimeDir.includes("//") ||
+    !/^\/[A-Za-z0-9._/-]+$/.test(roamRuntimeDir) ||
+    SHELL_META_RE.test(roamRuntimeDir)
+  ) {
+    reject("router_supplement_57_invalid", 400);
   }
   const clientTag = validateSafeTag(input.clientTag, "router_supplement_57_invalid");
   const wanIf = validateSafeInterface(input.wanInterface, "router_supplement_57_invalid");
@@ -1268,6 +1306,8 @@ function renderSection57AlertFiles(
     .replace(/@@ORIGINAL_7_IP_2@@/g, cnIp)
     .replace(/@@ORIGINAL_7_IP_3@@/g, e1Ip)
     .replace(/@@ORIGINAL_7_IP_4@@/g, e2Ip)
+    .replaceAll("/var/run/wg-active.exit", `${roamRuntimeDir}/wg-active.exit`)
+    .replaceAll("/var/run/wg-roam.state", `${roamRuntimeDir}/wg-roam.state`)
     .replace(
       "    if [ \"$dry\" = \"1\" ]; then",
       "    if [ \"$dry\" = \"1\" ] || [ \"${NSP_ALERT_ENABLED:-0}\" != \"1\" ] || [ -z \"$WEBHOOK_URL\" ]; then",
@@ -1956,7 +1996,30 @@ function renderSection510ObservabilityFiles(
     .replace(/@@ORIGINAL_10_IP_1@@/g, cnIp)
     .replace(/@@ORIGINAL_10_IP_2@@/g, e1ProbeIp)
     .replace(/@@ORIGINAL_10_IP_3@@/g, e1BackupIp)
-    .replace(/@@ORIGINAL_10_IP_4@@/g, e2ProbeIp);
+    .replace(/@@ORIGINAL_10_IP_4@@/g, e2ProbeIp)
+    .replace(
+      [
+        "ACT_EXIT=$(cat /var/run/wg-active.exit 2>/dev/null || echo wg0)",
+        "ACT_EP=$(cat /var/run/wg-roam.state 2>/dev/null || echo 127.0.0.1:51821)",
+        "[ \"$ACT_EP\" = \"127.0.0.1:51821\" ] && RELAY_NAME=\"主中转 R1 (${R1_IP})\" || RELAY_NAME=\"备中转 R2 (${R2_IP})\"",
+      ].join("\n"),
+      [
+        `ACT_EXIT=$(cat ${roamRuntimeDir}/wg-active.exit 2>/dev/null || echo ${wgPrimaryIf})`,
+        `if [ "$ACT_EXIT" = "${wgStandbyIf}" ]; then`,
+        `    ACT_EP=$(cat ${roamRuntimeDir}/wg-e2.state 2>/dev/null || echo 127.0.0.1:51831)`,
+        "else",
+        `    ACT_EP=$(cat ${roamRuntimeDir}/wg-roam.state 2>/dev/null || echo 127.0.0.1:51821)`,
+        "fi",
+        "if [ \"$ACT_EP\" = \"127.0.0.1:51821\" ] || [ \"$ACT_EP\" = \"127.0.0.1:51831\" ]; then RELAY_NAME=\"主中转 R1 (${R1_IP})\"; else RELAY_NAME=\"备中转 R2 (${R2_IP})\"; fi",
+      ].join("\n"),
+    )
+    .replace(
+      [
+        "[ \"$ACT_EP\" = \"127.0.0.1:51821\" ] && R2_TUN_OK=$P_OK || R2_TUN_OK=$E1_OK",
+        "[ \"$ACT_EP\" = \"127.0.0.1:51821\" ] && R1_TUN_OK=$E1_OK || R1_TUN_OK=$P_OK",
+      ].join("\n"),
+      "if [ \"$ACT_EP\" = \"127.0.0.1:51821\" ] || [ \"$ACT_EP\" = \"127.0.0.1:51831\" ]; then R2_TUN_OK=$P_OK; R1_TUN_OK=$E1_OK; else R2_TUN_OK=$E1_OK; R1_TUN_OK=$P_OK; fi",
+    );
 
   // Adapt sanitized original live-rec reference body (preserving referenceSha256 untouched):
   // - Read managed runtime state from master.layout.runtimeDir (wg-active.exit -> wg-roam.state for primary / wg-e2.state for standby).
@@ -2348,7 +2411,7 @@ export function composeXr30MasterSupplement(
     referenceFilename: ref56.referenceFilename,
     referenceSha256: ref56.referenceSha256,
     rollbackAction: "Remove only owned /etc/hotplug.d/iface/95-wg-roam and run cake-owned-ctl.sh rollback on wg0/wg1.",
-    content: renderSection56CakeHotplug(ref56, bw56, ntp56),
+    content: renderSection56CakeHotplug(ref56, bw56, ntp56, master.layout),
   });
   pushFile({
     section: "5.6",
@@ -2365,7 +2428,7 @@ export function composeXr30MasterSupplement(
   if (input.section57Alert?.enabled) {
     const ref57Daemon = requireRef("alertDaemon");
     const ref57Init = requireRef("alertInit");
-    const rendered57 = renderSection57AlertFiles(ref57Daemon, ref57Init, input.section57Alert);
+    const rendered57 = renderSection57AlertFiles(ref57Daemon, ref57Init, input.section57Alert, master.layout);
     pushFile({
       section: "5.7",
       relativePath: "master-supplement/5.7-alert/wg-roam-alert.sh",
@@ -2685,6 +2748,23 @@ export function composeXr30MasterSupplement(
             expected_passive_rec_sha256: liveRecReadonlyScript.sha256,
             passive_rec_interval_sec: passiveInterval,
             passive_rec_max_rows: passiveMaxRows,
+            ...(wc.passiveRecEnabled !== false
+              ? {
+                  passive_roam_events_enabled: true,
+                  passive_roam_max_events: 200,
+                  passive_rec_role_witness_enabled: true,
+                  relay_endpoint_roles: {
+                    "127.0.0.1:51821": "R1",
+                    "127.0.0.1:51822": "R2",
+                    "127.0.0.1:51831": "R1",
+                    "127.0.0.1:51832": "R2",
+                  },
+                  rec_raw_relay_tokens: {
+                    R1: "R1",
+                    R2: "R2",
+                  },
+                }
+              : {}),
           },
           null,
           2,

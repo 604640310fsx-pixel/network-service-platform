@@ -483,6 +483,26 @@ class TestExternalFeishuCustomerGroup(unittest.TestCase):
             self.assertTrue(ok3, why3)
             self.assertEqual(t3["client_id"], "xr30-c2")
 
+            # Verify internal_ops_webhook.url discovery & unclaimed-tenant ops resolution (Original parity: ops-only, never spams customer group)
+            unclaimed_dir = os.path.join(tenants_root, "xr30-c3", "config")
+            os.makedirs(unclaimed_dir, mode=0o700)
+            unclaimed_cfg = os.path.join(unclaimed_dir, "guardian_config.json")
+            with open(unclaimed_cfg, "w", encoding="utf-8") as f:
+                json.dump({"vip_customers": {"xr30-c3": {"client_id": "xr30-c3", "enabled": True, "group_claim_state": "awaiting_group_claim"}}}, f)
+            os.chmod(unclaimed_cfg, 0o600)
+            ip_to_cids["100.115.89.33"] = ["xr30-c3"]
+            ok_ops, why_ops, ops_cid = ar._resolve_ops_alert_tenant_id(
+                tenants_root, requested_cid="", peer_ip="100.115.89.33", ip_to_cids=ip_to_cids
+            )
+            self.assertTrue(ok_ops, why_ops)
+            self.assertEqual(ops_cid, "xr30-c3")
+
+            ops_hook_p = os.path.join(creds_root, "internal_ops_webhook.url")
+            with open(ops_hook_p, "w", encoding="utf-8") as f:
+                f.write("https://open.feishu.cn/open-apis/bot/v2/hook/00000000-1111-2222-3333-444444444444\n")
+            os.chmod(ops_hook_p, 0o600)
+            self.assertTrue(ar._read_ops_webhook_url("", creds_root).startswith("https://open.feishu.cn/open-apis/bot/v2/hook/"))
+
 
 if __name__ == "__main__":
     unittest.main()
