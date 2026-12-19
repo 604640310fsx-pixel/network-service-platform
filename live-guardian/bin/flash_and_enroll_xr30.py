@@ -136,6 +136,7 @@ def main() -> int:
     ap.add_argument("--auth-url", default="", help="Cloud NSP HTTPS URL e.g. https://nsp.example.com")
     ap.add_argument("--allow-public-webpki", action="store_true", help="Use public WebPKI TLS 1.3 (Let's Encrypt / Cloudflare)")
     ap.add_argument("--ca-cert-file", default="", help="Optional pinned 10-year CA PEM file when not using public WebPKI")
+    ap.add_argument("--ca-cert-pem-b64", default="", help="Optional base64-encoded pinned CA PEM (for Cloud-minted one-liner commands)")
     ap.add_argument("--leaf-pin", default="", help="Optional sha256//... leaf SPKI pin")
     ap.add_argument("--connect-ip", default="", help="Optional direct connect IPv4")
     ap.add_argument("--fnos-alert-url", default="http://100.99.104.108:28473/alert", help="Permanent Tailscale fnOS alert endpoint")
@@ -295,8 +296,13 @@ def main() -> int:
     upload_bytes("/etc/nsp-speedtest/xr30-idle-speedtest.sh", open(idle_sh_path, "rb").read(), "0700")
     upload_bytes("/etc/nsp-speedtest/xr30-live-rec-readonly.sh", open(rec_ro_path, "rb").read(), "0700")
     upload_bytes("/etc/init.d/nsp-xr30-auto-enroll", open(init_path, "rb").read(), "0755")
-    if args.ca_cert_file:
-        upload_bytes("/etc/nsp-speedtest/device-tls-ca.crt", open(args.ca_cert_file, "rb").read(), "0644")
+    ca_cert_bytes = b""
+    if args.ca_cert_file and os.path.isfile(args.ca_cert_file):
+        ca_cert_bytes = open(args.ca_cert_file, "rb").read()
+    elif args.ca_cert_pem_b64.strip():
+        ca_cert_bytes = base64.b64decode(args.ca_cert_pem_b64.strip())
+    if ca_cert_bytes:
+        upload_bytes("/etc/nsp-speedtest/device-tls-ca.crt", ca_cert_bytes, "0644")
 
     # Optional Tailscale auto-join from 0600 authkey file:
     # - If router currently has WAN internet, joins immediately and deletes `.ts_join.key`.
@@ -332,7 +338,7 @@ def main() -> int:
         f"NSP_DEVICE_ID={shlex.quote(device_id)}",
         f"NSP_ALLOW_PUBLIC_WEBPKI={'1' if args.allow_public_webpki else '0'}",
     ]
-    if args.ca_cert_file:
+    if ca_cert_bytes:
         enroll_lines.append("NSP_CA_CERT='/etc/nsp-speedtest/device-tls-ca.crt'")
     if args.leaf_pin.strip():
         enroll_lines.append(f"NSP_LEAF_PIN={shlex.quote(args.leaf_pin.strip())}")
@@ -427,7 +433,11 @@ printf 'WORKER_PUB=%s\nTS_IP=%s\n' "$WORKER_PUB" "$TS_IP"
         if args.admin_csrf:
             headers["X-CSRF-Token"] = args.admin_csrf
         req = urllib.request.Request(eff_api_url, data=req_body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        ssl_ctx = None
+        if ca_cert_bytes and eff_api_url.lower().startswith("https://"):
+            import ssl
+            ssl_ctx = ssl.create_default_context(cadata=ca_cert_bytes.decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
             if resp.status >= 300:
                 raise RuntimeError(f"inventory_api_http_{resp.status}")
         enrolled_where = "api"

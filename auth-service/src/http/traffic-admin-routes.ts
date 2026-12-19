@@ -4727,7 +4727,10 @@ export function registerTrafficAdminHttpRoutes(
 
   function resolveLiveGuardianBinScript(scriptName: string): string {
     const hereDir = dirname(fileURLToPath(import.meta.url));
+    const envDir = (process.env.NSP_LIVE_GUARDIAN_BIN_DIR ?? "").trim();
     const candidates = [
+      ...(envDir ? [join(envDir, scriptName)] : []),
+      resolve(hereDir, "../../live-guardian/bin", scriptName),
       resolve(hereDir, "../../../live-guardian/bin", scriptName),
       resolve(hereDir, "../../../../live-guardian/bin", scriptName),
     ];
@@ -4871,6 +4874,17 @@ export function registerTrafficAdminHttpRoutes(
       stage2DeliveryRuntime?.workerFnosEndpoint
         ? new URL(stage2DeliveryRuntime.workerFnosEndpoint).hostname
         : "100.99.104.108";
+    let caCertPemB64 = "";
+    const credsDir = process.env.CREDENTIALS_DIRECTORY ?? "";
+    if (!allowWebPki && credsDir) {
+      for (const cand of ["router_device_tls_ca.crt", "router_preflight_tls_ca.crt"]) {
+        const p = join(credsDir, cand);
+        if (existsSync(p)) {
+          caCertPemB64 = readFileSync(p).toString("base64");
+          break;
+        }
+      }
+    }
     const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
     const flashParts = [
       "python3 live-guardian/bin/flash_and_enroll_xr30.py",
@@ -4878,7 +4892,11 @@ export function registerTrafficAdminHttpRoutes(
       `--label ${shQuote(label)}`,
       `--auth-url ${shQuote(authOrigin)}`,
       ...(allowWebPki ? ["--allow-public-webpki"] : []),
+      ...(caCertPemB64 ? [`--ca-cert-pem-b64 ${shQuote(caCertPemB64)}`] : []),
       `--fnos-alert-url ${shQuote(`http://${fnosAlertHost}:28473/alert`)}`,
+      ...(stage2DeliveryRuntime?.isolatedNonProdTailscaleWorkerPort
+        ? [`--isolated-nonprod-worker-port ${stage2DeliveryRuntime.isolatedNonProdTailscaleWorkerPort}`]
+        : []),
       ...(typeof body.livePsk === "string" && body.livePsk.trim().length >= 8 ? [`--live-psk ${shQuote(body.livePsk.trim())}`] : []),
       ...(typeof body.dailyPsk === "string" && body.dailyPsk.trim().length >= 8 ? [`--daily-psk ${shQuote(body.dailyPsk.trim())}`] : []),
       `--enroll-token ${shQuote(minted.enrollToken)}`,

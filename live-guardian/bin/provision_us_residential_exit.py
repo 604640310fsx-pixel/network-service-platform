@@ -572,8 +572,6 @@ print("EXIT_BOOTSTRAP_RESULT=" + json.dumps({
 
 
 def _encrypt_nsp_traffic_secret(plaintext: str, domain: str, binding_key: str, keyring_doc: dict) -> dict:
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
     ver = int(keyring_doc["version"])
     key_b64 = keyring_doc["keys"][str(ver)]
     key = base64.b64decode(key_b64)
@@ -587,13 +585,45 @@ def _encrypt_nsp_traffic_secret(plaintext: str, domain: str, binding_key: str, k
         },
         separators=(",", ":"),
     ).encode("utf-8")
-    ct_and_tag = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
-    return {
-        "keyVersion": ver,
-        "nonce": nonce,
-        "ciphertext": ct_and_tag[:-16],
-        "tag": ct_and_tag[-16:],
-    }
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        ct_and_tag = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
+        return {
+            "keyVersion": ver,
+            "nonce": nonce,
+            "ciphertext": ct_and_tag[:-16],
+            "tag": ct_and_tag[-16:],
+        }
+    except ModuleNotFoundError:
+        node_js = (
+            "const crypto=require('node:crypto'),fs=require('node:fs');"
+            "const d=JSON.parse(fs.readFileSync(0,'utf8'));"
+            "const c=crypto.createCipheriv('aes-256-gcm',Buffer.from(d.k,'base64'),Buffer.from(d.n,'base64'));"
+            "c.setAAD(Buffer.from(d.a,'base64'));"
+            "const ct=Buffer.concat([c.update(Buffer.from(d.p,'utf8')),c.final()]);"
+            "process.stdout.write(JSON.stringify({ct:ct.toString('base64'),tag:c.getAuthTag().toString('base64')}));"
+        )
+        pr = subprocess.run(
+            ["node", "-e", node_js],
+            input=json.dumps({
+                "k": key_b64,
+                "n": base64.b64encode(nonce).decode("ascii"),
+                "a": base64.b64encode(aad).decode("ascii"),
+                "p": plaintext,
+            }),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(pr.stdout)
+        return {
+            "keyVersion": ver,
+            "nonce": nonce,
+            "ciphertext": base64.b64decode(out["ct"]),
+            "tag": base64.b64decode(out["tag"]),
+        }
 
 
 def _atomic_write_0600(path: str, content: str) -> None:
