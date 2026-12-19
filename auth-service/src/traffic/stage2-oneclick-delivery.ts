@@ -2551,7 +2551,7 @@ export function loadTrustedStage2DeliveryConfig(
     }
   }
 
-  return {
+  const loaded: Stage2LocalDeployRuntimeConfig = {
     env,
     receiverId,
     signingKeyId,
@@ -2584,4 +2584,42 @@ export function loadTrustedStage2DeliveryConfig(
     ...(remoteFnosSsh ? { remoteFnosSsh } : {}),
     ...(fourEndRemoteTransport ? { fourEndRemoteTransport } : {}),
   };
+  try {
+    const st = lstatSync(join(credentialsDirectory, "stage2_oneclick_delivery"));
+    stage2RuntimeHotReloadMap.set(loaded, {
+      directory: credentialsDirectory,
+      mtimeMs: st.mtimeMs,
+      current: loaded,
+    });
+  } catch {
+    // Non-fatal
+  }
+  return loaded;
+}
+
+interface Stage2RuntimeHotReloadState {
+  readonly directory: string;
+  mtimeMs: number;
+  current: Stage2LocalDeployRuntimeConfig;
+}
+
+const stage2RuntimeHotReloadMap = new WeakMap<Stage2LocalDeployRuntimeConfig, Stage2RuntimeHotReloadState>();
+
+export function resolveLiveStage2DeliveryRuntime(
+  runtime: Stage2LocalDeployRuntimeConfig,
+): Stage2LocalDeployRuntimeConfig {
+  const tracked = stage2RuntimeHotReloadMap.get(runtime);
+  if (!tracked) return runtime;
+  try {
+    const st = lstatSync(join(tracked.directory, "stage2_oneclick_delivery"));
+    if (st.mtimeMs !== tracked.mtimeMs) {
+      const reloaded = loadTrustedStage2DeliveryConfig(tracked.directory);
+      tracked.mtimeMs = st.mtimeMs;
+      tracked.current = reloaded;
+      stage2RuntimeHotReloadMap.set(reloaded, tracked);
+    }
+  } catch {
+    // Keep last validated runtime on transient atomic-rename race
+  }
+  return tracked.current;
 }

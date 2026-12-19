@@ -1736,7 +1736,7 @@ export function loadTrustedXr30RuntimeMasterProvider(
       ? validateIpv4Cidr(parsed.defaultLiveClientCidr, "router_master_combination_invalid")
       : "192.168.50.0/24";
 
-  return Object.freeze({
+  const loadedProvider: TrustedXr30RuntimeMasterProvider = Object.freeze({
     master,
     manifestPath: parsed.manifestPath,
     manifestSha256: actualSha,
@@ -1748,6 +1748,57 @@ export function loadTrustedXr30RuntimeMasterProvider(
     defaultLiveClientCidr,
     ...(validatedStandardProfile !== undefined ? { standardProfile: validatedStandardProfile } : {}),
   });
+  return trackRuntimeMasterHotReload(loadedProvider, credentialDirectory, filename);
+}
+
+interface RuntimeMasterHotReloadState {
+  readonly directory: string;
+  readonly filename: string;
+  mtimeMs: number;
+  current: TrustedXr30RuntimeMasterProvider;
+}
+
+const runtimeMasterHotReloadMap = new WeakMap<TrustedXr30RuntimeMasterProvider, RuntimeMasterHotReloadState>();
+
+export function trackRuntimeMasterHotReload(
+  provider: TrustedXr30RuntimeMasterProvider,
+  directory: string | undefined,
+  filename = "router_xr30_runtime_master",
+): TrustedXr30RuntimeMasterProvider {
+  if (!directory) return provider;
+  try {
+    const st = lstatSync(join(directory, filename));
+    runtimeMasterHotReloadMap.set(provider, {
+      directory,
+      filename,
+      mtimeMs: st.mtimeMs,
+      current: provider,
+    });
+  } catch {
+    // Non-fatal
+  }
+  return provider;
+}
+
+export function resolveLiveRuntimeMasterProvider(
+  provider: TrustedXr30RuntimeMasterProvider,
+): TrustedXr30RuntimeMasterProvider {
+  const tracked = runtimeMasterHotReloadMap.get(provider);
+  if (!tracked) return provider;
+  try {
+    const st = lstatSync(join(tracked.directory, tracked.filename));
+    if (st.mtimeMs !== tracked.mtimeMs) {
+      const reloaded = loadTrustedXr30RuntimeMasterProvider(tracked.directory, tracked.filename);
+      if (reloaded.master.masterSha256 === provider.master.masterSha256) {
+        tracked.mtimeMs = st.mtimeMs;
+        tracked.current = reloaded;
+        runtimeMasterHotReloadMap.set(reloaded, tracked);
+      }
+    }
+  } catch {
+    // Keep last validated provider on transient atomic-rename race
+  }
+  return tracked.current;
 }
 
 export function resolveOrderStageSubdirName(scope: {
@@ -2244,6 +2295,7 @@ function resolveAccountBoundCombination(
     return { ok: false, statusCode: 409, code: "router_delivery_stale" };
   }
 
+  const liveProvider = resolveLiveRuntimeMasterProvider(provider);
   const planEventRow = db
     .prepare(
       `SELECT details_json FROM traffic_control_events
@@ -2252,17 +2304,29 @@ function resolveAccountBoundCombination(
     )
     .all(accountId)[0] as { readonly details_json: string } | undefined;
   let allowDisabledEvidenceRelays = 0;
+  let discoveredCrypto:
+    | {
+        readonly r1Reality?: { readonly serverName?: unknown; readonly realityPublicKey?: unknown; readonly shortId?: unknown } | null;
+        readonly r2Reality?: { readonly serverName?: unknown; readonly realityPublicKey?: unknown; readonly shortId?: unknown } | null;
+        readonly e1ServerPublicKey?: unknown;
+        readonly e2ServerPublicKey?: unknown;
+      }
+    | undefined;
   if (planEventRow) {
     try {
       const parsed = JSON.parse(planEventRow.details_json) as {
         readonly admissionMode?: unknown;
         readonly stockSampleDevicePin?: { readonly approvedDeviceCommitment?: unknown };
+        readonly discoveredTopologyCrypto?: typeof discoveredCrypto;
       };
       if (
         parsed.admissionMode === "stock_3x_sample_evidence_v1" &&
         typeof parsed.stockSampleDevicePin?.approvedDeviceCommitment === "string"
       ) {
         allowDisabledEvidenceRelays = 1;
+      }
+      if (parsed.discoveredTopologyCrypto && typeof parsed.discoveredTopologyCrypto === "object") {
+        discoveredCrypto = parsed.discoveredTopologyCrypto;
       }
     } catch {
       allowDisabledEvidenceRelays = 0;
@@ -2347,9 +2411,9 @@ function resolveAccountBoundCombination(
     return { ok: false, statusCode: 409, code: "router_stage_bound_carrier_missing" };
   }
 
-  let combo = provider.boundCombinations.find(
+  let combo = liveProvider.boundCombinations.find(
     (candidate) =>
-      candidate.board === provider.master.softwareBase.board &&
+      candidate.board === liveProvider.master.softwareBase.board &&
       candidate.r1Relay.host === r1Transport.host &&
       candidate.r1Relay.port === r1Transport.port &&
       candidate.r2Relay.host === r2Transport.host &&
@@ -2359,32 +2423,76 @@ function resolveAccountBoundCombination(
       candidate.e2Carrier.host === e2Carrier.host &&
       candidate.e2Carrier.port === e2Carrier.port,
   );
-  if (!combo && (provider.relays?.length || provider.carriers?.length || provider.boundCombinations.length > 0)) {
-    const findRelay = (host: string, port: number) =>
-      provider.relays?.find((r) => r.host === host && r.port === port) ??
-      provider.boundCombinations
+  if (!combo) {
+    const parseDiscoveredRelay = (
+      host: string,
+      port: number,
+      raw: { readonly serverName?: unknown; readonly realityPublicKey?: unknown; readonly shortId?: unknown } | null | undefined,
+    ): Xr30CatalogRelayEndpoint | undefined => {
+      if (
+        !raw ||
+        typeof raw.serverName !== "string" ||
+        typeof raw.realityPublicKey !== "string" ||
+        typeof raw.shortId !== "string"
+      ) {
+        return undefined;
+      }
+      const missing: string[] = [];
+      const validated = validateRealityBinding(
+        { serverName: raw.serverName, realityPublicKey: raw.realityPublicKey, shortId: raw.shortId },
+        "R",
+        missing,
+      );
+      if (missing.length > 0 || !validated) return undefined;
+      return Object.freeze({ host, port, ...validated });
+    };
+    const parseDiscoveredCarrier = (
+      host: string,
+      port: number,
+      rawPk: unknown,
+    ): Xr30CatalogCarrierEndpoint | undefined => {
+      if (typeof rawPk !== "string" || !rawPk.trim()) return undefined;
+      try {
+        return Object.freeze({
+          host,
+          port,
+          serverPublicKey: validateWgPubKeyStrict(rawPk.trim(), "router_master_combination_invalid"),
+        });
+      } catch {
+        return undefined;
+      }
+    };
+    const findRelay = (
+      host: string,
+      port: number,
+      disc?: { readonly serverName?: unknown; readonly realityPublicKey?: unknown; readonly shortId?: unknown } | null,
+    ) =>
+      liveProvider.relays?.find((r) => r.host === host && r.port === port) ??
+      liveProvider.boundCombinations
         .flatMap((c) => [c.r1Relay, c.r2Relay])
-        .find((r) => r.host === host && r.port === port);
-    const findCarrier = (host: string, port: number) =>
-      provider.carriers?.find((c) => c.host === host && c.port === port) ??
-      provider.boundCombinations
+        .find((r) => r.host === host && r.port === port) ??
+      parseDiscoveredRelay(host, port, disc);
+    const findCarrier = (host: string, port: number, discPk?: unknown) =>
+      liveProvider.carriers?.find((c) => c.host === host && c.port === port) ??
+      liveProvider.boundCombinations
         .flatMap((c) => [c.e1Carrier, c.e2Carrier])
-        .find((c) => c.host === host && c.port === port);
-    const r1Cat = findRelay(r1Transport.host, r1Transport.port);
-    const r2Cat = findRelay(r2Transport.host, r2Transport.port);
-    const e1Cat = findCarrier(e1Carrier.host, e1Carrier.port);
-    const e2Cat = findCarrier(e2Carrier.host, e2Carrier.port);
+        .find((c) => c.host === host && c.port === port) ??
+      parseDiscoveredCarrier(host, port, discPk);
+    const r1Cat = findRelay(r1Transport.host, r1Transport.port, discoveredCrypto?.r1Reality);
+    const r2Cat = findRelay(r2Transport.host, r2Transport.port, discoveredCrypto?.r2Reality);
+    const e1Cat = findCarrier(e1Carrier.host, e1Carrier.port, discoveredCrypto?.e1ServerPublicKey);
+    const e2Cat = findCarrier(e2Carrier.host, e2Carrier.port, discoveredCrypto?.e2ServerPublicKey);
     if (r1Cat && r2Cat && e1Cat && e2Cat) {
       combo = {
-        board: provider.master.softwareBase.board,
+        board: liveProvider.master.softwareBase.board,
         r1Relay: r1Cat,
         r2Relay: r2Cat,
         e1Carrier: e1Cat,
         e2Carrier: e2Cat,
         wanInterface:
-          provider.defaultWanInterface ?? provider.boundCombinations[0]?.wanInterface ?? "eth1",
+          liveProvider.defaultWanInterface ?? liveProvider.boundCombinations[0]?.wanInterface ?? "eth1",
         liveClientCidr:
-          provider.defaultLiveClientCidr ?? provider.boundCombinations[0]?.liveClientCidr ?? "192.168.50.0/24",
+          liveProvider.defaultLiveClientCidr ?? liveProvider.boundCombinations[0]?.liveClientCidr ?? "192.168.50.0/24",
       };
     }
   }

@@ -216,15 +216,30 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def wg_public_key(iface: str) -> str:
+    pr = subprocess.run(["wg", "show", iface, "public-key"], capture_output=True, text=True, timeout=5)
+    if pr.returncode == 0:
+        pk = pr.stdout.strip()
+        if is_valid_wg_pubkey(pk):
+            return pk
+    return ""
+
+
 def make_handler(cfg: dict, peers_file: str = ""):
     token = str(cfg["apiToken"]).strip()
     iface = str(cfg["wgInterface"]).strip()
     host_id = int(cfg["hostId"])
     carrier_exit_id = int(cfg["carrierExitId"])
     egress_ip = str(cfg["egressIp"]).strip()
-    approved_slots = {
-        (s["role"], s["cidr"], s["serverAddress"], s["clientAddress"])
+    approved_role_slots = {
+        (str(s["role"]).strip(), str(s["cidr"]).strip(), str(s["serverAddress"]).strip(), str(s["clientAddress"]).strip())
         for s in cfg["approvedSlots"]
+        if s.get("role")
+    }
+    approved_pool_slots = {
+        (str(s["cidr"]).strip(), str(s["serverAddress"]).strip(), str(s["clientAddress"]).strip())
+        for s in cfg["approvedSlots"]
+        if not s.get("role")
     }
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -242,7 +257,16 @@ def make_handler(cfg: dict, peers_file: str = ""):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"ok": True, "wgInterface": iface, "hostId": host_id})
+                srv_pk = wg_public_key(iface)
+                self._send(
+                    200,
+                    {
+                        "ok": True,
+                        "wgInterface": iface,
+                        "hostId": host_id,
+                        **({"serverPublicKey": srv_pk} if srv_pk else {}),
+                    },
+                )
                 return
             self._send(404, {"success": False, "msg": "not_found"})
 
@@ -276,7 +300,11 @@ def make_handler(cfg: dict, peers_file: str = ""):
             cli_addr = str(scope.get("clientAddress") or "").strip()
             gen = scope.get("generation")
             pubkey = str(scope.get("publicKey") or "").strip()
-            if role not in ALLOWED_ROLES or (role, cidr, srv_addr, cli_addr) not in approved_slots:
+            slot_approved = (
+                (role, cidr, srv_addr, cli_addr) in approved_role_slots
+                or (cidr, srv_addr, cli_addr) in approved_pool_slots
+            )
+            if role not in ALLOWED_ROLES or not slot_approved:
                 self._send(403, {"success": False, "msg": "slot_not_approved"})
                 return
             if action != "read_slot":
@@ -326,6 +354,7 @@ def make_handler(cfg: dict, peers_file: str = ""):
                     self._send(500, {"success": False, "msg": str(exc)[:100]})
                     return
 
+            srv_pk = wg_public_key(iface)
             self._send(200, {
                 "success": True,
                 "obj": {
@@ -336,6 +365,7 @@ def make_handler(cfg: dict, peers_file: str = ""):
                     "operation": operation,
                     "generation": gen if isinstance(gen, int) else 0,
                     "present": present,
+                    **({"serverPublicKey": srv_pk} if srv_pk else {}),
                 },
             })
 

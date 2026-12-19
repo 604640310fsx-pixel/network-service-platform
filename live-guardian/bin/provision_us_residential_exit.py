@@ -59,6 +59,7 @@ carrier_exit_id = int(cfg["carrierExitId"])
 slots = cfg["approvedSlots"]
 api_token = cfg["peerApiToken"]
 peer_script_src = cfg["peerScriptSource"]
+exit_rec_src = cfg.get("exitRecSource") or ""
 outer_ro_script_src = cfg.get("outerRoScriptSource") or ""
 outer_dispatch_src = cfg.get("outerDispatchSource") or ""
 outer_register_src = cfg.get("outerRegisterSource") or ""
@@ -83,13 +84,13 @@ def write_file(path: str, content: str, mode: int = 0o600):
     os.replace(tmp, path)
     os.chmod(path, mode)
 
-# 0. Ensure required packages (wireguard-tools, unbound, nftables, iproute2, tcpdump/iputils-ping)
-missing_bins = [b for b in ("wg", "unbound", "nft", "ping") if not shutil.which(b)]
+# 0. Ensure required packages (wireguard-tools, unbound, nftables, iproute2, tcpdump, iputils-ping)
+missing_bins = [b for b in ("wg", "unbound", "nft", "ping", "tcpdump") if not shutil.which(b)]
 if missing_bins and shutil.which("apt-get"):
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
     subprocess.run(["apt-get", "update", "-qq"], env=env, check=True, timeout=120)
     subprocess.run(
-        ["apt-get", "install", "-y", "-qq", "wireguard-tools", "unbound", "nftables", "iproute2", "iputils-ping", "curl"],
+        ["apt-get", "install", "-y", "-qq", "wireguard-tools", "unbound", "nftables", "iproute2", "iputils-ping", "tcpdump", "curl"],
         env=env, check=True, timeout=240,
     )
 
@@ -231,8 +232,11 @@ write_file(
 subprocess.run(["systemctl", "daemon-reload"], check=True)
 subprocess.run(["systemctl", "enable", "--now", "nsp-xr30-wg-nat.service"], check=True)
 
-# 5. Managed Residential Peer API (`nsp-exit-peer-api.service`)
+# 5. Managed Residential Peer API (`nsp-exit-peer-api.service`) + passive recorder binary
 write_file("/usr/local/bin/nsp_exit_managed_peer.py", peer_script_src, 0o755)
+if exit_rec_src:
+    os.makedirs("/opt/nsp-xr30-sample/bin", mode=0o755, exist_ok=True)
+    write_file("/opt/nsp-xr30-sample/bin/exit-rec.py", exit_rec_src, 0o755)
 os.makedirs("/var/lib/nsp-exit-passive", mode=0o755, exist_ok=True)
 os.makedirs("/var/log/exit-rec", mode=0o755, exist_ok=True)
 peer_cfg = {
@@ -268,8 +272,18 @@ subprocess.run(["systemctl", "enable", "--now", "nsp-exit-peer-api.service"], ch
 
 # 6. Optional clean IPv4-only SSRF-hardened Daily App Xray SOCKS5 on :51828
 daily_ready = False
-if enable_daily and shutil.which("xray") or os.path.isfile("/usr/local/bin/xray"):
-    xray_bin = shutil.which("xray") or "/usr/local/bin/xray"
+xray_candidates = [
+    shutil.which("xray") or "",
+    "/usr/local/bin/xray",
+    "/usr/bin/xray",
+    "/usr/local/x-ui/bin/xray-linux-amd64",
+    "/usr/local/x-ui/bin/xray-linux-arm64",
+]
+found_xray = next((p for p in xray_candidates if p and os.path.isfile(p)), "")
+if enable_daily:
+    if not found_xray:
+        raise RuntimeError("enable_daily_app requested, but xray binary was not found on exit host (install xray to /usr/local/bin/xray first)")
+    xray_bin = found_xray
     daily_cfg = {
         "log": {"loglevel": "warning"},
         "dns": {"servers": ["127.0.0.1"], "queryStrategy": "UseIPv4"},
@@ -353,7 +367,9 @@ if fnos_outer_pubkey or auth_register_pubkey:
     if changed_ak:
         write_file(ak_path, "\n".join(ak_lines) + "\n", 0o600)
 
-hk_pub_raw = open("/etc/ssh/ssh_host_ed25519_key.pub", "r", encoding="utf-8").read().split()[1]
+hk_parts = open("/etc/ssh/ssh_host_ed25519_key.pub", "r", encoding="utf-8").read().split()
+hk_type = hk_parts[0]
+hk_pub_raw = hk_parts[1]
 hk_sha256 = hashlib.sha256(base64.b64decode(hk_pub_raw)).hexdigest()
 
 print("EXIT_BOOTSTRAP_RESULT=" + json.dumps({
@@ -367,6 +383,8 @@ print("EXIT_BOOTSTRAP_RESULT=" + json.dumps({
     "approvedSlotCount": len(slots),
     "dailyAppEnabled": daily_ready,
     "dailyPort": daily_port if daily_ready else None,
+    "hostKeyType": hk_type,
+    "hostKeyBase64": hk_pub_raw,
     "hostKeySha256": hk_sha256,
     "egressIp": egress_ip,
 }))
@@ -429,15 +447,30 @@ def main() -> int:
     ap.add_argument("--peer-api-port", type=int, default=18451)
     ap.add_argument("--slot-second-octet", type=int, default=209)
     ap.add_argument("--slot-count", type=int, default=32)
+    ap.add_argument("--allocation-mode", choices=("exclusive", "shared"), default="exclusive")
+    ap.add_argument("--max-accounts", type=int, default=1)
     ap.add_argument("--enable-daily-app", action="store_true", help="Also enable :51828 clean IPv4 Daily SOCKS5 service")
     ap.add_argument("--fnos-outer-ro-pubkey-file", default="", help="Optional fnOS outer read-only SSH .pub file to authorize nsp-xr30-passive-v2")
     ap.add_argument("--auth-register-pubkey-file", default="", help="Optional Auth 4-end registrar SSH .pub file to authorize EXIT registration")
     ap.add_argument("--register-sqlite", default="", help="Optional NSP SQLite DB path to auto-register host & exits immediately")
-    ap.add_argument("--register-creds-dir", default="", help="Optional NSP 0700 credentials dir to auto-update managed inventory & runtime master carriers")
+    ap.add_argument("--register-creds-dir", default="", help="Optional NSP 0700 credentials dir to auto-update managed inventory, runtime master & 4-end transport")
     ap.add_argument("--management-base-url", default="", help="Management base URL for peer API (e.g. http://127.0.0.1:<local_tunnel_port>) when using --register-creds-dir")
-    ap.add_argument("--register-jump-targets", action="store_true", help="When --jump-ssh is used, also add us-host-<hostId> to /etc/nsp-r11-jump/targets.json on the jump host")
+    ap.add_argument("--register-jump-targets", action="store_true", help="Also add us-host-<hostId> to /etc/nsp-r11-jump/targets.json on the jump host")
     ap.add_argument("--output-sealed-json", default="", help="Optional 0600 output file for full registration credentials")
     args = ap.parse_args()
+
+    s2_doc = None
+    s2_path = os.path.join(os.path.abspath(args.register_creds_dir), "stage2_oneclick_delivery") if args.register_creds_dir else ""
+    if s2_path and os.path.isfile(s2_path):
+        s2_doc = json.loads(open(s2_path, "r", encoding="utf-8").read())
+
+    jump_ssh = args.jump_ssh.strip()
+    if not jump_ssh and isinstance(s2_doc, dict):
+        j_hosts = ((s2_doc.get("fourEndRemoteTransport") or {}).get("jumpHosts") or {})
+        for _ja, j_info in j_hosts.items():
+            if isinstance(j_info, dict) and j_info.get("sshHost"):
+                jump_ssh = f"{j_info.get('sshUser', 'root')}@{j_info['sshHost']}:{j_info.get('sshPort', 22)}"
+                break
 
     host_id = args.host_id
     carrier_exit_id = args.carrier_exit_id
@@ -459,8 +492,11 @@ def main() -> int:
         return 2
 
     here = os.path.dirname(os.path.abspath(__file__))
-    outer_dir = os.path.join(os.path.dirname(here), "固定只读返回端")
+    repo_lg_root = os.path.dirname(here)
+    outer_dir = os.path.join(repo_lg_root, "固定只读返回端")
+    exit_rec_p = os.path.join(repo_lg_root, "templates", "exit-node", "exit-rec.py")
     peer_src = open(os.path.join(here, "nsp_exit_managed_peer.py"), "r", encoding="utf-8").read()
+    exit_rec_src = open(exit_rec_p, "r", encoding="utf-8").read() if os.path.isfile(exit_rec_p) else ""
     outer_ro_src = open(os.path.join(outer_dir, "nsp-outer-exit-ro-idle.py"), "r", encoding="utf-8").read()
     outer_disp_src = open(os.path.join(outer_dir, "nsp-passive-v2-dispatch.py"), "r", encoding="utf-8").read()
     outer_reg_src = open(os.path.join(outer_dir, "nsp-four-end-tenant-register.py"), "r", encoding="utf-8").read()
@@ -482,6 +518,7 @@ def main() -> int:
             "approvedSlots": slots,
             "peerApiToken": api_token,
             "peerScriptSource": peer_src,
+            "exitRecSource": exit_rec_src,
             "outerRoScriptSource": outer_ro_src,
             "outerDispatchSource": outer_disp_src,
             "outerRegisterSource": outer_reg_src,
@@ -505,8 +542,8 @@ def main() -> int:
         "-p",
         str(args.ssh_port),
     ]
-    if args.jump_ssh.strip():
-        ssh_cmd.extend(["-J", args.jump_ssh.strip()])
+    if jump_ssh:
+        ssh_cmd.extend(["-J", jump_ssh])
     ssh_cmd.extend([args.ssh_target.strip(), f"python3 -c {shlex.quote(REMOTE_BOOTSTRAP_PY)}"])
 
     res = subprocess.run(ssh_cmd, input=payload, capture_output=True, text=True, timeout=360)
@@ -544,13 +581,17 @@ def main() -> int:
         os.chmod(out_p, 0o600)
 
     registered_nsp = False
+    fnos_registered = False
+    exit_alias = f"us-host-{host_id}"
     if args.register_sqlite:
         egress_ip = parsed["egressIp"]
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         lbl = args.label.strip() or f"US-Exit-{host_id}"
+        alloc_mode = args.allocation_mode
+        max_accts = max(1, int(args.max_accounts)) if alloc_mode == "shared" else 1
         keyring_doc = None
         if args.register_creds_dir:
-            for kr_name in ("delivery_encryption_keyring", "traffic_encryption_keyring", "token_hmac_keyring"):
+            for kr_name in ("mail_payload_enc_keyring", "traffic_encryption_keyring", "delivery_payload_enc_keyring", "delivery_encryption_keyring"):
                 kr_p = os.path.join(args.register_creds_dir, kr_name)
                 if os.path.isfile(kr_p):
                     keyring_doc = json.loads(open(kr_p, "r", encoding="utf-8").read())
@@ -564,7 +605,7 @@ def main() -> int:
             )
             if args.enable_daily_app and parsed.get("dailyAppEnabled"):
                 if not keyring_doc:
-                    raise RuntimeError("--register-creds-dir with encryption keyring required when registering --enable-daily-app into SQLite")
+                    raise RuntimeError("--register-creds-dir with mail_payload_enc_keyring required when registering --enable-daily-app into SQLite")
                 exit_key = f"us-host-{host_id}-daily:51828"
                 enc = _encrypt_nsp_traffic_secret(
                     json.dumps({"username": daily_user, "password": daily_pass}),
@@ -582,7 +623,7 @@ def main() -> int:
                          connect_host, connect_port, egress_ip,
                          cred_key_version, cred_nonce, cred_ciphertext, cred_tag,
                          allocation_mode, max_accounts, purity_status, health_status, last_probed_at, created_at, updated_at{extra_cols})
-                        VALUES (?, ?, ?, ?, ?, ?, 'proxy', 'socks', ?, 51828, ?, ?, ?, ?, ?, 'exclusive', 1, 'clean', 'ok', ?, ?, ?{extra_vals})""",
+                        VALUES (?, ?, ?, ?, ?, ?, 'proxy', 'socks', ?, 51828, ?, ?, ?, ?, ?, ?, ?, 'clean', 'ok', ?, ?, ?{extra_vals})""",
                     (
                         daily_exit_id,
                         exit_key,
@@ -596,10 +637,21 @@ def main() -> int:
                         enc["nonce"],
                         enc["ciphertext"],
                         enc["tag"],
+                        alloc_mode,
+                        max_accts,
                         now_iso,
                         now_iso,
                         now_iso,
                         *extra_args,
+                    ),
+                )
+                db.execute(
+                    """INSERT INTO traffic_control_events (event_type, summary, details_json, created_at)
+                       VALUES ('residential_exit_ip_detected', ?, ?, ?)""",
+                    (
+                        f"Bootstrap verified egress IP for exit {daily_exit_id}",
+                        json.dumps({"exitId": daily_exit_id, "detectedIp": egress_ip, "source": "exit_bootstrap"}),
+                        now_iso,
                     ),
                 )
             db.execute(
@@ -607,7 +659,7 @@ def main() -> int:
                    (id, exit_key, host_id, label, region, isp, exit_class, protocol,
                     connect_host, connect_port, egress_ip,
                     allocation_mode, max_accounts, purity_status, health_status, last_probed_at, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 'wg_carrier', 'freedom_redirect', ?, 51820, ?, 'exclusive', 1, 'clean', 'ok', ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, 'wg_carrier', 'freedom_redirect', ?, 51820, ?, ?, ?, 'clean', 'ok', ?, ?, ?)""",
                 (
                     carrier_exit_id,
                     f"us-host-{host_id}:wg",
@@ -617,8 +669,19 @@ def main() -> int:
                     args.isp,
                     egress_ip,
                     egress_ip,
+                    alloc_mode,
+                    max_accts,
                     now_iso,
                     now_iso,
+                    now_iso,
+                ),
+            )
+            db.execute(
+                """INSERT INTO traffic_control_events (event_type, summary, details_json, created_at)
+                   VALUES ('residential_exit_ip_detected', ?, ?, ?)""",
+                (
+                    f"Bootstrap verified egress IP for carrier exit {carrier_exit_id}",
+                    json.dumps({"exitId": carrier_exit_id, "detectedIp": egress_ip, "source": "exit_bootstrap"}),
                     now_iso,
                 ),
             )
@@ -636,7 +699,11 @@ def main() -> int:
                 carriers.append({"host": egress_ip, "port": 51820, "serverPublicKey": parsed["wgPublicKey"]})
                 rm_doc["carriers"] = carriers
                 _atomic_write_0600(rm_path, json.dumps(rm_doc, indent=2) + "\n")
-            inv_path = os.path.join(cdir, "router_managed_residential_inventory")
+            inv_path = os.path.join(cdir, "router_residential_inventory")
+            if not os.path.isfile(inv_path):
+                alt_inv = os.path.join(cdir, "router_managed_residential_inventory")
+                if os.path.isfile(alt_inv):
+                    inv_path = alt_inv
             if os.path.isfile(inv_path) and args.management_base_url.strip():
                 inv_doc = json.loads(open(inv_path, "r", encoding="utf-8").read())
                 hosts_list = [h for h in (inv_doc.get("hosts") or []) if int(h.get("hostId", 0)) != host_id]
@@ -669,11 +736,109 @@ def main() -> int:
                 )
                 inv_doc["hosts"] = hosts_list
                 _atomic_write_0600(inv_path, json.dumps(inv_doc, indent=2) + "\n")
+
+            if isinstance(s2_doc, dict) and isinstance(s2_doc.get("fourEndRemoteTransport"), dict):
+                ft = s2_doc["fourEndRemoteTransport"]
+                tmpl_e1 = (ft.get("nodes") or {}).get("E1") or {}
+                jump_alias = tmpl_e1.get("requiredJumpAlias") or next(iter((ft.get("jumpHosts") or {}).keys()), "r11-jump")
+                kh_path = tmpl_e1.get("knownHostsFilePath", "")
+                hk_host_label = egress_ip if int(args.ssh_port) == 22 else f"[{egress_ip}]:{int(args.ssh_port)}"
+                hk_line = f"{hk_host_label} {parsed['hostKeyType']} {parsed['hostKeyBase64']}"
+                if kh_path and os.path.isfile(kh_path):
+                    cur_kh = open(kh_path, "r", encoding="utf-8").read()
+                    if hk_line not in cur_kh:
+                        with open(kh_path, "a", encoding="utf-8") as khf:
+                            khf.write(( "" if cur_kh.endswith("\n") else "\n") + hk_line + "\n")
+                new_spec = {
+                    "sshAlias": exit_alias,
+                    "sshUser": args.ssh_target.strip().split("@")[0] if "@" in args.ssh_target else "root",
+                    "sshHost": egress_ip,
+                    "sshPort": int(args.ssh_port),
+                    "expectedHostKeySha256": parsed["hostKeySha256"],
+                    "identityFilePath": tmpl_e1.get("identityFilePath", args.ssh_identity),
+                    "knownHostsFilePath": kh_path or args.ssh_identity,
+                    "registerTenantCommand": "/usr/bin/python3 -I -B /opt/nsp-stage4-outer/nsp-four-end-tenant-register.py --role EXIT --tenants-dir /etc/nsp-outer-ro/tenants.d",
+                    "remoteConfigDir": "/etc/nsp-outer-ro/tenants.d",
+                    "authoritativeRegion": "US",
+                    "requiredJumpAlias": jump_alias,
+                    "expectedWgIf": "nspxr30wg",
+                    "remotePassiveStateBaseDir": "/var/lib/nsp-exit-passive",
+                    "remoteExitRecBaseDir": "/var/log/exit-rec",
+                }
+                exits_by_hid = dict(ft.get("exitsByHostId") or {})
+                exits_by_hid[str(host_id)] = new_spec
+                ft["exitsByHostId"] = exits_by_hid
+                exits_by_cid = dict(ft.get("exitsByCarrierExitId") or {})
+                exits_by_cid[str(carrier_exit_id)] = new_spec
+                ft["exitsByCarrierExitId"] = exits_by_cid
+                _atomic_write_0600(s2_path, json.dumps(s2_doc, indent=2) + "\n")
+
+                rf = s2_doc.get("remoteFnosSsh")
+                fnos_cfg_p = ft.get("fnosOuterSshConfigPath", "")
+                fnos_kh_p = ft.get("fnosOuterKnownHostsPath", "")
+                if isinstance(rf, dict) and rf.get("sshHost") and fnos_cfg_p and fnos_kh_p:
+                    fnos_py = (
+                        "import json, os, re, sys\n"
+                        "req = json.loads(sys.stdin.read())\n"
+                        "cfg_p, kh_p, alias = req['cfg'], req['kh'], req['alias']\n"
+                        "cur = open(cfg_p, 'r', encoding='utf-8').read() if os.path.isfile(cfg_p) else ''\n"
+                        "if not re.search(r'(?m)^Host\\s+' + re.escape(alias) + r'\\s*$', cur):\n"
+                        "    m = re.search(r'(?m)^\\s*IdentityFile\\s+(\\S+)', cur)\n"
+                        "    id_f = m.group(1) if m else '~/.ssh/id_ed25519'\n"
+                        "    stanza = (\n"
+                        "        f'\\nHost {alias}\\n'\n"
+                        "        f'  HostName {req[\"ip\"]}\\n'\n"
+                        "        f'  User {req[\"user\"]}\\n'\n"
+                        "        f'  Port {req[\"port\"]}\\n'\n"
+                        "        f'  IdentityFile {id_f}\\n'\n"
+                        "        f'  IdentitiesOnly yes\\n'\n"
+                        "        f'  ProxyCommand ssh -F {cfg_p} -o UserKnownHostsFile={kh_p} {req[\"jump\"]} '\n"
+                        "        f'\\n'\n"
+                        "    )\n"
+                        "    stanza = stanza.replace(f' {req[\"jump\"]} \\n', f' {req[\"jump\"]} {alias}\\n')\n"
+                        "    open(cfg_p, 'a', encoding='utf-8').write(stanza)\n"
+                        "    os.chmod(cfg_p, 0o600)\n"
+                        "cur_kh = open(kh_p, 'r', encoding='utf-8').read() if os.path.isfile(kh_p) else ''\n"
+                        "for host_tok in (alias, req['hk_label']):\n"
+                        "    ln = f'{host_tok} {req[\"hk_type\"]} {req[\"hk_b64\"]}'\n"
+                        "    if ln not in cur_kh:\n"
+                        "        cur_kh += ('' if (not cur_kh or cur_kh.endswith('\\n')) else '\\n') + ln + '\\n'\n"
+                        "open(kh_p, 'w', encoding='utf-8').write(cur_kh)\n"
+                        "os.chmod(kh_p, 0o600)\n"
+                    )
+                    subprocess.run(
+                        [
+                            rf.get("sshBin", "ssh"),
+                            "-o", "BatchMode=yes",
+                            "-o", "ConnectTimeout=15",
+                            "-o", f"UserKnownHostsFile={rf['knownHostsFilePath']}",
+                            "-i", rf["identityFilePath"],
+                            "-p", str(rf.get("sshPort", 22)),
+                            f"{rf.get('sshUser', 'root')}@{rf['sshHost']}",
+                            f"python3 -c {shlex.quote(fnos_py)}",
+                        ],
+                        input=json.dumps({
+                            "cfg": fnos_cfg_p,
+                            "kh": fnos_kh_p,
+                            "alias": exit_alias,
+                            "ip": egress_ip,
+                            "user": new_spec["sshUser"],
+                            "port": int(args.ssh_port),
+                            "jump": jump_alias,
+                            "hk_label": hk_host_label,
+                            "hk_type": parsed["hostKeyType"],
+                            "hk_b64": parsed["hostKeyBase64"],
+                        }),
+                        text=True,
+                        check=True,
+                        timeout=25,
+                    )
+                    fnos_registered = True
         registered_nsp = True
 
     jump_registered = False
-    if args.register_jump_targets and args.jump_ssh.strip():
-        j_spec = args.jump_ssh.strip()
+    if (args.register_jump_targets or args.register_creds_dir) and jump_ssh:
+        j_spec = jump_ssh
         j_host, j_port = (j_spec.rsplit(":", 1)[0], j_spec.rsplit(":", 1)[1]) if ":" in j_spec else (j_spec, "22")
         j_py = (
             "import json, os, sys; req = json.loads(sys.stdin.read()); "
@@ -687,7 +852,7 @@ def main() -> int:
         )
         subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-i", args.ssh_identity, "-p", str(j_port), j_host, f"python3 -c {shlex.quote(j_py)}"],
-            input=json.dumps({"alias": f"us-host-{host_id}", "ip": parsed["egressIp"], "port": args.ssh_port}),
+            input=json.dumps({"alias": exit_alias, "ip": parsed["egressIp"], "port": args.ssh_port}),
             text=True,
             check=True,
             timeout=25,
@@ -702,6 +867,7 @@ def main() -> int:
                 "hostId": parsed["hostId"],
                 "carrierExitId": parsed["carrierExitId"],
                 "dailyExitId": daily_exit_id or None,
+                "sshAlias": exit_alias,
                 "wgInterface": parsed["wgInterface"],
                 "wgPort": parsed["wgPort"],
                 "wgPublicKey": parsed["wgPublicKey"],
@@ -711,6 +877,7 @@ def main() -> int:
                 "hostKeySha256": parsed["hostKeySha256"],
                 "registeredIntoNsp": registered_nsp,
                 "registeredOnJump": jump_registered,
+                "registeredOnFnos": fnos_registered,
                 "sealedOutputWritten": bool(args.output_sealed_json),
             },
             indent=2,

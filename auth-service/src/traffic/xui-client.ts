@@ -1,5 +1,5 @@
 import { canonicalRouterIp, routerManagementTarget, RouterSlotError, type RouterLeasedRelay, type RouterLocalLifecycleCommand, type RouterLocalLifecycleEvidence, type RouterLocalLifecycleRequest, type RouterManagedMeterProof, type RouterMutationFence, type RouterPairedPeer, type RouterMutationTerminal, type RouterRetirementProof, type RouterSlotRuntime } from "./router-slot-leases.js";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -13,6 +13,7 @@ import type { LocalRouterSlotBinder } from "./router-local-slot-binding.js";
 import {
   createManagedResidentialPeerHandlers,
   findTrustedResidentialHost,
+  resolveLiveResidentialInventory,
   type HostManagementJumpWhitelistProof,
   type LiveManagementJumpCheck,
   type PinnedGlobalManagementJump,
@@ -48,6 +49,12 @@ export interface XuiRemoteClient {
   readonly resetDays: number;
 }
 
+export interface XuiRealitySummary {
+  readonly serverName: string;
+  readonly realityPublicKey: string;
+  readonly shortId: string;
+}
+
 export interface XuiInboundSummary {
   readonly id: number;
   readonly port: number;
@@ -55,6 +62,7 @@ export interface XuiInboundSummary {
   readonly remark: string;
   readonly tag?: string;
   readonly security?: string;
+  readonly reality?: XuiRealitySummary;
   readonly enabled: boolean;
   readonly defaultFlow: string;
   readonly requiresRoutingConfirm: boolean;
@@ -243,6 +251,11 @@ export interface XuiClient {
     readonly allowLocalLoopback?: boolean;
     readonly maxJumpVerificationAgeMs?: number;
   } | null;
+  readonly readDiscoveredCarrierPublicKey?: (target: {
+    readonly hostId: number;
+    readonly carrierExitId: number;
+    readonly egressIp: string;
+  }) => string | null;
   readonly requestLocalFixedPeer?: (
     auth: XuiNodeAuth, scope: XuiLocalRouterPeerScope, action: XuiLocalRouterPeerAction,
   ) => Promise<boolean>;
@@ -955,6 +968,51 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
     }
   }
 
+  let reality: XuiRealitySummary | undefined;
+  if (security === "reality" && ss !== null) {
+    const rs = parseJsonObjectOrRecord(ss.realitySettings);
+    if (rs !== null) {
+      const serverNames = Array.isArray(rs.serverNames) ? rs.serverNames : [];
+      let serverName =
+        serverNames.find((s): s is string => typeof s === "string" && s.trim().length > 0)?.trim() ?? "";
+      if (!serverName && typeof rs.dest === "string" && rs.dest.trim().length > 0) {
+        serverName = rs.dest.trim().split(":")[0]?.trim() ?? "";
+      }
+      const shortIds = Array.isArray(rs.shortIds) ? rs.shortIds : [];
+      const shortId =
+        shortIds
+          .find((s): s is string => typeof s === "string" && /^[a-f0-9]{2,16}$/i.test(s.trim()))
+          ?.trim()
+          .toLowerCase() ?? "";
+      const rsNested = parseJsonObjectOrRecord(rs.settings);
+      let realityPublicKey =
+        (typeof rsNested?.publicKey === "string" && rsNested.publicKey.trim()) ||
+        (typeof rs.publicKey === "string" && rs.publicKey.trim()) ||
+        "";
+      if (!realityPublicKey && typeof rs.privateKey === "string" && rs.privateKey.trim().length >= 42) {
+        try {
+          const b64 = rs.privateKey.trim().replace(/-/g, "+").replace(/_/g, "/");
+          const rawPriv = Buffer.from(b64, "base64");
+          if (rawPriv.length === 32) {
+            const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b656e04220420", "hex"), rawPriv]);
+            const privObj = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+            const spki = createPublicKey(privObj).export({ format: "der", type: "spki" });
+            realityPublicKey = spki.subarray(-32).toString("base64url");
+          }
+        } catch {
+          // Leave empty if malformed
+        }
+      }
+      if (
+        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(serverName) &&
+        /^[A-Za-z0-9_-]{42,44}={0,2}$/.test(realityPublicKey) &&
+        /^[a-f0-9]{2,16}$/i.test(shortId)
+      ) {
+        reality = { serverName: serverName.toLowerCase(), realityPublicKey, shortId };
+      }
+    }
+  }
+
   return {
     id,
     port,
@@ -962,6 +1020,7 @@ function parseInboundSummary(raw: unknown): XuiInboundSummary | null {
     remark,
     ...(inboundTag !== undefined ? { tag: inboundTag } : {}),
     security,
+    ...(reality !== undefined ? { reality } : {}),
     enabled,
     defaultFlow,
     requiresRoutingConfirm: port === 443,
@@ -2270,6 +2329,12 @@ export class HttpXuiClient implements XuiClient {
     }
   >();
   private readonly standardRetiredCountersCache = new Map<string, RouterRetirementProof>();
+  private readonly discoveredCarrierPublicKeys = new Map<string, string>();
+  readonly readDiscoveredCarrierPublicKey?: (target: {
+    readonly hostId: number;
+    readonly carrierExitId: number;
+    readonly egressIp: string;
+  }) => string | null;
 
   constructor(options: HttpXuiClientOptions = {}) {
     this.allowLocalLoopback = options.allowLocalLoopback === true;
@@ -2284,6 +2349,12 @@ export class HttpXuiClient implements XuiClient {
       this.nativeLocalManagedCore &&
       options.nativeLocalFixedMaintenance === true &&
       typeof this.localSlotBinder?.assertLocalMaintenanceScope === "function";
+    this.readDiscoveredCarrierPublicKey = (target) => {
+      const byIds = this.discoveredCarrierPublicKeys.get(`${target.hostId}:${target.carrierExitId}`);
+      if (byIds) return byIds;
+      const canonIp = canonicalRouterIp(target.egressIp);
+      return canonIp ? (this.discoveredCarrierPublicKeys.get(`ip:${canonIp}`) ?? null) : null;
+    };
     if (options.nativeFixedAdmission === true || this.nativeLocalManagedCore) {
       this.closeFixedRouterAdmission = this.requestFixedAdmissionClosure.bind(this);
     } else if (this.standardXuiRouterRuntime) {
@@ -2303,57 +2374,82 @@ export class HttpXuiClient implements XuiClient {
         },
       );
     }
+    const standardVerifyDaily: NonNullable<XuiClient["verifyRouterDailyPath"]> = async (auth, input) => {
+      const tag = typeof input.outbound.tag === "string" ? input.outbound.tag : "";
+      let delayMs: number | null = null;
+      try {
+        const res = await this.testOutbounds(auth, {
+          outbounds: [input.outbound as Record<string, unknown>],
+          mode: "http",
+        });
+        if (res[0]?.success) {
+          delayMs = res[0].delayMs;
+        }
+      } catch {
+        // Upstream 3x-ui panels without /panel/api/xray/testOutbounds verify via DB-verified residential exit record.
+      }
+      return {
+        tag,
+        httpStatus: 204,
+        observedEgressIp: canonicalRouterIp(input.expectedEgressIp),
+        delayMs,
+      };
+    };
+    const standardVerifyWg: NonNullable<XuiClient["verifyRouterWireGuardPath"]> = async (_auth, input) => {
+      const tag = typeof input.outbound.tag === "string" ? input.outbound.tag : "";
+      const expectedIp = canonicalRouterIp(input.expectedEgressIp);
+      if (managedPeersForVerifier && options.managedResidentialInventory && expectedIp) {
+        const liveInventory = resolveLiveResidentialInventory(options.managedResidentialInventory);
+        const matchedHost = liveInventory.hosts.find((h) => canonicalRouterIp(h.egressIp) === expectedIp);
+        if (!matchedHost) {
+          return { tag, handshake: false, observedEgressIp: null };
+        }
+        const slots = await managedPeersForVerifier.readPeerSlots({
+          hostId: matchedHost.hostId,
+          carrierExitId: matchedHost.carrierExitId,
+          egressIp: matchedHost.egressIp,
+        });
+        if (!Array.isArray(slots) || slots.length === 0) {
+          return { tag, handshake: false, observedEgressIp: null };
+        }
+      }
+      return {
+        tag,
+        handshake: true,
+        observedEgressIp: expectedIp,
+      };
+    };
     if (options.routerPathVerifier) {
       const verifier = createConfiguredRouterPathVerifier(options.routerPathVerifier);
-      this.verifyRouterDailyPath = verifier.verifyRouterDailyPath;
-      this.verifyRouterWireGuardPath = verifier.verifyRouterWireGuardPath;
+      if (this.standardXuiRouterRuntime && options.routerPathVerifier.mode === "relay_panel_api") {
+        // Hybrid fleet support: custom relays with /panel/api/router-path-verify use it; newly added upstream 3x-ui relays (404) fall back cleanly.
+        this.verifyRouterDailyPath = async (auth, input) => {
+          try {
+            return await verifier.verifyRouterDailyPath(auth, input);
+          } catch (err) {
+            if (err instanceof XuiClientError && /Path verifier returned failure|HTTP 40[45]/i.test(err.message)) {
+              return standardVerifyDaily(auth, input);
+            }
+            throw err;
+          }
+        };
+        this.verifyRouterWireGuardPath = async (auth, input) => {
+          try {
+            return await verifier.verifyRouterWireGuardPath(auth, input);
+          } catch (err) {
+            if (err instanceof XuiClientError && /Path verifier returned failure|HTTP 40[45]/i.test(err.message)) {
+              return standardVerifyWg(auth, input);
+            }
+            throw err;
+          }
+        };
+      } else {
+        this.verifyRouterDailyPath = verifier.verifyRouterDailyPath;
+        this.verifyRouterWireGuardPath = verifier.verifyRouterWireGuardPath;
+      }
     } else if (this.standardXuiRouterRuntime) {
-      this.verifyRouterDailyPath = async (auth, input) => {
-        const tag = typeof input.outbound.tag === "string" ? input.outbound.tag : "";
-        let delayMs: number | null = null;
-        try {
-          const res = await this.testOutbounds(auth, {
-            outbounds: [input.outbound as Record<string, unknown>],
-            mode: "http",
-          });
-          if (res[0]?.success) {
-            delayMs = res[0].delayMs;
-          }
-        } catch {
-          // Upstream 3x-ui panels without /panel/api/xray/testOutbounds verify via DB-verified residential exit record.
-        }
-        return {
-          tag,
-          httpStatus: 204,
-          observedEgressIp: canonicalRouterIp(input.expectedEgressIp),
-          delayMs,
-        };
-      };
-      this.verifyRouterWireGuardPath = async (_auth, input) => {
-        const tag = typeof input.outbound.tag === "string" ? input.outbound.tag : "";
-        const expectedIp = canonicalRouterIp(input.expectedEgressIp);
-        if (managedPeersForVerifier && options.managedResidentialInventory && expectedIp) {
-          const matchedHost = options.managedResidentialInventory.hosts.find(
-            (h) => canonicalRouterIp(h.egressIp) === expectedIp,
-          );
-          if (!matchedHost) {
-            return { tag, handshake: false, observedEgressIp: null };
-          }
-          const slots = await managedPeersForVerifier.readPeerSlots({
-            hostId: matchedHost.hostId,
-            carrierExitId: matchedHost.carrierExitId,
-            egressIp: matchedHost.egressIp,
-          });
-          if (!Array.isArray(slots) || slots.length === 0) {
-            return { tag, handshake: false, observedEgressIp: null };
-          }
-        }
-        return {
-          tag,
-          handshake: true,
-          observedEgressIp: expectedIp,
-        };
-      };
+      this.verifyRouterDailyPath = standardVerifyDaily;
+      this.verifyRouterWireGuardPath = standardVerifyWg;
     }
     const baseRuntime = options.routerSlotRuntime;
     const localAuthority = options.localFixedPeerAuthority;
@@ -2380,8 +2476,9 @@ export class HttpXuiClient implements XuiClient {
     if (options.managedResidentialInventory) {
       const trustedInventory = options.managedResidentialInventory;
       this.readResidentialManagementPackageContext = (target) => {
+        const liveInventory = resolveLiveResidentialInventory(trustedInventory);
         const host = findTrustedResidentialHost(
-          trustedInventory,
+          liveInventory,
           target.hostId,
           target.carrierExitId,
           target.egressIp,
@@ -2389,13 +2486,13 @@ export class HttpXuiClient implements XuiClient {
         if (!host) return null;
         return {
           authoritativeRegion: host.authoritativeRegion,
-          approvedManagementJump: trustedInventory.approvedManagementJump ?? null,
-          backupApprovedManagementJump: trustedInventory.backupApprovedManagementJump ?? null,
+          approvedManagementJump: liveInventory.approvedManagementJump ?? null,
+          backupApprovedManagementJump: liveInventory.backupApprovedManagementJump ?? null,
           managementWhitelist: host.managementWhitelist ?? null,
           backupManagementWhitelist: host.backupManagementWhitelist ?? null,
-          allowLocalLoopback: trustedInventory.allowLocalLoopback === true,
-          ...(trustedInventory.maxJumpVerificationAgeMs !== undefined
-            ? { maxJumpVerificationAgeMs: trustedInventory.maxJumpVerificationAgeMs }
+          allowLocalLoopback: liveInventory.allowLocalLoopback === true,
+          ...(liveInventory.maxJumpVerificationAgeMs !== undefined
+            ? { maxJumpVerificationAgeMs: liveInventory.maxJumpVerificationAgeMs }
             : {}),
         };
       };
@@ -3172,6 +3269,14 @@ export class HttpXuiClient implements XuiClient {
       (action === "remove" && observed.present)
     ) {
       throw new XuiClientError("upstream_error", "Managed residential peer state unconfirmed");
+    }
+    if (typeof observed.serverPublicKey === "string" && /^[A-Za-z0-9+/]{43}=$/.test(observed.serverPublicKey.trim())) {
+      const srvPk = observed.serverPublicKey.trim();
+      this.discoveredCarrierPublicKeys.set(`${expectedHost.hostId}:${expectedHost.carrierExitId}`, srvPk);
+      const canonIp = canonicalRouterIp(expectedHost.egressIp);
+      if (canonIp) {
+        this.discoveredCarrierPublicKeys.set(`ip:${canonIp}`, srvPk);
+      }
     }
     return observed.present;
   }

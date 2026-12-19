@@ -5977,6 +5977,7 @@ async function getRouterFixedSites(
   options: TrafficServiceRuntimeOptions & { readonly allowLocalLoopback?: boolean },
   resources: ReturnType<typeof readRouterResources>,
   inboundIds?: OneClickProvisionInput["inboundIdByNodeId"],
+  allowStandardCatchAllBootstrap = false,
 ) {
   const {database,xuiClient} = options;
   const allowLoopback = options.allowLocalLoopback === true;
@@ -6006,13 +6007,18 @@ async function getRouterFixedSites(
   }) || sameRelayEndpoint) {
     throw new TrafficControlDomainError(409, "router_relay_not_safe");
   }
+  const canAutoBootstrapStandard =
+    allowStandardCatchAllBootstrap && process.env.ROUTER_STANDARD_XUI_RUNTIME === "true";
   return Promise.all(guarded.map(async ({node,auth}) => {
     const before = await getXrayTemplate.call(xuiClient,auth);
     const panelHost = new URL(auth.baseUrl).hostname.replace(/^\[|\]$/g, "");
     const explicitInbound = inboundIds?.[String(node.id)];
     const allowLoopbackHighPort =
       allowLoopback && panelHost === "127.0.0.1" && explicitInbound !== undefined;
-    if (!before || (!allowLoopbackHighPort && !hasPort443CatchAllBlackhole(before.xraySettingJson))) {
+    if (!before) {
+      throw new TrafficControlDomainError(409,"router_blackhole_required");
+    }
+    if (!canAutoBootstrapStandard && !allowLoopbackHighPort && !hasPort443CatchAllBlackhole(before.xraySettingJson)) {
       throw new TrafficControlDomainError(409,"router_blackhole_required");
     }
     const inbounds = await xuiClient.listInbounds(auth);
@@ -6025,19 +6031,53 @@ async function getRouterFixedSites(
     if (candidates.length !== 1 || !inbound?.tag || inbound.defaultFlow !== "xtls-rprx-vision") {
       throw new TrafficControlDomainError(409,"router_reality_inbound_unproven");
     }
-    if (inbound.port === 443 && !hasPort443CatchAllBlackhole(before.xraySettingJson)) {
-      throw new TrafficControlDomainError(409,"router_blackhole_required");
+    let needsCatchAllBootstrap = false;
+    const portHasBh = inbound.port !== 443 || hasPort443CatchAllBlackhole(before.xraySettingJson);
+    let fixedCatchAllOk = false;
+    if (portHasBh) {
+      try {
+        requireRouterFixedCatchAll(before,inbound.tag);
+        fixedCatchAllOk = true;
+      } catch {
+        fixedCatchAllOk = false;
+      }
     }
-    try {
-      requireRouterFixedCatchAll(before,inbound.tag);
-    } catch {
-      throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
+    if (!portHasBh || !fixedCatchAllOk) {
+      if (!canAutoBootstrapStandard) {
+        throw new TrafficControlDomainError(409, !portHasBh ? "router_blackhole_required" : "router_fixed_routes_changed");
+      }
+      // On a fresh or NSP-routed standard 3x-ui relay, only auto-bootstrap the inbound catch-all blackhole
+      // when zero existing clients on that inbound would lose direct routing.
+      let allExistingClientsExplicitlyRouted = true;
+      if (inbound.clients.length > 0) {
+        try {
+          const parsedTpl = JSON.parse(before.xraySettingJson) as { routing?: { rules?: Array<{ user?: unknown }> } };
+          const tplRules = Array.isArray(parsedTpl.routing?.rules) ? parsedTpl.routing!.rules : [];
+          const routedEmails = new Set<string>();
+          for (const r of tplRules) {
+            if (Array.isArray(r?.user)) {
+              for (const u of r.user) {
+                if (typeof u === "string" && u.trim()) routedEmails.add(u.trim().toLowerCase());
+              }
+            }
+          }
+          allExistingClientsExplicitlyRouted = inbound.clients.every((c) =>
+            routedEmails.has(c.clientEmail.trim().toLowerCase()),
+          );
+        } catch {
+          allExistingClientsExplicitlyRouted = false;
+        }
+      }
+      if (!allExistingClientsExplicitlyRouted) {
+        throw new TrafficControlDomainError(409,"router_blackhole_required");
+      }
+      needsCatchAllBootstrap = true;
     }
     const location: RouterFixedRelayLocation = {
       nodeId:node.id,managementTarget:routerManagementTarget(auth),physicalRelayIp:canonicalRouterIp(node.relay_ip)!,
       inboundId:inbound.id,inboundTag:inbound.tag,
     };
-    return {node,auth,before,inbound,inbounds,location};
+    return {node,auth,before,inbound,inbounds,location,needsCatchAllBootstrap};
   }));
 }
 
@@ -6091,7 +6131,13 @@ export async function prepareRouterFixedGroup(
   };
   assertNoPendingWork();
   const resources = readRouterResources(database,selection,clock());
-  const sites = await getRouterFixedSites(options,resources,inboundIds);
+  const recorded = readPreparedRouterFixedGroup(database,key);
+  const sites = await getRouterFixedSites(
+    options,
+    resources,
+    inboundIds,
+    !recorded && process.env.ROUTER_STANDARD_XUI_RUNTIME === "true",
+  );
   const primary = {hostId:resources.primary.row.host_id!,carrierExitId:resources.primary.carrier.id,egressIp:resources.primary.ip};
   const standby = {hostId:resources.standby.row.host_id!,carrierExitId:resources.standby.carrier.id,egressIp:resources.standby.ip};
   const [primaryInventory,standbyInventory] = await Promise.all([
@@ -6119,10 +6165,9 @@ export async function prepareRouterFixedGroup(
   const digestFor = (snapshot: XuiXrayTemplateSnapshot, relay: RouterFixedSlotGroup["relays"][number]) =>
     fixedRouterRoutingDigest(snapshot,{fixedInboundTag:relay.inboundTag,
       clients:Object.values(relay.emails).map((clientEmail) => ({clientEmail}))});
-  const verifyRunning = (auth: XuiNodeAuth, relay: RouterFixedSlotGroup["relays"][number], snapshot: XuiXrayTemplateSnapshot) =>
+    const verifyRunning = (auth: XuiNodeAuth, relay: RouterFixedSlotGroup["relays"][number], snapshot: XuiXrayTemplateSnapshot) =>
     requireNativeFixedRouting(xuiClient,auth,{fixedInboundTag:relay.inboundTag,
       clients:Object.values(relay.emails).map((clientEmail) => ({clientEmail}))},snapshot);
-  const recorded = readPreparedRouterFixedGroup(database,key);
   if (recorded) {
     if (!isDeepStrictEqual(group,recorded.group)) throw new TrafficControlDomainError(409,"router_fixed_inventory_changed");
     for (const [index,{auth,before}] of sites.entries()) {
@@ -6148,7 +6193,7 @@ export async function prepareRouterFixedGroup(
     throw new TrafficControlDomainError(409,"router_fixed_group_occupied");
   }
 
-  const changes = await Promise.all(sites.map(async ({node,auth,before,inbound,inbounds},index) => {
+  const changes = await Promise.all(sites.map(async ({node,auth,before,inbound,inbounds,needsCatchAllBootstrap},index) => {
     if (!evaluateNodeStreamActivity(database,node.id,clock()).isSafeToRestartXray) {
       throw new TrafficControlDomainError(409,"router_fixed_maintenance_unavailable");
     }
@@ -6157,12 +6202,30 @@ export async function prepareRouterFixedGroup(
     if (!routerTopologyMatches(running,before)) {
       throw new TrafficControlDomainError(409,"router_fixed_routes_changed");
     }
-    await requireNativeFixedRouting(xuiClient,auth,{fixedInboundTag:relay.inboundTag,clients:[]},before);
+    if (!needsCatchAllBootstrap) {
+      await requireNativeFixedRouting(xuiClient,auth,{fixedInboundTag:relay.inboundTag,clients:[]},before);
+    }
     const root = validateXrayConfigIntegrity(before.xraySettingJson,options.allowLocalLoopback === true);
     const outbounds = [...root.outbounds as Record<string,unknown>[]];
+    if (needsCatchAllBootstrap && !outbounds.some((ob) => String(ob.protocol ?? "").toLowerCase() === "blackhole")) {
+      outbounds.push({ tag: "blocked", protocol: "blackhole", settings: {} });
+    }
     const roles = [[relay.emails.liveE1,resources.primary.carrier,true],
       [relay.emails.liveE2,resources.standby.carrier,true],[relay.emails.dailyE1,resources.primary.row,false]] as const;
-    const rules = (root.routing as {rules:Record<string,unknown>[]}).rules;
+    const rawRules = (root.routing as {rules:Record<string,unknown>[]}).rules;
+    const rules = needsCatchAllBootstrap
+      ? [
+          ...rawRules,
+          {
+            type: "field",
+            network: "tcp,udp",
+            inboundTag: [relay.inboundTag],
+            outboundTag: String(
+              outbounds.find((ob) => String(ob.protocol ?? "").toLowerCase() === "blackhole")?.tag ?? "blocked",
+            ),
+          },
+        ]
+      : rawRules;
     const localMounts: Array<{exitId:number;tag:string}> = [];
     const intended = roles.map(([email,exit,live]) => {
       if (rules.some((rule) => Array.isArray(rule.user) && rule.user.some((user) =>
@@ -6180,7 +6243,11 @@ export async function prepareRouterFixedGroup(
       }
       return {email,exit,live,tag};
     });
-    let json = JSON.stringify({...root,outbounds});
+    let json = JSON.stringify({
+      ...root,
+      outbounds,
+      routing: { ...(root.routing as Record<string, unknown>), rules },
+    });
     for (const {email,exit,live,tag} of intended) {
       const candidate = applySurgicalPort443ClientRoute(json,{clientEmail:email,exitKey:exit.exit_key,
         explicitOutboundTag:tag,role:live ? "live" : "app",channelMode:live ? "wg_carrier" : "socks_app",
@@ -6325,7 +6392,6 @@ async function provisionRouterTopology(
   const resources = readRouterResources(database, selection, clock());
   const prepared: PreparedRouterRelay[] = [];
   const probeResults: OneClickProvisionProbeItem[] = [];
-  let sites = await getRouterFixedSites(options,resources,input.inboundIdByNodeId);
   const catalogKey = normalizeRouterFixedKey(selection);
   let preparedGroup = readPreparedRouterFixedGroup(database,catalogKey);
   const autoPrepareEnabled =
@@ -6398,8 +6464,8 @@ async function provisionRouterTopology(
       adminUserId,
       input.inboundIdByNodeId,
     );
-    sites = await getRouterFixedSites(options, resources, input.inboundIdByNodeId);
   }
+  const sites = await getRouterFixedSites(options, resources, input.inboundIdByNodeId);
   const group = preparedGroup?.group;
   if (!group || !/^[a-zA-Z0-9._-]{1,96}$/.test(group.id) || !Array.isArray(group.relays) ||
       group.relays.length !== 2 || !Array.isArray(group.peers) || group.peers.length !== 3) {
@@ -6660,9 +6726,15 @@ async function provisionRouterTopology(
         startupPolicy: ROUTER_STARTUP_POLICY,
       };
       const result = { routerHandoff, probeResults, syncedNodes: prepared.map((relay) => relay.nodeCode) };
+      const discoveredTopologyCrypto = {
+        r1Reality: prepared[0]?.inbound.reality ?? null,
+        r2Reality: prepared[1]?.inbound.reality ?? null,
+        e1ServerPublicKey: xuiClient.readDiscoveredCarrierPublicKey?.(primary) ?? null,
+        e2ServerPublicKey: xuiClient.readDiscoveredCarrierPublicKey?.(standby) ?? null,
+      };
       completeRouterLease(database,generation,account.id,createdAt);
       recordTrafficEvent(database,{ eventType:"router_plan_ready",accountId:account.id,actorAdminId:adminUserId,
-        summary:accountKey,details:{ generation, routerActivation:activation,result },createdAt });
+        summary:accountKey,details:{ generation, routerActivation:activation,discoveredTopologyCrypto,result },createdAt });
       appendRouterDelivery(database,{accountId:account.id,generation,deliveryId:activation.deliveryId,
         configurationVersion:activation.configurationVersion,phase:"staged"},createdAt,adminUserId);
       return result;

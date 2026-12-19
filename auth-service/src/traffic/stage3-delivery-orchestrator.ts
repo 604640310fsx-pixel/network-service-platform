@@ -41,6 +41,7 @@ import {
   deliverSignedUnitToLocalFnosReceiver,
   isStage2DeployConfirmed,
   readStage2OrderDeliverySummary,
+  resolveLiveStage2DeliveryRuntime,
   retryStage2PostClaimSync,
   runHardenedPinnedSshForcedCommand,
   type Stage2LocalDeployRuntimeConfig,
@@ -755,7 +756,8 @@ export async function syncStage3FourEndRegistrationLive(params: {
   readonly executedRoles: readonly Stage3FourEndRole[];
   readonly skippedRoles: readonly Stage3FourEndRole[];
 }> {
-  const { db, runtime, accountId, now } = params;
+  const { db, accountId, now } = params;
+  const runtime = resolveLiveStage2DeliveryRuntime(params.runtime);
   const transport = runtime.fourEndRemoteTransport;
   if (!transport) {
     throw new TrafficControlDomainError(409, "stage4_four_end_remote_transport_not_configured");

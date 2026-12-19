@@ -513,6 +513,18 @@ export function validateTrustedResidentialInventory(
   });
 }
 
+interface ResidentialInventoryHotReloadState {
+  readonly directory: string;
+  readonly filename: string;
+  mtimeMs: number;
+  current: TrustedResidentialInventoryConfig;
+}
+
+const residentialInventoryHotReloadMap = new WeakMap<
+  TrustedResidentialInventoryConfig,
+  ResidentialInventoryHotReloadState
+>();
+
 export function loadTrustedResidentialInventory(
   directory: string | undefined,
   filename = "router_residential_inventory",
@@ -521,7 +533,39 @@ export function loadTrustedResidentialInventory(
     throw new Error("Private residential inventory directory required");
   }
   const text = readSealedTextFile(directory, filename, 65_536);
-  return validateTrustedResidentialInventory(JSON.parse(text), directory);
+  const loaded = validateTrustedResidentialInventory(JSON.parse(text), directory);
+  try {
+    const st = lstatSync(join(directory, filename));
+    residentialInventoryHotReloadMap.set(loaded, {
+      directory,
+      filename,
+      mtimeMs: st.mtimeMs,
+      current: loaded,
+    });
+  } catch {
+    // Non-fatal if stat unavailable
+  }
+  return loaded;
+}
+
+export function resolveLiveResidentialInventory(
+  inventory: TrustedResidentialInventoryConfig,
+): TrustedResidentialInventoryConfig {
+  const tracked = residentialInventoryHotReloadMap.get(inventory);
+  if (!tracked) return inventory;
+  try {
+    const st = lstatSync(join(tracked.directory, tracked.filename));
+    if (st.mtimeMs !== tracked.mtimeMs) {
+      const text = readSealedTextFile(tracked.directory, tracked.filename, 65_536);
+      const reloaded = validateTrustedResidentialInventory(JSON.parse(text), tracked.directory);
+      tracked.mtimeMs = st.mtimeMs;
+      tracked.current = reloaded;
+      residentialInventoryHotReloadMap.set(reloaded, tracked);
+    }
+  } catch {
+    // Preserve last validated inventory if concurrent atomic replace is mid-flight
+  }
+  return tracked.current;
 }
 
 function evaluateSinglePinnedJumpAccess(
@@ -1073,12 +1117,14 @@ export function createManagedResidentialPeerHandlers(
       readonly egressIp: string;
     }): Promise<readonly RouterPeerSlot[]> {
       // Enforce inventory membership and single global jump/whitelist policy before slot selection.
-      const { host } = await authorizeResidentialManagementAuth(inventory, target, options);
+      const liveInventory = resolveLiveResidentialInventory(inventory);
+      const { host } = await authorizeResidentialManagementAuth(liveInventory, target, options);
       return host.approvedSlots.map((slot) => ({ ...slot }));
     },
 
     async readPeer(peer: RouterPeerLease): Promise<{ readonly generation: number; readonly peer: RouterPeerLease } | null> {
-      const { host, auth } = await authorizeResidentialManagementAuth(inventory, peer, options);
+      const liveInventory = resolveLiveResidentialInventory(inventory);
+      const { host, auth } = await authorizeResidentialManagementAuth(liveInventory, peer, options);
       assertApprovedResidentialPeerSlot(host, peer);
       const occupied = await executeManagedPeer(
         auth,
@@ -1096,7 +1142,8 @@ export function createManagedResidentialPeerHandlers(
     },
 
     async readPairedPeer(generation: number, peer: RouterPairedPeer): Promise<RouterPairedPeer | null> {
-      const { host, auth } = await authorizeResidentialManagementAuth(inventory, peer, options);
+      const liveInventory = resolveLiveResidentialInventory(inventory);
+      const { host, auth } = await authorizeResidentialManagementAuth(liveInventory, peer, options);
       assertApprovedResidentialPeerSlot(host, peer);
       const present = await executeManagedPeer(
         auth,
@@ -1122,7 +1169,8 @@ export function createManagedResidentialPeerHandlers(
       if (fence.operation !== `${action}_peer:${peer.role}`) {
         throw new TrafficControlDomainError(409, "router_peer_operation_invalid");
       }
-      const { host, auth } = await authorizeResidentialManagementAuth(inventory, peer, options);
+      const liveInventory = resolveLiveResidentialInventory(inventory);
+      const { host, auth } = await authorizeResidentialManagementAuth(liveInventory, peer, options);
       assertApprovedResidentialPeerSlot(host, peer);
       const present = await executeManagedPeer(
         auth,

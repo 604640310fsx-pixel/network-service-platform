@@ -29,7 +29,9 @@ import { issueCsrfToken } from "../src/http/csrf.js";
 import { authorizeRouterDeviceAuthenticatedTransport } from "../src/http/traffic-admin-routes.js";
 import { computeSessionTokenHash, generateSessionToken } from "../src/session/session-token.js";
 import { createAuthTrafficXuiClient } from "../src/server.js";
-import { validateTrustedResidentialInventory } from "../src/traffic/router-management-jump.js";
+import {
+  loadTrustedResidentialInventory,
+} from "../src/traffic/router-management-jump.js";
 import { createLocalTrialRuntime } from "../src/traffic/router-local-trial-runtime.js";
 import { prepareRouterDevicePreflightBundle } from "../src/traffic/router-onboarding.js";
 import {
@@ -130,7 +132,9 @@ interface UpstreamStandard3xUiMock {
  */
 async function startUpstreamStandard3xUiRelay(params: {
   readonly inboundTag: string;
-  readonly realityPublicKey: string;
+  readonly realityPublicKey?: string;
+  readonly realityPrivateKeyOnly?: string;
+  readonly freshVanillaTemplateWithoutBlackhole?: boolean;
   readonly shortId: string;
   readonly sni: string;
 }): Promise<UpstreamStandard3xUiMock> {
@@ -153,20 +157,24 @@ async function startUpstreamStandard3xUiRelay(params: {
     {
       log: { loglevel: "warning" },
       inbounds: [],
-      outbounds: [
-        { tag: "direct", protocol: "freedom", settings: {} },
-        { tag: "blocked", protocol: "blackhole", settings: {} },
-      ],
+      outbounds: params.freshVanillaTemplateWithoutBlackhole
+        ? [{ tag: "direct", protocol: "freedom", settings: {} }]
+        : [
+            { tag: "direct", protocol: "freedom", settings: {} },
+            { tag: "blocked", protocol: "blackhole", settings: {} },
+          ],
       routing: {
         domainStrategy: "AsIs",
-        rules: [
-          {
-            type: "field",
-            inboundTag: [params.inboundTag],
-            network: "tcp,udp",
-            outboundTag: "blocked",
-          },
-        ],
+        rules: params.freshVanillaTemplateWithoutBlackhole
+          ? []
+          : [
+              {
+                type: "field",
+                inboundTag: [params.inboundTag],
+                network: "tcp,udp",
+                outboundTag: "blocked",
+              },
+            ],
       },
     },
     null,
@@ -223,7 +231,11 @@ async function startUpstreamStandard3xUiRelay(params: {
               realitySettings: {
                 serverNames: [params.sni],
                 shortIds: [params.shortId],
-                settings: { publicKey: params.realityPublicKey, fingerprint: "chrome" },
+                ...(params.realityPrivateKeyOnly ? { privateKey: params.realityPrivateKeyOnly } : {}),
+                settings: {
+                  ...(params.realityPublicKey ? { publicKey: params.realityPublicKey } : {}),
+                  fingerprint: "chrome",
+                },
               },
             }),
             clientStats,
@@ -367,6 +379,7 @@ async function startManagedExitPeerServer(params: {
   readonly carrierExitId: number;
   readonly egressIp: string;
   readonly secondOctet: number;
+  readonly serverPublicKey: string;
 }) {
   const apiToken = randomBytes(16).toString("hex");
   const slots = [
@@ -407,6 +420,7 @@ async function startManagedExitPeerServer(params: {
           egressIp: params.egressIp,
           operation,
           present: peersByClientIp.has(clientAddr),
+          serverPublicKey: params.serverPublicKey,
         },
       });
     }
@@ -498,17 +512,22 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
     shortId: "a1b2c3d4",
     sni: "www.microsoft.com",
   });
+  // Relay 2 simulates a brand-new freshly installed standard 3x-ui VPS:
+  // - NO pre-edited :443 catch-all blackhole rule
+  // - Only privateKey in streamSettings.realitySettings (auto-derives X25519 publicKey)
+  // - NOT listed in router_xr30_runtime_master.relays (auto-discovered live during One-Click!)
   const relay2 = await startUpstreamStandard3xUiRelay({
     inboundTag: "inbound-443",
-    realityPublicKey: r2RealityPub,
+    realityPrivateKeyOnly: Buffer.from(r2RealityKp.privateKey, "base64").toString("base64url"),
+    freshVanillaTemplateWithoutBlackhole: true,
     shortId: "e5f60718",
     sni: "www.apple.com",
   });
 
-  const exit1 = await startManagedExitPeerServer({ hostId: 1, carrierExitId: 102, egressIp: "198.51.100.11", secondOctet: 201 });
-  const exit2 = await startManagedExitPeerServer({ hostId: 2, carrierExitId: 201, egressIp: "198.51.100.22", secondOctet: 202 });
-  const exit3 = await startManagedExitPeerServer({ hostId: 3, carrierExitId: 302, egressIp: "203.0.113.33", secondOctet: 203 });
-  const exit4 = await startManagedExitPeerServer({ hostId: 4, carrierExitId: 401, egressIp: "203.0.113.44", secondOctet: 204 });
+  const exit1 = await startManagedExitPeerServer({ hostId: 1, carrierExitId: 102, egressIp: "198.51.100.11", secondOctet: 201, serverPublicKey: e1WgKp.publicKey });
+  const exit2 = await startManagedExitPeerServer({ hostId: 2, carrierExitId: 201, egressIp: "198.51.100.22", secondOctet: 202, serverPublicKey: e2WgKp.publicKey });
+  const exit3 = await startManagedExitPeerServer({ hostId: 3, carrierExitId: 302, egressIp: "203.0.113.33", secondOctet: 203, serverPublicKey: e3WgKp.publicKey });
+  const exit4 = await startManagedExitPeerServer({ hostId: 4, carrierExitId: 401, egressIp: "203.0.113.44", secondOctet: 204, serverPublicKey: e4WgKp.publicKey });
 
   // Jump management proxy (dispatches `/panel/api/router-peer` by exit Bearer token, mirroring R11 mgmt proxy) + synthetic Feishu API
   const jumpServer = createServer(async (req, res) => {
@@ -612,7 +631,8 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
     const manifestPath = join(credsDir, "xr30_manifest.json");
     writePrivate0600(manifestPath, manifestRaw);
 
-    // Notice: ZERO `boundCombinations`! Pure non-Cartesian `relays` (2) + `carriers` (4) catalog!
+    // Notice: Relay 2 (198.18.0.12) AND Exits 3 & 4 (203.0.113.33 / 203.0.113.44) are intentionally OMITTED
+    // from `router_xr30_runtime_master` to prove zero-JSON-edit live Reality + WG public key auto-discovery!
     writePrivate0600(
       join(credsDir, "router_xr30_runtime_master"),
       JSON.stringify(
@@ -631,19 +651,10 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
               realityPublicKey: r1RealityPub,
               shortId: "a1b2c3d4",
             },
-            {
-              host: "198.18.0.12",
-              port: 443,
-              serverName: "www.apple.com",
-              realityPublicKey: r2RealityPub,
-              shortId: "e5f60718",
-            },
           ],
           carriers: [
             { host: "198.51.100.11", port: 51820, serverPublicKey: e1WgKp.publicKey },
             { host: "198.51.100.22", port: 51820, serverPublicKey: e2WgKp.publicKey },
-            { host: "203.0.113.33", port: 51820, serverPublicKey: e3WgKp.publicKey },
-            { host: "203.0.113.44", port: 51820, serverPublicKey: e4WgKp.publicKey },
           ],
           standardProfile: {
             enabled: true,
@@ -705,47 +716,54 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
     }
     const now0 = new Date();
     const nowIso = now0.toISOString();
-    const managedInventory = validateTrustedResidentialInventory(
-      {
-        allowLocalLoopback: true,
-        maxJumpVerificationAgeMs: 7 * 24 * 3600 * 1000,
-        approvedManagementJump: {
-          jumpId: "r11-jump",
-          label: "R11 Jump",
-          transportMode: "authorized_management_http_proxy",
-          managementBaseUrl: jumpBaseUrl,
-          verifiedEgressIp: "198.18.99.11",
-          verifiedAt: nowIso,
-          jumpReachable: true,
-        },
-        hosts: [
-          { hostId: 1, carrierExitId: 102, egressIp: "198.51.100.11", srv: exit1, ref: "exit_1_token" },
-          { hostId: 2, carrierExitId: 201, egressIp: "198.51.100.22", srv: exit2, ref: "exit_2_token" },
-          { hostId: 3, carrierExitId: 302, egressIp: "203.0.113.33", srv: exit3, ref: "exit_3_token" },
-          { hostId: 4, carrierExitId: 401, egressIp: "203.0.113.44", srv: exit4, ref: "exit_4_token" },
-        ].map((h) => ({
-          hostId: h.hostId,
-          carrierExitId: h.carrierExitId,
-          egressIp: h.egressIp,
-          authoritativeRegion: "US",
-          managementBaseUrl: h.srv.baseUrl,
-          managementApiTokenRef: h.ref,
-          managementWhitelist: {
-            jumpId: "r11-jump",
-            whitelistSourceId: `fw-${h.hostId}`,
-            whitelistSourceVerified: true,
-            whitelistEntryId: `entry-${h.hostId}`,
-            whitelistedEgressIp: "198.18.99.11",
-            whitelistApproved: true,
-            whitelistVerifiedAt: nowIso,
-            expectedTransportMode: "authorized_management_http_proxy",
-            expectedManagementBaseUrl: jumpBaseUrl,
+    const writeResidentialInventoryDisk = (hostEntries: Array<{ hostId: number; carrierExitId: number; egressIp: string; srv: typeof exit1; ref: string }>) => {
+      writePrivate0600(
+        join(credsDir, "router_residential_inventory"),
+        JSON.stringify(
+          {
+            allowLocalLoopback: true,
+            maxJumpVerificationAgeMs: 7 * 24 * 3600 * 1000,
+            approvedManagementJump: {
+              jumpId: "r11-jump",
+              label: "R11 Jump",
+              transportMode: "authorized_management_http_proxy",
+              managementBaseUrl: jumpBaseUrl,
+              verifiedEgressIp: "198.18.99.11",
+              verifiedAt: nowIso,
+              jumpReachable: true,
+            },
+            hosts: hostEntries.map((h) => ({
+              hostId: h.hostId,
+              carrierExitId: h.carrierExitId,
+              egressIp: h.egressIp,
+              authoritativeRegion: "US",
+              managementBaseUrl: h.srv.baseUrl,
+              managementApiTokenRef: h.ref,
+              managementWhitelist: {
+                jumpId: "r11-jump",
+                whitelistSourceId: `fw-${h.hostId}`,
+                whitelistSourceVerified: true,
+                whitelistEntryId: `entry-${h.hostId}`,
+                whitelistedEgressIp: "198.18.99.11",
+                whitelistApproved: true,
+                whitelistVerifiedAt: nowIso,
+                expectedTransportMode: "authorized_management_http_proxy",
+                expectedManagementBaseUrl: jumpBaseUrl,
+              },
+              approvedSlots: h.srv.slots,
+            })),
           },
-          approvedSlots: h.srv.slots,
-        })),
-      },
-      credsDir,
-    );
+          null,
+          2,
+        ) + "\n",
+      );
+    };
+    // Initially start auth-service with ONLY E1 & E2 in router_residential_inventory; E3 & E4 will be added at runtime with ZERO restart!
+    writeResidentialInventoryDisk([
+      { hostId: 1, carrierExitId: 102, egressIp: "198.51.100.11", srv: exit1, ref: "exit_1_token" },
+      { hostId: 2, carrierExitId: 201, egressIp: "198.51.100.22", srv: exit2, ref: "exit_2_token" },
+    ]);
+    const managedInventory = loadTrustedResidentialInventory(credsDir);
 
     db = initializeDatabase(join(rootDir, "prod-mc.sqlite"));
     const adminId = insertAuthenticationUser(db, {
@@ -1446,7 +1464,15 @@ test("Production Multi-Customer One-Click: 10yr TLS cert, shared standard 3x-ui 
     assert.equal(exit1.peersByClientIp.size, 2); // e1_business + e1_probe
     assert.equal(exit2.peersByClientIp.size, 1); // e2_business
 
-    // 7. Onboard Customer #2 on the EXACT SAME shared R1 & R2 (:443) with NEW US exits (E3, E4) while Customer #1 is active!
+    // 7. Dynamically add brand-new US residential servers E3 & E4 to `router_residential_inventory` on disk
+    // WITHOUT restarting `app` (`auth-service`), then onboard Customer #2 on shared R1 & R2 + hot-added E3 & E4!
+    await new Promise((r) => setTimeout(r, 20));
+    writeResidentialInventoryDisk([
+      { hostId: 1, carrierExitId: 102, egressIp: "198.51.100.11", srv: exit1, ref: "exit_1_token" },
+      { hostId: 2, carrierExitId: 201, egressIp: "198.51.100.22", srv: exit2, ref: "exit_2_token" },
+      { hostId: 3, carrierExitId: 302, egressIp: "203.0.113.33", srv: exit3, ref: "exit_3_token" },
+      { hostId: 4, carrierExitId: 401, egressIp: "203.0.113.44", srv: exit4, ref: "exit_4_token" },
+    ]);
     const cust2 = await completeCustomerOnboarding({
       orderIdx: 2,
       primaryExitId: 301,
