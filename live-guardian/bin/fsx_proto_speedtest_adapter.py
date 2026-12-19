@@ -1018,10 +1018,11 @@ def _ssh_forced_colon_probe(role: str, stanza: dict, kh_path: str, expected_hk_s
 
 
 def _probe_four_parallel(outer_cfg: dict, eph_dir: str, remote_action: str = ":") -> dict:
-    if remote_action != ":" and remote_action not in ALLOWED_PASSIVE_ACTIONS:
+    if not _is_valid_forced_remote_action(remote_action):
         raise ValueError("invalid_forced_remote_action")
-    max_out = PASSIVE_MAX_STDOUT_BYTES if remote_action in ALLOWED_PASSIVE_ACTIONS else COLON_MAX_STDOUT_BYTES
-    t_out = PASSIVE_PROBE_TIMEOUT_SEC if remote_action in ALLOWED_PASSIVE_ACTIONS else ROUND_PROBE_TIMEOUT_SEC
+    is_passive = remote_action != ":"
+    max_out = PASSIVE_MAX_STDOUT_BYTES if is_passive else COLON_MAX_STDOUT_BYTES
+    t_out = PASSIVE_PROBE_TIMEOUT_SEC if is_passive else ROUND_PROBE_TIMEOUT_SEC
     kh = outer_cfg["outer_known_hosts_path"]
     out = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
